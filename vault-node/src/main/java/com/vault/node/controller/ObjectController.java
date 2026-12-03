@@ -6,6 +6,7 @@ import com.vault.node.election.NodeState;
 import com.vault.node.model.Node;
 import com.vault.node.model.ObjectMeta;
 import com.vault.node.placement.ConsistentHashRing;
+import com.vault.node.security.MetadataIntegrityException;
 import com.vault.node.security.ObjectIdValidator;
 import com.vault.node.service.*;
 import jakarta.servlet.http.HttpServletRequest;
@@ -179,6 +180,12 @@ public class ObjectController {
                 idempotencyService.releaseKey(idempotencyKey);
             }
             return ResponseEntity.status(507).body(e.getMessage());
+        } catch (MetadataIntegrityException e) {
+            if (idempotencyClaimed) {
+                idempotencyService.releaseKey(idempotencyKey);
+            }
+            log.error("Metadata integrity check failed while storing object {}", objectId);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Metadata integrity verification failed");
         } catch (Exception e) {
             log.error("Failed to store object {}", objectId, e);
             if (idempotencyClaimed) {
@@ -314,6 +321,9 @@ public class ObjectController {
 
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        } catch (MetadataIntegrityException e) {
+            log.error("Metadata integrity check failed while reading object {}", objectId);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Metadata integrity verification failed");
         } catch (Exception e) {
             log.error("Failed to read object {}", objectId, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(e.getMessage());
@@ -353,6 +363,9 @@ public class ObjectController {
                     .build();
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().build();
+        } catch (MetadataIntegrityException e) {
+            log.error("Metadata integrity check failed on HEAD for object {}", objectId);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         }
@@ -401,6 +414,10 @@ public class ObjectController {
             ));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        } catch (MetadataIntegrityException e) {
+            log.error("Metadata integrity check failed while inspecting object {}", objectId);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("error", "Metadata integrity verification failed"));
         } catch (Exception e) {
             log.error("Failed to inspect object {}", objectId, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
@@ -426,6 +443,10 @@ public class ObjectController {
                 "total", page.getTotalElements(),
                 "page", page.getNumber()
             ));
+        } catch (MetadataIntegrityException e) {
+            log.error("Metadata integrity check failed while listing objects with prefix '{}'", prefix);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("error", "Metadata integrity verification failed"));
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Failed to list objects");
         }
@@ -469,6 +490,10 @@ public class ObjectController {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (com.vault.common.exception.StaleLeaderException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
+        } catch (MetadataIntegrityException e) {
+            log.error("Metadata integrity check failed while deleting object {}", objectId);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("error", "Metadata integrity verification failed"));
         } catch (Exception e) {
             log.error("Failed to delete object {}", objectId, e);
             if (e instanceof com.vault.common.exception.InsufficientQuorumException) {

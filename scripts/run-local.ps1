@@ -72,6 +72,21 @@ if (-not (Test-Path $jarPath)) {
 $dataDir = "$ProjectRoot\data\node-1"
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 
+# Provision an ephemeral gitignored dev HMAC key in data/ if none was provided
+if (-not $env:VAULT_METADATA_HMAC_KEY) {
+    $devHmacKeyFile = "$ProjectRoot\data\dev-metadata-hmac.key"
+    if (-not (Test-Path $devHmacKeyFile)) {
+        $bytes = New-Object byte[] 32
+        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        $hexKey = ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
+        Set-Content -Path $devHmacKeyFile -Value $hexKey -NoNewline
+    }
+    $env:VAULT_METADATA_HMAC_KEY = (Get-Content -Path $devHmacKeyFile -Raw).Trim()
+}
+if (-not $env:VAULT_METADATA_HMAC_ENABLED) {
+    $env:VAULT_METADATA_HMAC_ENABLED = "true"
+}
+
 Write-Host "`n==================================================" -ForegroundColor Green
 Write-Host " Vault Node Ready to Launch (DEV PROFILE ONLY)!" -ForegroundColor Green
 Write-Host "==================================================" -ForegroundColor Green

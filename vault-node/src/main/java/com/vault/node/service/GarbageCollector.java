@@ -32,6 +32,7 @@ public class GarbageCollector {
     private final org.springframework.web.reactive.function.client.WebClient internalWebClient;
     private final LocalStorageService localStorageService;
     private final NodeState nodeState;
+    private final com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
 
     @Value("${vault.cluster.node-secret}")
     private String nodeSecret;
@@ -64,6 +65,9 @@ public class GarbageCollector {
         List<ObjectMeta> versions = objectMetaRepository.findByObjectIdOrderByVersionAsc(objectId);
         for (ObjectMeta oldVer : versions) {
             if (oldVer.getVersion() < beforeExclusiveVersion) {
+                if (!verifyMetadataSafely(oldVer)) {
+                    continue;
+                }
                 if (purgeReplicasForVersion(oldVer)) {
                     objectMetaRepository.delete(oldVer);
                 }
@@ -91,11 +95,18 @@ public class GarbageCollector {
                 tombstoneThreshold, failedThreshold);
 
         for (ObjectMeta meta : toDelete) {
+            if (!verifyMetadataSafely(meta)) {
+                continue;
+            }
             if (meta.getStatus() == ObjectStatus.TOMBSTONED) {
                 boolean priorAllCleared = true;
                 List<ObjectMeta> allVersions = objectMetaRepository.findByObjectIdOrderByVersionAsc(meta.getObjectId());
                 for (ObjectMeta oldVer : allVersions) {
                     if (oldVer.getVersion() < meta.getVersion()) {
+                        if (!verifyMetadataSafely(oldVer)) {
+                            priorAllCleared = false;
+                            continue;
+                        }
                         if (purgeReplicasForVersion(oldVer)) {
                             objectMetaRepository.delete(oldVer);
                         } else {
@@ -123,6 +134,9 @@ public class GarbageCollector {
         List<ObjectMeta> superseded = objectMetaRepository.findSupersededActiveVersions(
                 ObjectStatus.ACTIVE, ObjectStatus.TOMBSTONED, supersededThreshold);
         for (ObjectMeta oldVer : superseded) {
+            if (!verifyMetadataSafely(oldVer)) {
+                continue;
+            }
             if (purgeReplicasForVersion(oldVer)) {
                 objectMetaRepository.delete(oldVer);
                 log.info("GC: Purged superseded version {} v{}.", oldVer.getObjectId(), oldVer.getVersion());
@@ -161,6 +175,17 @@ public class GarbageCollector {
         }
 
         log.info("Garbage Collection sweep complete.");
+    }
+
+    private boolean verifyMetadataSafely(ObjectMeta meta) {
+        try {
+            metadataIntegrityService.verifyOrThrow(meta);
+            return true;
+        } catch (com.vault.node.security.MetadataIntegrityException e) {
+            log.error("GC refusing to purge or delete {} v{} due to metadata integrity failure",
+                    meta.getObjectId(), meta.getVersion());
+            return false;
+        }
     }
 
     private boolean purgeReplicasForVersion(ObjectMeta meta) {

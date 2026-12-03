@@ -29,6 +29,7 @@ public class BackgroundScrubber {
     private final ReadRepairService readRepairService;
     private final CorruptionGenealogyTracker corruptionGenealogyTracker;
     private final com.vault.node.repository.ObjectMetaRepository objectMetaRepository;
+    private final com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
 
     @Value("${vault.repair.orphan-grace-seconds:60}")
     private long orphanGraceSeconds = 60L;
@@ -89,6 +90,16 @@ public class BackgroundScrubber {
 
                 Optional<com.vault.node.model.ObjectMeta> metaOpt = objectMetaRepository.findById(
                     new com.vault.node.model.ObjectMetaId(replica.getObjectId(), version));
+
+                if (metaOpt.isPresent()) {
+                    try {
+                        metadataIntegrityService.verifyOrThrow(metaOpt.get());
+                    } catch (com.vault.node.security.MetadataIntegrityException integrityEx) {
+                        log.error("Scrubber refusing to trust or delete replica {} v{} due to metadata integrity failure",
+                                replica.getObjectId(), version);
+                        continue;
+                    }
+                }
 
                 if (metaOpt.isEmpty() || metaOpt.get().getStatus() == com.vault.common.model.ObjectStatus.TOMBSTONED) {
                     log.info("Scrubber found file for TOMBSTONED/missing metadata (offline during delete): {}", file);

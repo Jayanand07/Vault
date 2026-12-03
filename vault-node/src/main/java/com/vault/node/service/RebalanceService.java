@@ -45,7 +45,13 @@ public class RebalanceService {
             return;
         }
 
-        List<ObjectMeta> allActive = metadataService.findAllActive();
+        List<ObjectMeta> allActive;
+        try {
+            allActive = metadataService.findAllActive();
+        } catch (com.vault.node.security.MetadataIntegrityException e) {
+            log.error("Aborting rebalance cycle: metadata integrity verification failed");
+            return;
+        }
 
         int maxActionsPerCycle = Math.max(1, rateLimitObjectsPerSec);
         int actionsQueued = 0;

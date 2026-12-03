@@ -35,4 +35,15 @@ public interface ObjectMetaRepository extends JpaRepository<ObjectMeta, ObjectMe
             @org.springframework.data.repository.query.Param("active") ObjectStatus active,
             @org.springframework.data.repository.query.Param("tombstoned") ObjectStatus tombstoned,
             @org.springframework.data.repository.query.Param("supersededThreshold") java.time.OffsetDateTime supersededThreshold);
+
+    org.springframework.data.domain.Page<ObjectMeta> findByMetadataHmacIsNullAndMetadataHmacKeyIdIsNull(
+            org.springframework.data.domain.Pageable pageable);
+
+    long countByMetadataHmacIsNullAndMetadataHmacKeyIdIsNull();
+
+    org.springframework.data.domain.Page<ObjectMeta> findByMetadataHmacKeyId(
+            String metadataHmacKeyId,
+            org.springframework.data.domain.Pageable pageable);
+
+    long countByMetadataHmacKeyId(String metadataHmacKeyId);
 }
