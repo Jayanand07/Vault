@@ -36,6 +36,14 @@ rand_token() {
   fi
 }
 
+rand_hex_32() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+  else
+    od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
+  fi
+}
+
 mkdir -p secrets
 if [ ! -f secrets/db_password.txt ]; then
   printf '%s' "$(rand_token)" > secrets/db_password.txt
@@ -44,12 +52,16 @@ fi
 
 SMOKE_API_KEY="$(rand_token)"
 SMOKE_NODE_SECRET="$(rand_token)"
+SMOKE_METADATA_HMAC_KEY="$(rand_hex_32)"
 SMOKE_GRAFANA_VAL="$(rand_token)"
 
 if [ ! -f .env ]; then
   cat > .env <<EOF
 VAULT_NODE_SECRET=${SMOKE_NODE_SECRET}
 VAULT_API_KEYS=${SMOKE_API_KEY}
+VAULT_METADATA_HMAC_KEY_ID=v1
+VAULT_METADATA_HMAC_KEY=${SMOKE_METADATA_HMAC_KEY}
+VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED=false
 GF_SECURITY_ADMIN_PASSWORD=${SMOKE_GRAFANA_VAL}
 EOF
   CREATED_ENV=1

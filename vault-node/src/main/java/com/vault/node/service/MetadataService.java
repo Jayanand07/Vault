@@ -7,11 +7,13 @@ import com.vault.node.model.ObjectMeta;
 import com.vault.node.model.ObjectMetaId;
 import com.vault.node.repository.ElectionRepository;
 import com.vault.node.repository.ObjectMetaRepository;
+import com.vault.node.security.MetadataIntegrityService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -22,6 +24,7 @@ public class MetadataService {
     private final ObjectMetaRepository objectMetaRepository;
     private final ElectionRepository electionRepository;
     private final NodeRegistryService nodeRegistryService;
+    private final MetadataIntegrityService metadataIntegrityService;
 
     @Transactional(isolation = Isolation.SERIALIZABLE)
     public long claimVersion(String objectId, long size, String checksum, long term, DurabilityTier tier) {
@@ -31,8 +34,9 @@ public class MetadataService {
                     "Node " + selfId + " does not hold an active leader lease for term " + term);
         }
 
-        // Find latest version across ALL statuses to determine next version
+        // Find latest version across ALL statuses to determine next version and verify its integrity
         Optional<ObjectMeta> maxVersion = objectMetaRepository.findFirstByObjectIdOrderByVersionDesc(objectId);
+        maxVersion.ifPresent(metadataIntegrityService::verifyOrThrow);
         long newVersion = maxVersion.map(m -> m.getVersion() + 1).orElse(1L);
 
         // Insert PENDING metadata row via explicit INSERT (Persistable.isNew() = true)
@@ -44,6 +48,8 @@ public class MetadataService {
         meta.setTerm(term);
         meta.setDurabilityTier(tier);
         meta.setStatus(ObjectStatus.PENDING);
+        meta.normalizeCreatedAt();
+        metadataIntegrityService.sign(meta);
         meta.markNew();
 
         objectMetaRepository.save(meta);
@@ -66,6 +72,7 @@ public class MetadataService {
         ObjectMetaId id = new ObjectMetaId(objectId, version);
         ObjectMeta meta = objectMetaRepository.findById(id)
                 .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
+        metadataIntegrityService.verifyOrThrow(meta);
         if (meta.getStatus() != ObjectStatus.PENDING) {
             throw new IllegalStateException(
                     "Cannot transition " + objectId + " v" + version + " from " + meta.getStatus() + " to " + targetStatus);
@@ -77,6 +84,7 @@ public class MetadataService {
                             + " for term " + meta.getTerm());
         }
         meta.setStatus(targetStatus);
+        metadataIntegrityService.sign(meta);
         objectMetaRepository.save(meta);
     }
 
@@ -84,8 +92,10 @@ public class MetadataService {
     public void rollbackVersion(String objectId, long version) {
         ObjectMetaId id = new ObjectMetaId(objectId, version);
         objectMetaRepository.findById(id).ifPresent(meta -> {
+            metadataIntegrityService.verifyOrThrow(meta);
             if (meta.getStatus() == ObjectStatus.PENDING) {
                 meta.setStatus(ObjectStatus.FAILED);
+                metadataIntegrityService.sign(meta);
                 objectMetaRepository.save(meta);
             }
         });
@@ -93,23 +103,36 @@ public class MetadataService {
 
     @Transactional(readOnly = true)
     public ObjectMeta findLatestActive(String objectId) {
-        return objectMetaRepository.findFirstByObjectIdAndStatusInOrderByVersionDesc(
-                objectId, java.util.List.of(ObjectStatus.ACTIVE, ObjectStatus.TOMBSTONED))
-                .filter(meta -> meta.getStatus() == ObjectStatus.ACTIVE)
-                .orElse(null);
+        Optional<ObjectMeta> latest = objectMetaRepository.findFirstByObjectIdAndStatusInOrderByVersionDesc(
+                objectId, List.of(ObjectStatus.ACTIVE, ObjectStatus.TOMBSTONED));
+        if (latest.isEmpty()) {
+            return null;
+        }
+        ObjectMeta meta = latest.get();
+        metadataIntegrityService.verifyOrThrow(meta);
+        return meta.getStatus() == ObjectStatus.ACTIVE ? meta : null;
     }
 
     @Transactional(readOnly = true)
-    public java.util.List<ObjectMeta> findAllActive() {
-        return objectMetaRepository.findByStatusOnlyLatest(ObjectStatus.ACTIVE);
+    public List<ObjectMeta> findAllActive() {
+        List<ObjectMeta> results = objectMetaRepository.findByStatusOnlyLatest(ObjectStatus.ACTIVE);
+        for (ObjectMeta meta : results) {
+            metadataIntegrityService.verifyOrThrow(meta);
+        }
+        return results;
     }
-    
+
     @Transactional(readOnly = true)
     public org.springframework.data.domain.Page<ObjectMeta> listObjects(String prefix, int limit) {
         String escapedPrefix = com.vault.common.util.ObjectKey.escapeLikePrefix(prefix);
-        return objectMetaRepository.findByObjectIdStartingWithAndStatusOnlyLatest(
-                escapedPrefix,
-                ObjectStatus.ACTIVE,
-                org.springframework.data.domain.PageRequest.of(0, limit > 0 ? limit : 100));
+        org.springframework.data.domain.Page<ObjectMeta> page = objectMetaRepository
+                .findByObjectIdStartingWithAndStatusOnlyLatest(
+                        escapedPrefix,
+                        ObjectStatus.ACTIVE,
+                        org.springframework.data.domain.PageRequest.of(0, limit > 0 ? limit : 100));
+        for (ObjectMeta meta : page.getContent()) {
+            metadataIntegrityService.verifyOrThrow(meta);
+        }
+        return page;
     }
 }

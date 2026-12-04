@@ -5,6 +5,10 @@ vault:
     node-secret: ${VAULT_NODE_SECRET:dev-only-node-secret}
   security:
     api-keys: ${VAULT_API_KEYS:vault-dev-key}
+    metadata-hmac:
+      # Never commit a static HMAC key in source control.
+      # scripts/run-local.{ps1,sh} generate a gitignored local key in data/ and enable VAULT_METADATA_HMAC_ENABLED=true.
+      enabled: ${VAULT_METADATA_HMAC_ENABLED:false}
 
 spring:
   datasource:

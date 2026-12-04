@@ -40,6 +40,20 @@ fi
 DATA_DIR="$PROJECT_ROOT/data/node-1"
 mkdir -p "$DATA_DIR"
 
+if [ -z "${VAULT_METADATA_HMAC_KEY:-}" ]; then
+    DEV_HMAC_KEY_FILE="$PROJECT_ROOT/data/dev-metadata-hmac.key"
+    if [ ! -f "$DEV_HMAC_KEY_FILE" ]; then
+        umask 077
+        if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex 32 > "$DEV_HMAC_KEY_FILE"
+        else
+            od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$DEV_HMAC_KEY_FILE"
+        fi
+    fi
+    export VAULT_METADATA_HMAC_KEY="$(tr -d '\r\n' < "$DEV_HMAC_KEY_FILE")"
+fi
+export VAULT_METADATA_HMAC_ENABLED="${VAULT_METADATA_HMAC_ENABLED:-true}"
+
 export VAULT_NODE_ID="11111111-1111-1111-1111-111111111111"
 export VAULT_NODE_ADDRESS="localhost:8080"
 export VAULT_DATA_DIR="$DATA_DIR"

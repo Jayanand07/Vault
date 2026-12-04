@@ -47,6 +47,12 @@ vault:
     api-keys: ${VAULT_API_KEYS:}                     # comma-separated client API keys (required outside dev profile)
     rate-limit-write-per-sec: 100
     rate-limit-read-per-sec: 500
+    metadata-hmac:
+      enabled: ${VAULT_METADATA_HMAC_ENABLED:true}
+      key-id: ${VAULT_METADATA_HMAC_KEY_ID:v1}
+      key: ${VAULT_METADATA_HMAC_KEY:}               # >= 256-bit key stored outside PostgreSQL (required when enabled)
+      verification-keys: ${VAULT_METADATA_HMAC_VERIFICATION_KEYS:} # optional comma-separated keyId=key entries for rotation
+      allow-legacy-unsigned: ${VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED:false}
 
   storage:
     max-object-size-bytes: ${VAULT_MAX_OBJECT_SIZE_BYTES:134217728}  # 128 MiB hard raw-body limit

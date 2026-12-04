@@ -8,6 +8,8 @@ import lombok.NoArgsConstructor;
 import org.springframework.data.domain.Persistable;
 
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 
 @Entity
 @Table(name = "objects")
@@ -41,6 +43,12 @@ public class ObjectMeta implements Persistable<ObjectMetaId> {
 
     private OffsetDateTime createdAt;
 
+    @Column(name = "metadata_hmac", length = 64)
+    private String metadataHmac;
+
+    @Column(name = "metadata_hmac_key_id", length = 64)
+    private String metadataHmacKeyId;
+
     @Transient
     private boolean newRecord = false;
 
@@ -66,6 +74,18 @@ public class ObjectMeta implements Persistable<ObjectMetaId> {
 
     @PrePersist
     protected void onCreate() {
-        createdAt = OffsetDateTime.now();
+        normalizeCreatedAt();
+    }
+
+    /**
+     * Ensures {@code createdAt} is initialized and normalized to UTC microsecond precision
+     * matching PostgreSQL {@code TIMESTAMPTZ} storage so signed canonical bytes are stable across round-trips.
+     */
+    public void normalizeCreatedAt() {
+        if (createdAt == null) {
+            createdAt = OffsetDateTime.now(ZoneOffset.UTC).truncatedTo(ChronoUnit.MICROS);
+        } else {
+            createdAt = createdAt.withOffsetSameInstant(ZoneOffset.UTC).truncatedTo(ChronoUnit.MICROS);
+        }
     }
 }

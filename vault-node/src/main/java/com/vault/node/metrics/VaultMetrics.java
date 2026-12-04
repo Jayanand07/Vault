@@ -12,6 +12,8 @@ public class VaultMetrics {
     private final Counter repairsTotal;
     private final Counter replicationFailuresTotal;
     private final Counter electionsTotal;
+    private final Counter metadataHmacFailuresTotal;
+    private final Counter metadataLegacyUnsignedTotal;
 
     public VaultMetrics(MeterRegistry registry) {
         this.writesTotal = Counter.builder("vault.writes.total")
@@ -33,6 +35,14 @@ public class VaultMetrics {
         this.electionsTotal = Counter.builder("vault.elections.total")
                 .description("Total number of leader elections triggered")
                 .register(registry);
+
+        this.metadataHmacFailuresTotal = Counter.builder("vault.metadata.hmac.failures")
+                .description("Total number of object metadata HMAC verification failures")
+                .register(registry);
+
+        this.metadataLegacyUnsignedTotal = Counter.builder("vault.metadata.hmac.legacy_unsigned")
+                .description("Total number of unsigned legacy metadata reads permitted during rollout")
+                .register(registry);
     }
 
     public void incrementWrites() { writesTotal.increment(); }
@@ -40,4 +50,6 @@ public class VaultMetrics {
     public void incrementRepairs() { repairsTotal.increment(); }
     public void incrementReplicationFailures() { replicationFailuresTotal.increment(); }
     public void incrementElections() { electionsTotal.increment(); }
+    public void incrementMetadataHmacFailures() { metadataHmacFailuresTotal.increment(); }
+    public void incrementMetadataLegacyUnsigned() { metadataLegacyUnsignedTotal.increment(); }
 }

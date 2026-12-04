@@ -21,11 +21,22 @@ public final class TestEphemeralCredentials
     private static final String RUNTIME_DB_CRED = freshToken();
     private static final String RUNTIME_NODE_CRED = freshToken();
     private static final String RUNTIME_CLIENT_KEY = freshToken();
+    private static final String RUNTIME_METADATA_HMAC_KEY = freshHex32();
 
     private static String freshToken() {
         byte[] bytes = new byte[18];
         RNG.nextBytes(bytes);
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    public static String freshHex32() {
+        byte[] bytes = new byte[32];
+        RNG.nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : bytes) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
     }
 
     public static String dbCredential() {
@@ -40,6 +51,10 @@ public final class TestEphemeralCredentials
         return RUNTIME_CLIENT_KEY;
     }
 
+    public static String metadataHmacKey() {
+        return RUNTIME_METADATA_HMAC_KEY;
+    }
+
     @Override
     public void initialize(ConfigurableApplicationContext context) {
         ConfigurableEnvironment env = context.getEnvironment();
@@ -52,6 +67,9 @@ public final class TestEphemeralCredentials
         }
         if (!StringUtils.hasText(env.getProperty("vault.security.api-keys"))) {
             props.put("vault.security.api-keys", RUNTIME_CLIENT_KEY);
+        }
+        if (!StringUtils.hasText(env.getProperty("vault.security.metadata-hmac.key"))) {
+            props.put("vault.security.metadata-hmac.key", RUNTIME_METADATA_HMAC_KEY);
         }
         if (!props.isEmpty()) {
             env.getPropertySources().addFirst(new MapPropertySource("ephemeralTestProps", props));

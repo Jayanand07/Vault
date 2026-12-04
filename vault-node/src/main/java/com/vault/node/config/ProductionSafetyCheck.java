@@ -1,5 +1,6 @@
 package com.vault.node.config;
 
+import com.vault.node.security.MetadataIntegrityService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.Value;
@@ -13,8 +14,8 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Fails node startup if required credentials are missing or use known exposed
- * development defaults when running outside the explicit {@code dev} profile.
+ * Fails node startup if required credentials or metadata HMAC signing keys are missing,
+ * weak, or use known exposed development defaults when running outside the explicit {@code dev} profile.
  */
 @Slf4j
 @Component
@@ -36,20 +37,35 @@ public class ProductionSafetyCheck implements InitializingBean {
     private final String dbPassword;
     private final String nodeSecret;
     private final String apiKeys;
+    private final boolean metadataHmacEnabled;
+    private final String metadataHmacKeyId;
+    private final String metadataHmacKey;
+    private final String metadataHmacVerificationKeys;
 
     public ProductionSafetyCheck(
             Environment environment,
             @Value("${spring.datasource.password:}") String dbPassword,
             @Value("${vault.cluster.node-secret:}") String nodeSecret,
-            @Value("${vault.security.api-keys:}") String apiKeys) {
+            @Value("${vault.security.api-keys:}") String apiKeys,
+            @Value("${vault.security.metadata-hmac.enabled:true}") boolean metadataHmacEnabled,
+            @Value("${vault.security.metadata-hmac.key-id:v1}") String metadataHmacKeyId,
+            @Value("${vault.security.metadata-hmac.key:}") String metadataHmacKey,
+            @Value("${vault.security.metadata-hmac.verification-keys:}") String metadataHmacVerificationKeys) {
         this.environment = environment;
         this.dbPassword = dbPassword;
         this.nodeSecret = nodeSecret;
         this.apiKeys = apiKeys;
+        this.metadataHmacEnabled = metadataHmacEnabled;
+        this.metadataHmacKeyId = metadataHmacKeyId;
+        this.metadataHmacKey = metadataHmacKey;
+        this.metadataHmacVerificationKeys = metadataHmacVerificationKeys;
     }
 
     @Override
     public void afterPropertiesSet() {
+        MetadataIntegrityService.validateConfiguration(
+                metadataHmacEnabled, metadataHmacKeyId, metadataHmacKey, metadataHmacVerificationKeys);
+
         boolean isDevProfile = environment.acceptsProfiles(Profiles.of("dev"));
         if (isDevProfile) {
             log.warn("========================================================================");
@@ -60,6 +76,10 @@ public class ProductionSafetyCheck implements InitializingBean {
                 throw new IllegalStateException("Credentials must be non-empty even in dev profile.");
             }
             return;
+        }
+
+        if (!metadataHmacEnabled) {
+            log.warn("SECURITY WARNING: Metadata HMAC integrity protection is explicitly disabled outside dev profile.");
         }
 
         if (!StringUtils.hasText(dbPassword)) {
