@@ -304,14 +304,17 @@ public class LocalStorageService {
     
     /**
      * Deletes both the version payload (.dat) and any tombstone marker for {@code (objectId, version)}.
+     * Propagates any I/O failure so callers never drop replica rows before physical cleanup succeeds.
      */
     public void deleteVersionFiles(String objectId, long version) {
         try {
             Files.deleteIfExists(getFilePath(objectId, version));
             Files.deleteIfExists(tombstonesDir.resolve(ObjectKey.tombstoneFileName(objectId, version)));
             log.info("Deleted local version files for {} (v{})", objectId, version);
-        } catch (Exception e) {
+        } catch (IOException e) {
             log.error("Failed to delete local version files for {} v{}", objectId, version, e);
+            throw new java.io.UncheckedIOException(
+                    "Failed to delete local version files for " + objectId + " v" + version, e);
         }
     }
 

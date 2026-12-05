@@ -190,39 +190,54 @@ public class GarbageCollector {
 
     private boolean purgeReplicasForVersion(ObjectMeta meta) {
         List<Replica> replicas = replicaRepository.findByObjectIdAndVersion(meta.getObjectId(), meta.getVersion());
+        boolean allCleaned = true;
         for (Replica r : replicas) {
-            deleteReplicaAndFile(r);
+            try {
+                deleteReplicaAndFile(r);
+            } catch (Exception e) {
+                allCleaned = false;
+                log.error("GC: Replica cleanup failed for {} v{} on node {}: {}",
+                        r.getObjectId(), r.getVersion(), r.getNodeId(), e.getMessage());
+            }
         }
-        return replicaRepository.findByObjectIdAndVersion(meta.getObjectId(), meta.getVersion()).isEmpty();
+        return allCleaned
+                && replicaRepository.findByObjectIdAndVersion(meta.getObjectId(), meta.getVersion()).isEmpty();
     }
 
+    /**
+     * Deletes physical replica files FIRST, then removes the replica row.
+     * Never swallows cleanup failures and never drops rows for missing nodes without cleanup.
+     */
     private void deleteReplicaAndFile(Replica r) {
+        if (r.getNodeId().equals(nodeRegistryService.getSelfNodeId())) {
+            localStorageService.deleteVersionFiles(r.getObjectId(), r.getVersion());
+            replicaRepository.delete(r);
+            return;
+        }
+        com.vault.node.model.Node targetNode = nodeRepository.findById(r.getNodeId())
+                .orElseThrow(() -> new IllegalStateException(
+                        "GC cannot clean physical replica for " + r.getObjectId() + " v" + r.getVersion()
+                                + ": node " + r.getNodeId() + " missing from registry"));
+        java.net.URI gcUri = org.springframework.web.util.UriComponentsBuilder
+                .fromHttpUrl("http://" + targetNode.getAddress() + "/internal/gc")
+                .queryParam("key", r.getObjectId())
+                .queryParam("version", r.getVersion())
+                .build()
+                .encode()
+                .toUri();
         try {
-            if (r.getNodeId().equals(nodeRegistryService.getSelfNodeId())) {
-                replicaRepository.delete(r);
-                localStorageService.deleteVersionFiles(r.getObjectId(), r.getVersion());
-                return;
-            }
-            com.vault.node.model.Node targetNode = nodeRepository.findById(r.getNodeId()).orElse(null);
-            if (targetNode != null) {
-                java.net.URI gcUri = org.springframework.web.util.UriComponentsBuilder
-                        .fromHttpUrl("http://" + targetNode.getAddress() + "/internal/gc")
-                        .queryParam("key", r.getObjectId())
-                        .queryParam("version", r.getVersion())
-                        .build()
-                        .encode()
-                        .toUri();
-                internalWebClient.delete()
-                        .uri(gcUri)
-                        .header("X-Vault-Node-Secret", nodeSecret)
-                        .retrieve().toBodilessEntity().block();
-            } else {
-                // Node doesn't exist anymore, remove dangling replica row
-                replicaRepository.delete(r);
-            }
+            internalWebClient.delete()
+                    .uri(gcUri)
+                    .header("X-Vault-Node-Secret", nodeSecret)
+                    .retrieve()
+                    .toBodilessEntity()
+                    .block();
         } catch (Exception e) {
-            log.warn("GC: Failed to clean physical replica for {} v{} on node {}",
-                    r.getObjectId(), r.getVersion(), r.getNodeId());
+            log.error("GC: Failed to clean remote physical replica for {} v{} on node {}",
+                    r.getObjectId(), r.getVersion(), r.getNodeId(), e);
+            throw new IllegalStateException(
+                    "GC failed to clean physical replica for " + r.getObjectId() + " v" + r.getVersion()
+                            + " on node " + r.getNodeId(), e);
         }
     }
 }

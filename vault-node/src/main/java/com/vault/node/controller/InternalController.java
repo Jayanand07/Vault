@@ -269,6 +269,7 @@ public class InternalController {
     }
 
     @DeleteMapping("/gc")
+    @org.springframework.transaction.annotation.Transactional
     public ResponseEntity<?> garbageCollectReplica(
             @RequestParam("key") String objectId,
             @RequestParam long version,
