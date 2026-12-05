@@ -60,6 +60,9 @@ vault:
   idempotency:
     lease-ms: ${VAULT_IDEMPOTENCY_LEASE_MS:60000}
 
+  internal:
+    port: ${VAULT_INTERNAL_PORT:0}
+
   debug:
     enabled: false                      # enables PFD signal injection endpoint (NEVER in prod)
 

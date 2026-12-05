@@ -1,6 +1,7 @@
 package com.vault.node.config;
 
 import com.vault.node.security.ApiKeyFilter;
+import com.vault.node.security.InternalEndpointFilter;
 import com.vault.node.security.RateLimitFilter;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -24,6 +25,18 @@ public class SecurityConfig {
 
     @Value("${vault.security.rate-limit-read-per-sec:500}")
     private int rateLimitRead;
+
+    @Value("${vault.internal.port:0}")
+    private int internalPort;
+
+    @Bean
+    public FilterRegistrationBean<InternalEndpointFilter> internalEndpointFilter() {
+        FilterRegistrationBean<InternalEndpointFilter> registrationBean = new FilterRegistrationBean<>();
+        registrationBean.setFilter(new InternalEndpointFilter(internalPort));
+        registrationBean.addUrlPatterns("/internal/*");
+        registrationBean.setOrder(0);
+        return registrationBean;
+    }
 
     @Bean
     public FilterRegistrationBean<ApiKeyFilter> apiKeyFilter() {
