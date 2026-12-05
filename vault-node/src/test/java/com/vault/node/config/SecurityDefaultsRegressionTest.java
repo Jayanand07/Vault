@@ -93,7 +93,8 @@ class SecurityDefaultsRegressionTest {
                 .withPropertyValues(
                         "spring.datasource.password=" + TestEphemeralCredentials.dbCredential(),
                         "vault.cluster.node-secret=" + TestEphemeralCredentials.nodeCredential(),
-                        "vault.security.api-keys=" + TestEphemeralCredentials.clientKey()
+                        "vault.security.api-keys=" + TestEphemeralCredentials.clientKey(),
+                        "vault.security.metadata-hmac.key=" + TestEphemeralCredentials.metadataHmacKey()
                 )
                 .run(context -> assertNull(context.getStartupFailure(),
                         "Node should start cleanly when strong non-default credentials are provided"));
