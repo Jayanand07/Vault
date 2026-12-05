@@ -5,8 +5,8 @@ import com.vault.node.election.NodeState;
 import com.vault.node.model.ObjectMeta;
 import com.vault.node.model.Replica;
 import com.vault.node.repository.ObjectMetaRepository;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -21,7 +21,6 @@ import java.util.List;
 import java.util.stream.Stream;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class GarbageCollector {
 
@@ -33,6 +32,42 @@ public class GarbageCollector {
     private final LocalStorageService localStorageService;
     private final NodeState nodeState;
     private final com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
+    private final com.vault.node.metrics.VaultMetrics vaultMetrics;
+
+    public GarbageCollector(
+            ObjectMetaRepository objectMetaRepository,
+            com.vault.node.repository.ReplicaRepository replicaRepository,
+            com.vault.node.repository.NodeRepository nodeRepository,
+            NodeRegistryService nodeRegistryService,
+            org.springframework.web.reactive.function.client.WebClient internalWebClient,
+            LocalStorageService localStorageService,
+            NodeState nodeState,
+            com.vault.node.security.MetadataIntegrityService metadataIntegrityService) {
+        this(objectMetaRepository, replicaRepository, nodeRepository, nodeRegistryService,
+                internalWebClient, localStorageService, nodeState, metadataIntegrityService, null);
+    }
+
+    @Autowired
+    public GarbageCollector(
+            ObjectMetaRepository objectMetaRepository,
+            com.vault.node.repository.ReplicaRepository replicaRepository,
+            com.vault.node.repository.NodeRepository nodeRepository,
+            NodeRegistryService nodeRegistryService,
+            org.springframework.web.reactive.function.client.WebClient internalWebClient,
+            LocalStorageService localStorageService,
+            NodeState nodeState,
+            com.vault.node.security.MetadataIntegrityService metadataIntegrityService,
+            @Autowired(required = false) com.vault.node.metrics.VaultMetrics vaultMetrics) {
+        this.objectMetaRepository = objectMetaRepository;
+        this.replicaRepository = replicaRepository;
+        this.nodeRepository = nodeRepository;
+        this.nodeRegistryService = nodeRegistryService;
+        this.internalWebClient = internalWebClient;
+        this.localStorageService = localStorageService;
+        this.nodeState = nodeState;
+        this.metadataIntegrityService = metadataIntegrityService;
+        this.vaultMetrics = vaultMetrics;
+    }
 
     @Value("${vault.cluster.node-secret}")
     private String nodeSecret;
@@ -95,38 +130,44 @@ public class GarbageCollector {
                 tombstoneThreshold, failedThreshold);
 
         for (ObjectMeta meta : toDelete) {
-            if (!verifyMetadataSafely(meta)) {
-                continue;
-            }
-            if (meta.getStatus() == ObjectStatus.TOMBSTONED) {
-                boolean priorAllCleared = true;
-                List<ObjectMeta> allVersions = objectMetaRepository.findByObjectIdOrderByVersionAsc(meta.getObjectId());
-                for (ObjectMeta oldVer : allVersions) {
-                    if (oldVer.getVersion() < meta.getVersion()) {
-                        if (!verifyMetadataSafely(oldVer)) {
-                            priorAllCleared = false;
-                            continue;
-                        }
-                        if (purgeReplicasForVersion(oldVer)) {
-                            objectMetaRepository.delete(oldVer);
-                        } else {
-                            priorAllCleared = false;
-                        }
-                    }
-                }
-                if (!priorAllCleared) {
-                    log.warn("GC: Deferring deletion of tombstone {} v{} until all prior versions' replicas clear.",
-                            meta.getObjectId(), meta.getVersion());
+            try {
+                if (!verifyMetadataSafely(meta)) {
                     continue;
                 }
-            }
+                if (meta.getStatus() == ObjectStatus.TOMBSTONED) {
+                    boolean priorAllCleared = true;
+                    List<ObjectMeta> allVersions = objectMetaRepository.findByObjectIdOrderByVersionAsc(meta.getObjectId());
+                    for (ObjectMeta oldVer : allVersions) {
+                        if (oldVer.getVersion() < meta.getVersion()) {
+                            if (!verifyMetadataSafely(oldVer)) {
+                                priorAllCleared = false;
+                                continue;
+                            }
+                            if (purgeReplicasForVersion(oldVer)) {
+                                objectMetaRepository.delete(oldVer);
+                            } else {
+                                priorAllCleared = false;
+                            }
+                        }
+                    }
+                    if (!priorAllCleared) {
+                        log.warn("GC: Deferring deletion of tombstone {} v{} until all prior versions' replicas clear.",
+                                meta.getObjectId(), meta.getVersion());
+                        continue;
+                    }
+                }
 
-            if (purgeReplicasForVersion(meta)) {
-                objectMetaRepository.delete(meta);
-                log.info("GC: Deleted metadata for {} v{} completely.", meta.getObjectId(), meta.getVersion());
-            } else {
-                log.warn("GC: Cannot delete metadata for {} v{} yet; replicas still remain.",
-                        meta.getObjectId(), meta.getVersion());
+                if (purgeReplicasForVersion(meta)) {
+                    objectMetaRepository.delete(meta);
+                    log.info("GC: Deleted metadata for {} v{} completely.", meta.getObjectId(), meta.getVersion());
+                } else {
+                    log.warn("GC: Cannot delete metadata for {} v{} yet; replicas still remain.",
+                            meta.getObjectId(), meta.getVersion());
+                }
+            } catch (Exception e) {
+                recordGcFailure();
+                log.error("GC sweep failed for candidate {} v{}; continuing with next candidate",
+                        meta.getObjectId(), meta.getVersion(), e);
             }
         }
 
@@ -134,12 +175,18 @@ public class GarbageCollector {
         List<ObjectMeta> superseded = objectMetaRepository.findSupersededActiveVersions(
                 ObjectStatus.ACTIVE, ObjectStatus.TOMBSTONED, supersededThreshold);
         for (ObjectMeta oldVer : superseded) {
-            if (!verifyMetadataSafely(oldVer)) {
-                continue;
-            }
-            if (purgeReplicasForVersion(oldVer)) {
-                objectMetaRepository.delete(oldVer);
-                log.info("GC: Purged superseded version {} v{}.", oldVer.getObjectId(), oldVer.getVersion());
+            try {
+                if (!verifyMetadataSafely(oldVer)) {
+                    continue;
+                }
+                if (purgeReplicasForVersion(oldVer)) {
+                    objectMetaRepository.delete(oldVer);
+                    log.info("GC: Purged superseded version {} v{}.", oldVer.getObjectId(), oldVer.getVersion());
+                }
+            } catch (Exception e) {
+                recordGcFailure();
+                log.error("GC sweep failed for superseded candidate {} v{}; continuing with next candidate",
+                        oldVer.getObjectId(), oldVer.getVersion(), e);
             }
         }
 
@@ -196,12 +243,19 @@ public class GarbageCollector {
                 deleteReplicaAndFile(r);
             } catch (Exception e) {
                 allCleaned = false;
+                recordGcFailure();
                 log.error("GC: Replica cleanup failed for {} v{} on node {}: {}",
                         r.getObjectId(), r.getVersion(), r.getNodeId(), e.getMessage());
             }
         }
         return allCleaned
                 && replicaRepository.findByObjectIdAndVersion(meta.getObjectId(), meta.getVersion()).isEmpty();
+    }
+
+    private void recordGcFailure() {
+        if (vaultMetrics != null) {
+            vaultMetrics.incrementGcFailures();
+        }
     }
 
     /**

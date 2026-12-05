@@ -338,6 +338,68 @@ class DeleteGcLifecycleRegressionTest {
         }
     }
 
+    @Test
+    void sweepIsolatesPerCandidateFailureIncrementsMetricAndContinues() throws Exception {
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry meterRegistry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        com.vault.node.metrics.VaultMetrics metrics = new com.vault.node.metrics.VaultMetrics(meterRegistry);
+
+        ObjectMetaRepository delegatingMetaRepo = mock(
+                ObjectMetaRepository.class,
+                org.mockito.AdditionalAnswers.delegatesTo(objectMetaRepository));
+        doThrow(new RuntimeException("simulated transient db error"))
+                .when(delegatingMetaRepo).delete(argThat(m -> m != null && "gc/poison.bin".equals(m.getObjectId())));
+
+        GarbageCollector resilientGc = new GarbageCollector(
+                delegatingMetaRepo, replicaRepository, nodeRepository, nodeRegistryService,
+                new WebClientConfig().internalWebClient(), localStorageService, nodeState,
+                metadataIntegrityService, metrics);
+        ReflectionTestUtils.setField(resilientGc, "dataDirStr", tempDir.toString());
+
+        saveObjectMeta("gc/poison.bin", 1L, 4L, "sha-poison", ObjectStatus.FAILED,
+                OffsetDateTime.now().minusHours(48));
+        saveObjectMeta("gc/healthy-survivor.bin", 1L, 4L, "sha-ok", ObjectStatus.FAILED,
+                OffsetDateTime.now().minusHours(48));
+
+        assertDoesNotThrow(resilientGc::sweep,
+                "Per-candidate failure inside GC sweep must be caught and isolated");
+
+        assertTrue(meterRegistry.counter("vault.gc.failures.total").count() >= 1.0,
+                "GC candidate failure must increment vault_gc_failures_total counter");
+        assertTrue(objectMetaRepository.findById(new ObjectMetaId("gc/poison.bin", 1L)).isPresent(),
+                "Failed candidate row remains for next sweep");
+        assertTrue(objectMetaRepository.findById(new ObjectMetaId("gc/healthy-survivor.bin", 1L)).isEmpty(),
+                "Subsequent healthy candidate must still be purged after earlier candidate threw");
+    }
+
+    @Test
+    void deleteSucceedsWhenPurgePriorVersionsThrowsAfterTombstoneCommit() {
+        MetadataService metaMock = mock(MetadataService.class);
+        ReplicationService repMock = mock(ReplicationService.class);
+        GarbageCollector gcMock = mock(GarbageCollector.class);
+        NodeState nsMock = mock(NodeState.class);
+
+        ObjectMeta existing = new ObjectMeta();
+        existing.setObjectId("best-effort/doc.bin");
+        existing.setVersion(1L);
+        existing.setDurabilityTier(DurabilityTier.STANDARD);
+        existing.setStatus(ObjectStatus.ACTIVE);
+
+        when(metaMock.findLatestActive("best-effort/doc.bin")).thenReturn(existing);
+        when(nsMock.getCurrentTerm()).thenReturn(3L);
+        when(metaMock.claimVersion("best-effort/doc.bin", 0L, "TOMBSTONE", 3L, DurabilityTier.STANDARD))
+                .thenReturn(2L);
+        doThrow(new RuntimeException("purge timed out"))
+                .when(gcMock).purgePriorVersions("best-effort/doc.bin", 2L);
+
+        ObjectService svc = new ObjectService(metaMock, repMock, nsMock, gcMock);
+
+        assertDoesNotThrow(() -> svc.delete("best-effort/doc.bin"),
+                "DELETE must treat purgePriorVersions as best-effort after tombstone commits");
+        verify(metaMock).commitTombstone("best-effort/doc.bin", 2L);
+        verify(metaMock, never()).rollbackVersion(anyString(), anyLong());
+    }
+
     private ObjectMeta saveObjectMeta(String id, long ver, long size, String sha, ObjectStatus st, OffsetDateTime ts) {
         ObjectMeta m = new ObjectMeta();
         m.setObjectId(id);
