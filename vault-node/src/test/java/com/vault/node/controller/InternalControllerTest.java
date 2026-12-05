@@ -302,6 +302,28 @@ class InternalControllerTest {
         verify(localStorageService, never()).replaceCorrupt(anyString(), anyLong(), anyString(), any());
     }
 
+    @Test
+    void testInternalAuthAcceptsCurrentAndPreviousSecretsAndRejectsOthers() {
+        String previousSecret = UUID.randomUUID().toString();
+        ReflectionTestUtils.setField(controller, "previousNodeSecretsString", previousSecret + ",second-prev-secret");
+
+        ResponseEntity<?> currentOk = controller.receiveHeartbeat(1L, UUID.randomUUID(), RUNTIME_NODE_CRED);
+        assertEquals(HttpStatus.OK, currentOk.getStatusCode());
+
+        ResponseEntity<?> prevOk = controller.receiveHeartbeat(1L, UUID.randomUUID(), previousSecret);
+        assertEquals(HttpStatus.OK, prevOk.getStatusCode(),
+                "Previous node secret must be accepted during zero-downtime secret rotation");
+
+        ResponseEntity<?> secondPrevOk = controller.receiveHeartbeat(1L, UUID.randomUUID(), "second-prev-secret");
+        assertEquals(HttpStatus.OK, secondPrevOk.getStatusCode());
+
+        ResponseEntity<?> wrongResp = controller.receiveHeartbeat(1L, UUID.randomUUID(), "unknown-secret");
+        assertEquals(HttpStatus.UNAUTHORIZED, wrongResp.getStatusCode());
+
+        ResponseEntity<?> blankResp = controller.receiveHeartbeat(1L, UUID.randomUUID(), "");
+        assertEquals(HttpStatus.UNAUTHORIZED, blankResp.getStatusCode());
+    }
+
     private static ObjectMeta meta(String objectId, long version, String checksum, long term, ObjectStatus status) {
         ObjectMeta meta = new ObjectMeta();
         meta.setObjectId(objectId);

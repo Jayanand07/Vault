@@ -71,11 +71,47 @@ class ContainerAndNetworkHardeningTest {
     @Autowired
     private WebClient internalWebClient;
 
+    @Autowired(required = false)
+    private com.vault.node.VaultNodeApplication.SchedulingConfiguration schedulingConfiguration;
+
     @Value("${vault.cluster.node-secret}")
     private String nodeSecret;
 
     @MockBean
     private HeartbeatService heartbeatService;
+
+    @Test
+    void gitattributesEnforcesLfAndSchedulingDefaultsTrue() throws Exception {
+        Path gitattributes = resolveRepoFile(".gitattributes");
+        String ga = Files.readString(gitattributes, StandardCharsets.UTF_8);
+        assertTrue(ga.lines().anyMatch(l -> l.trim().equals("* text=auto eol=lf")),
+                ".gitattributes must enforce '* text=auto eol=lf'");
+
+        assertNotNull(schedulingConfiguration,
+                "spring.task.scheduling.enabled must default to true in application context");
+
+        Path appYml = resolveRepoFile("vault-node/src/main/resources/application.yml");
+        String ymlText = Files.readString(appYml, StandardCharsets.UTF_8);
+        assertFalse(ymlText.contains("SPRING_TASK_SCHEDULING_ENABLED:false"),
+                "application.yml must not disable scheduling by default");
+        assertTrue(ymlText.contains("SPRING_TASK_SCHEDULING_ENABLED:true"),
+                "application.yml must explicitly default spring.task.scheduling.enabled to true");
+
+        Path composeFile = resolveRepoFile("docker-compose.yml");
+        String composeText = Files.readString(composeFile, StandardCharsets.UTF_8);
+        assertFalse(composeText.contains("SPRING_TASK_SCHEDULING_ENABLED: \"false\"")
+                        || composeText.contains("spring.task.scheduling.enabled=false"),
+                "docker-compose.yml must not disable scheduling");
+    }
+
+    @Test
+    void smokeComposeFailsInsteadOfGeneratingDefaultSecrets() throws Exception {
+        Path smokeScript = resolveRepoFile("scripts/smoke_compose.sh");
+        String content = Files.readString(smokeScript, StandardCharsets.UTF_8);
+        assertFalse(content.contains("rand_token"), "smoke_compose.sh must not generate default tokens");
+        assertFalse(content.contains("cat > .env"), "smoke_compose.sh must not auto-create .env with defaults");
+        assertTrue(content.contains("secrets/db_password.txt"), "smoke_compose.sh must check secrets/db_password.txt");
+    }
 
     @Test
     void dockerfileConfiguresNonRootUserAndHealthcheck() throws Exception {

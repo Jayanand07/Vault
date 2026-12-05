@@ -3,10 +3,14 @@ package com.vault.node.config;
 import com.vault.node.security.ApiKeyFilter;
 import com.vault.node.security.InternalEndpointFilter;
 import com.vault.node.security.RateLimitFilter;
+import com.vault.node.security.RequestCorrelationFilter;
+import com.vault.node.service.ApiKeyService;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
 import org.springframework.util.StringUtils;
 
 import java.util.Arrays;
@@ -30,6 +34,15 @@ public class SecurityConfig {
     private int internalPort;
 
     @Bean
+    public FilterRegistrationBean<RequestCorrelationFilter> requestCorrelationFilter() {
+        FilterRegistrationBean<RequestCorrelationFilter> registrationBean = new FilterRegistrationBean<>();
+        registrationBean.setFilter(new RequestCorrelationFilter());
+        registrationBean.addUrlPatterns("/*");
+        registrationBean.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        return registrationBean;
+    }
+
+    @Bean
     public FilterRegistrationBean<InternalEndpointFilter> internalEndpointFilter() {
         FilterRegistrationBean<InternalEndpointFilter> registrationBean = new FilterRegistrationBean<>();
         registrationBean.setFilter(new InternalEndpointFilter(internalPort));
@@ -39,14 +52,14 @@ public class SecurityConfig {
     }
 
     @Bean
-    public FilterRegistrationBean<ApiKeyFilter> apiKeyFilter() {
+    public FilterRegistrationBean<ApiKeyFilter> apiKeyFilter(ObjectProvider<ApiKeyService> apiKeyServiceProvider) {
         FilterRegistrationBean<ApiKeyFilter> registrationBean = new FilterRegistrationBean<>();
         
         List<String> keys = StringUtils.hasText(apiKeysString) 
             ? Arrays.stream(apiKeysString.split(",")).map(String::trim).collect(Collectors.toList())
             : Collections.emptyList();
             
-        registrationBean.setFilter(new ApiKeyFilter(keys));
+        registrationBean.setFilter(new ApiKeyFilter(keys, apiKeyServiceProvider.getIfAvailable()));
         registrationBean.addUrlPatterns("/api/*", "/s3/*");
         registrationBean.setOrder(1); // Execute first
         

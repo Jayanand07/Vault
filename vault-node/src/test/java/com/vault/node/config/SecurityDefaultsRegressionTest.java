@@ -36,11 +36,13 @@ class SecurityDefaultsRegressionTest {
         MockEnvironment env = new MockEnvironment();
 
         String nodeSecret = env.resolvePlaceholders(props.getProperty("vault.cluster.node-secret", ""));
+        String prevNodeSecrets = env.resolvePlaceholders(props.getProperty("vault.cluster.previous-node-secrets", ""));
         String apiKeys = env.resolvePlaceholders(props.getProperty("vault.security.api-keys", ""));
         String dbPassword = env.resolvePlaceholders(props.getProperty("spring.datasource.password", ""));
         String showDetails = env.resolvePlaceholders(props.getProperty("management.endpoint.health.show-details", ""));
 
         assertTrue(nodeSecret.isBlank(), "vault.cluster.node-secret must have no default outside dev profile");
+        assertTrue(prevNodeSecrets.isBlank(), "vault.cluster.previous-node-secrets must have no plaintext default");
         assertTrue(apiKeys.isBlank(), "vault.security.api-keys must have no default outside dev profile");
         assertTrue(dbPassword.isBlank(), "spring.datasource.password must have no default outside dev profile");
         assertNotEquals("always", showDetails.toLowerCase(),
@@ -85,6 +87,20 @@ class SecurityDefaultsRegressionTest {
                 )
                 .run(context -> assertNotNull(context.getStartupFailure(),
                         "Node must reject exposed dev/test API keys outside dev profile"));
+    }
+
+    @Test
+    void productionSafetyCheckRejectsExposedDefaultInPreviousNodeSecret() {
+        contextRunner
+                .withPropertyValues(
+                        "spring.datasource.password=" + TestEphemeralCredentials.dbCredential(),
+                        "vault.cluster.node-secret=" + TestEphemeralCredentials.nodeCredential(),
+                        "vault.cluster.previous-node-secrets=changeme",
+                        "vault.security.api-keys=" + TestEphemeralCredentials.clientKey(),
+                        "vault.security.metadata-hmac.key=" + TestEphemeralCredentials.metadataHmacKey()
+                )
+                .run(context -> assertNotNull(context.getStartupFailure(),
+                        "Node must reject exposed default secrets in vault.cluster.previous-node-secrets"));
     }
 
     @Test

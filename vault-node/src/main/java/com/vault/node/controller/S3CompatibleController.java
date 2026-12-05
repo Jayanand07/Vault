@@ -71,16 +71,16 @@ public class S3CompatibleController {
                         .build();
             }
 
-            return response;
+            return com.vault.node.security.ErrorResponses.adaptS3Response(request, response);
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (UploadSpooler.UnsupportedUploadMediaTypeException e) {
-            return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE).body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(request, HttpStatus.UNSUPPORTED_MEDIA_TYPE, "InvalidArgument", e.getMessage());
         } catch (UploadSpooler.PayloadTooLargeException e) {
-            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(request, HttpStatus.PAYLOAD_TOO_LARGE, "EntityTooLarge", e.getMessage());
         } catch (Exception e) {
             log.error("S3 PUT failed", e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(e.getMessage());
+            return com.vault.node.security.ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
         } finally {
             if (tempFile != null) {
                 try {
@@ -102,12 +102,13 @@ public class S3CompatibleController {
         try {
             String objectId = extractObjectId(bucket, request);
             validator.validateOrThrow(objectId);
-            return vaultController.getObject(objectId, response);
+            return com.vault.node.security.ErrorResponses.adaptS3Response(
+                    request, vaultController.getObject(objectId, response));
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (Exception e) {
             log.error("S3 GET failed", e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return com.vault.node.security.ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -127,12 +128,12 @@ public class S3CompatibleController {
             if (response.getStatusCode().is2xxSuccessful()) {
                 return ResponseEntity.noContent().build();
             }
-            return response;
+            return com.vault.node.security.ErrorResponses.adaptS3Response(request, response);
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (Exception e) {
             log.error("S3 DELETE failed", e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return com.vault.node.security.ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 }

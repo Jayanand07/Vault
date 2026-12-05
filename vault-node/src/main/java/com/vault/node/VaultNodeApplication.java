@@ -14,7 +14,7 @@ public class VaultNodeApplication {
     @Configuration
     @EnableScheduling
     @ConditionalOnProperty(name = "spring.task.scheduling.enabled", havingValue = "true", matchIfMissing = true)
-    static class SchedulingConfiguration {
+    public static class SchedulingConfiguration {
     }
 
     public static void main(String[] args) {

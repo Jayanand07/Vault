@@ -144,10 +144,12 @@ class PostgresSchemaMigrationIntegrationTest {
                     .locations("classpath:db/migration")
                     .load()
                     .migrate();
-            assertTrue(result.migrationsExecuted >= 9, "Expected V1..V9 migrations on fresh Postgres database");
+            assertTrue(result.migrationsExecuted >= 10, "Expected V1..V10 migrations on fresh Postgres database");
             assertEquals("character varying", columnDataType(ds, "idempotency_keys", "fingerprint"));
             assertEquals(64, columnMaxLength(ds, "idempotency_keys", "fingerprint"));
             assertEquals("character varying", columnDataType(ds, "idempotency_keys", "owner_token"));
+            assertEquals("uuid", columnDataType(ds, "api_keys", "id"));
+            assertEquals("ARRAY", columnDataType(ds, "api_keys", "scopes"));
 
             EntityManagerFactory emf = validateHibernateEntities(ds);
             try {
@@ -156,6 +158,7 @@ class PostgresSchemaMigrationIntegrationTest {
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.Node.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ElectionState.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.IdempotencyKey.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ApiKey.class));
             } finally {
                 emf.close();
             }
@@ -181,13 +184,20 @@ class PostgresSchemaMigrationIntegrationTest {
                         "VALUES ('legacy-v8-inflight', 'IN_PROGRESS')");
             }
 
-            // 3. Upgrade through V9
+            // 3. Upgrade through V9 (followed by latest V10)
             var upgrade = Flyway.configure()
+                    .dataSource(ds)
+                    .locations("classpath:db/migration")
+                    .target("9")
+                    .load()
+                    .migrate();
+            assertEquals(1, upgrade.migrationsExecuted, "Expected exactly V9 migration to execute on V8 schema");
+            var latest = Flyway.configure()
                     .dataSource(ds)
                     .locations("classpath:db/migration")
                     .load()
                     .migrate();
-            assertEquals(1, upgrade.migrationsExecuted, "Expected exactly V9 migration to execute on V8 schema");
+            assertTrue(latest.migrationsExecuted >= 1, "Expected V10 migration to execute cleanly after V9");
 
             // 4. Assert legacy rows survived intact and Hibernate entity validation passes
             try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement();
