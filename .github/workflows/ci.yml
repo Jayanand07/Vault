@@ -62,6 +62,9 @@ jobs:
     - name: Docker Build and 3-Node Compose Smoke Test
       run: bash scripts/smoke_compose.sh
 
+    - name: 3-Node Compose Leader-Kill Chaos Test
+      run: python3 scripts/chaos_compose_leader_kill.py
+
     - name: Publish Surefire and Compose Logs on Failure
       if: failure()
       uses: actions/upload-artifact@v4
