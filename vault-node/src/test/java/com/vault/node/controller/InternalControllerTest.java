@@ -223,6 +223,85 @@ class InternalControllerTest {
         verify(replicaRepository, never()).save(any());
     }
 
+    @Test
+    void testRepairPushAcceptsActiveObjectMatchingChecksumAndCallsReplaceCorrupt() throws Exception {
+        byte[] data = "active rebalance payload".getBytes();
+        String checksum = ChecksumUtil.sha256(data);
+
+        when(nodeState.getCurrentTerm()).thenReturn(3L);
+        lenient().when(objectMetaRepository.findById(new ObjectMetaId("obj-rebalance", 1L)))
+                .thenReturn(Optional.of(meta("obj-rebalance", 1L, checksum, 1L, ObjectStatus.ACTIVE)));
+        when(request.getInputStream()).thenReturn(streamOf(data));
+        when(nodeRegistryService.getSelfNodeId()).thenReturn(UUID.randomUUID());
+
+        ResponseEntity<?> response = controller.repairPush(
+                RUNTIME_NODE_CRED, checksum, 1L, 3L, "obj-rebalance", request);
+
+        assertEquals(HttpStatus.OK, response.getStatusCode());
+        verify(localStorageService, times(1))
+                .replaceCorrupt(eq("obj-rebalance"), eq(1L), eq(checksum), any());
+        verify(localStorageService, never()).store(anyString(), anyLong(), any());
+        verify(replicaRepository, times(1)).save(any());
+    }
+
+    @Test
+    void testRepairPushRejectsNonActiveObjectStatus() throws Exception {
+        byte[] data = "not active".getBytes();
+        String checksum = ChecksumUtil.sha256(data);
+
+        when(nodeState.getCurrentTerm()).thenReturn(2L);
+        lenient().when(objectMetaRepository.findById(new ObjectMetaId("obj-pending", 1L)))
+                .thenReturn(Optional.of(meta("obj-pending", 1L, checksum, 2L, ObjectStatus.PENDING)));
+        lenient().when(objectMetaRepository.findById(new ObjectMetaId("obj-tomb", 1L)))
+                .thenReturn(Optional.of(meta("obj-tomb", 1L, checksum, 2L, ObjectStatus.TOMBSTONED)));
+        lenient().when(request.getInputStream()).thenReturn(streamOf(data));
+
+        ResponseEntity<?> pendingResp = controller.repairPush(
+                RUNTIME_NODE_CRED, checksum, 1L, 2L, "obj-pending", request);
+        ResponseEntity<?> tombResp = controller.repairPush(
+                RUNTIME_NODE_CRED, checksum, 1L, 2L, "obj-tomb", request);
+
+        assertEquals(HttpStatus.CONFLICT, pendingResp.getStatusCode());
+        assertEquals(HttpStatus.CONFLICT, tombResp.getStatusCode());
+        verify(localStorageService, never()).replaceCorrupt(anyString(), anyLong(), anyString(), any());
+        verify(replicaRepository, never()).save(any());
+    }
+
+    @Test
+    void testRepairPushRejectsMetadataChecksumMismatch() throws Exception {
+        byte[] data = "payload".getBytes();
+        String headerChecksum = ChecksumUtil.sha256(data);
+        String dbChecksum = ChecksumUtil.sha256("different".getBytes());
+
+        when(nodeState.getCurrentTerm()).thenReturn(2L);
+        lenient().when(objectMetaRepository.findById(new ObjectMetaId("obj-bad-chk", 1L)))
+                .thenReturn(Optional.of(meta("obj-bad-chk", 1L, dbChecksum, 1L, ObjectStatus.ACTIVE)));
+        lenient().when(request.getInputStream()).thenReturn(streamOf(data));
+
+        ResponseEntity<?> response = controller.repairPush(
+                RUNTIME_NODE_CRED, headerChecksum, 1L, 2L, "obj-bad-chk", request);
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        verify(localStorageService, never()).replaceCorrupt(anyString(), anyLong(), anyString(), any());
+        verify(replicaRepository, never()).save(any());
+    }
+
+    @Test
+    void testRepairPushRejectsStaleTermAndUnauthorized() throws Exception {
+        byte[] data = "payload".getBytes();
+        String checksum = ChecksumUtil.sha256(data);
+
+        ResponseEntity<?> unauthorized = controller.repairPush(
+                "wrong-secret", checksum, 1L, 2L, "obj-1", request);
+        assertEquals(HttpStatus.UNAUTHORIZED, unauthorized.getStatusCode());
+
+        when(nodeState.getCurrentTerm()).thenReturn(5L);
+        ResponseEntity<?> stale = controller.repairPush(
+                RUNTIME_NODE_CRED, checksum, 1L, 4L, "obj-1", request);
+        assertEquals(HttpStatus.CONFLICT, stale.getStatusCode());
+        verify(localStorageService, never()).replaceCorrupt(anyString(), anyLong(), anyString(), any());
+    }
+
     private static ObjectMeta meta(String objectId, long version, String checksum, long term, ObjectStatus status) {
         ObjectMeta meta = new ObjectMeta();
         meta.setObjectId(objectId);

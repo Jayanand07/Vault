@@ -1,11 +1,13 @@
 package com.vault.node.controller;
 
 import com.vault.common.model.ObjectStatus;
+import com.vault.common.model.ReplicaStatus;
 import com.vault.common.util.ChecksumUtil;
 import com.vault.node.election.ElectionService;
 import com.vault.node.model.ObjectMeta;
 import com.vault.node.model.ObjectMetaId;
 import com.vault.node.model.Replica;
+import com.vault.node.model.ReplicaId;
 import com.vault.node.repository.ObjectMetaRepository;
 import com.vault.node.repository.ReplicaRepository;
 import com.vault.node.security.ObjectIdValidator;
@@ -26,6 +28,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
+import java.time.OffsetDateTime;
+import java.util.UUID;
 
 @RestController
 @RequestMapping("/internal")
@@ -77,6 +81,33 @@ public class InternalController {
             @RequestHeader("X-Vault-Term") long term,
             @RequestHeader("X-Vault-Object-Id") String objectId,
             HttpServletRequest request) {
+        return handleReplicaWrite(secret, expectedChecksum, version, term, objectId, request, false);
+    }
+
+    /**
+     * Authenticated endpoint for ReadRepair and Rebalance pushes of already-committed ACTIVE versions.
+     * Enforces {@code ObjectStatus.ACTIVE} and metadata checksum matching without requiring PENDING status,
+     * and quarantines any corrupt existing local {@code .dat} file via {@link LocalStorageService#replaceCorrupt}.
+     */
+    @PostMapping("/repair-push")
+    public ResponseEntity<?> repairPush(
+            @RequestHeader("X-Vault-Node-Secret") String secret,
+            @RequestHeader("X-Vault-Checksum") String expectedChecksum,
+            @RequestHeader("X-Vault-Version") long version,
+            @RequestHeader("X-Vault-Term") long term,
+            @RequestHeader("X-Vault-Object-Id") String objectId,
+            HttpServletRequest request) {
+        return handleReplicaWrite(secret, expectedChecksum, version, term, objectId, request, true);
+    }
+
+    private ResponseEntity<?> handleReplicaWrite(
+            String secret,
+            String expectedChecksum,
+            long version,
+            long term,
+            String objectId,
+            HttpServletRequest request,
+            boolean repairPushMode) {
 
         if (!isAuthorized(secret)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
@@ -93,7 +124,8 @@ public class InternalController {
             return ResponseEntity.status(HttpStatus.CONFLICT).body("Stale term");
         }
 
-        ResponseEntity<?> preCheckRejection = validatePendingObjectMetadata(objectId, version, expectedChecksum, term);
+        ResponseEntity<?> preCheckRejection = validateReplicaMetadata(
+                objectId, version, expectedChecksum, term, repairPushMode);
         if (preCheckRejection != null) {
             return preCheckRejection;
         }
@@ -105,7 +137,8 @@ public class InternalController {
 
         Path tempFile = null;
         try {
-            tempFile = Files.createTempFile("vault-internal-replicate-", ".tmp");
+            tempFile = Files.createTempFile(
+                    repairPushMode ? "vault-internal-repair-" : "vault-internal-replicate-", ".tmp");
             java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
             long totalBytes = 0L;
             byte[] buffer = new byte[8192];
@@ -131,31 +164,50 @@ public class InternalController {
                 return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Checksum mismatch");
             }
 
-            ResponseEntity<?> postStreamRejection = validatePendingObjectMetadata(objectId, version, expectedChecksum, term);
+            ResponseEntity<?> postStreamRejection = validateReplicaMetadata(
+                    objectId, version, expectedChecksum, term, repairPushMode);
             if (postStreamRejection != null) {
                 return postStreamRejection;
             }
 
-            // Store locally (immutable version enforcement)
+            UUID selfNodeId = nodeRegistryService.getSelfNodeId();
             try (InputStream fileIs = Files.newInputStream(tempFile)) {
-                localStorageService.store(objectId, version, fileIs);
+                if (repairPushMode) {
+                    localStorageService.replaceCorrupt(objectId, version, expectedChecksum, fileIs);
+                } else {
+                    localStorageService.store(objectId, version, fileIs);
+                }
             }
 
-            // Record replica in DB
-            Replica replica = new Replica();
-            replica.setObjectId(objectId);
-            replica.setVersion(version);
-            replica.setNodeId(nodeRegistryService.getSelfNodeId());
-            replica.setChecksumSha256(actualChecksum);
-            replicaRepository.save(replica);
+            if (repairPushMode) {
+                Replica replica = replicaRepository.findById(new ReplicaId(objectId, version, selfNodeId))
+                        .orElseGet(() -> {
+                            Replica r = new Replica();
+                            r.setObjectId(objectId);
+                            r.setVersion(version);
+                            r.setNodeId(selfNodeId);
+                            return r;
+                        });
+                replica.setChecksumSha256(actualChecksum);
+                replica.setStatus(ReplicaStatus.HEALTHY);
+                replica.setVerifiedAt(OffsetDateTime.now());
+                replicaRepository.save(replica);
+            } else {
+                Replica replica = new Replica();
+                replica.setObjectId(objectId);
+                replica.setVersion(version);
+                replica.setNodeId(selfNodeId);
+                replica.setChecksumSha256(actualChecksum);
+                replicaRepository.save(replica);
+            }
 
             return ResponseEntity.ok().build();
 
-        } catch (java.nio.file.FileAlreadyExistsException e) {
-            log.warn("Immutable version conflict during replication for {} v{}: {}", objectId, version, e.getMessage());
+        } catch (java.nio.file.FileAlreadyExistsException | LocalStorageService.CorruptReplicaException e) {
+            log.warn("Replica write rejected for {} v{}: {}", objectId, version, e.getMessage());
             return ResponseEntity.status(HttpStatus.CONFLICT).body("Immutable version conflict");
         } catch (Exception e) {
-            log.error("Internal replication failed for {}", objectId, e);
+            log.error("Internal replica write failed for {}", objectId, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         } finally {
             if (tempFile != null) {
@@ -166,24 +218,32 @@ public class InternalController {
         }
     }
 
-    private ResponseEntity<?> validatePendingObjectMetadata(
-            String objectId, long version, String expectedChecksum, long term) {
+    private ResponseEntity<?> validateReplicaMetadata(
+            String objectId, long version, String expectedChecksum, long term, boolean repairPushMode) {
         ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version)).orElse(null);
         if (meta == null) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body("No objects metadata row for " + objectId + " v" + version);
         }
-        if (meta.getStatus() != ObjectStatus.PENDING) {
+        ObjectStatus requiredStatus = repairPushMode ? ObjectStatus.ACTIVE : ObjectStatus.PENDING;
+        if (meta.getStatus() != requiredStatus) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body("Object version " + objectId + " v" + version + " is not PENDING (" + meta.getStatus() + ")");
+                    .body("Object version " + objectId + " v" + version + " is not " + requiredStatus + " (" + meta.getStatus() + ")");
         }
         if (expectedChecksum == null || !expectedChecksum.equals(meta.getChecksumSha256())) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body("Replication checksum does not match PENDING metadata");
+                    .body("Replication checksum does not match " + requiredStatus + " metadata");
         }
-        if (meta.getTerm() == null || meta.getTerm() != term) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body("Replication term " + term + " does not match PENDING metadata term " + meta.getTerm());
+        if (repairPushMode) {
+            if (meta.getTerm() != null && term < meta.getTerm()) {
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body("Repair term " + term + " precedes metadata term " + meta.getTerm());
+            }
+        } else {
+            if (meta.getTerm() == null || meta.getTerm() != term) {
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body("Replication term " + term + " does not match PENDING metadata term " + meta.getTerm());
+            }
         }
         return null;
     }

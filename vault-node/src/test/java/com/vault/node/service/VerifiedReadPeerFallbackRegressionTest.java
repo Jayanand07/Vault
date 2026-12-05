@@ -316,7 +316,7 @@ class VerifiedReadPeerFallbackRegressionTest {
                 os.write(payload);
             }
         });
-        peerServer.createContext("/internal/replicate", exchange -> {
+        peerServer.createContext("/internal/repair-push", exchange -> {
             receivedTerm.set(exchange.getRequestHeaders().getFirst("X-Vault-Term"));
             receivedPushBytes.set(exchange.getRequestBody().readAllBytes());
             exchange.sendResponseHeaders(200, -1);
