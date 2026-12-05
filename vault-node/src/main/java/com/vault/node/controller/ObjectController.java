@@ -98,14 +98,14 @@ public class ObjectController {
                     + (request.getQueryString() != null ? "?" + request.getQueryString() : "");
             return putObject(objectId, idempotencyKey, tier, tempFile, apiKeyId, request.getMethod(), canonicalTarget);
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
         } catch (UploadSpooler.UnsupportedUploadMediaTypeException e) {
-            return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE).body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", e.getMessage());
         } catch (UploadSpooler.PayloadTooLargeException e) {
-            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", e.getMessage());
         } catch (Exception e) {
             log.error("Failed to spool upload", e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to process upload");
         } finally {
             if (tempFile != null) {
                 try {
@@ -142,7 +142,8 @@ public class ObjectController {
             if (!nodeState.isLeader()) {
                 String leaderAddr = nodeState.getLeaderAddress();
                 if (leaderAddr == null) {
-                    return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body("No leader - retry later");
+                    return com.vault.node.security.ErrorResponses.entity(
+                            HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "No leader - retry later");
                 }
                 URI redirectUri = UriComponentsBuilder.fromHttpUrl("http://" + leaderAddr + "/api/v1/objects")
                         .queryParam("key", objectId)
@@ -169,12 +170,14 @@ public class ObjectController {
                         .body(idempotencyService.deserializePayload(claim.responsePayload()));
             }
             if (claim.status() == IdempotencyService.ClaimStatus.FINGERPRINT_MISMATCH) {
-                return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
-                        .body(Map.of("error", "Idempotency key reused with a different request fingerprint"));
+                return com.vault.node.security.ErrorResponses.entity(
+                        HttpStatus.UNPROCESSABLE_ENTITY,
+                        "IDEMPOTENCY_CONFLICT",
+                        "Idempotency key reused with a different request fingerprint");
             }
             if (claim.status() == IdempotencyService.ClaimStatus.IN_PROGRESS) {
-                return ResponseEntity.status(HttpStatus.CONFLICT)
-                        .body(Map.of("error", "Request already in progress"));
+                return com.vault.node.security.ErrorResponses.entity(
+                        HttpStatus.CONFLICT, "CONFLICT", "Request already in progress");
             }
             idempotencyClaimed = hasIdempotencyKey && claim.scopedKey() != null;
             claimedScopedKey = claim.scopedKey();
@@ -233,29 +236,31 @@ public class ObjectController {
             if (idempotencyClaimed) {
                 idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
             }
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
         } catch (com.vault.common.exception.StaleLeaderException e) {
             if (idempotencyClaimed) {
                 idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
             }
-            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.CONFLICT, "STALE_LEADER", e.getMessage());
         } catch (com.vault.common.exception.InsufficientQuorumException e) {
             if (idempotencyClaimed) {
                 idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
             }
-            return ResponseEntity.status(507).body(e.getMessage());
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.INSUFFICIENT_STORAGE, "INSUFFICIENT_QUORUM", e.getMessage());
         } catch (MetadataIntegrityException e) {
             if (idempotencyClaimed) {
                 idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
             }
             log.error("Metadata integrity check failed while storing object {}", objectId);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Metadata integrity verification failed");
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Metadata integrity verification failed");
         } catch (Exception e) {
             log.error("Failed to store object {}", objectId, e);
             if (idempotencyClaimed) {
                 idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
             }
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Failed to store object");
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to store object");
         }
     }
 
@@ -292,7 +297,8 @@ public class ObjectController {
             // 1. Metadata first!
             ObjectMeta meta = metadataService.findLatestActive(objectId);
             if (meta == null) {
-                return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Object not found");
+                return com.vault.node.security.ErrorResponses.entity(
+                        HttpStatus.NOT_FOUND, "NOT_FOUND", "Object not found");
             }
 
             long expectedVersion = meta.getVersion();
@@ -380,17 +386,22 @@ public class ObjectController {
                 return builder.body(new InputStreamResource(bodyStream));
             }
 
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body("Insufficient verified replicas available to meet read quorum (" + successfulReads + "/" + readQuorum + ")");
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR,
+                    "INSUFFICIENT_QUORUM",
+                    "Insufficient verified replicas available to meet read quorum (" + successfulReads + "/" + readQuorum + ")");
 
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
         } catch (MetadataIntegrityException e) {
             log.error("Metadata integrity check failed while reading object {}", objectId);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Metadata integrity verification failed");
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Metadata integrity verification failed");
         } catch (Exception e) {
             log.error("Failed to read object {}", objectId, e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(e.getMessage());
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", e.getMessage());
         } finally {
             if (!responseOwnsStream) {
                 if (localVerifiedStream != null) {
@@ -440,7 +451,8 @@ public class ObjectController {
             objectIdValidator.validateOrThrow(objectId);
             ObjectMeta meta = metadataService.findLatestActive(objectId);
             if (meta == null) {
-                return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "Object not found or tombstoned"));
+                return com.vault.node.security.ErrorResponses.entity(
+                        HttpStatus.NOT_FOUND, "NOT_FOUND", "Object not found or tombstoned");
             }
 
             var replicas = replicaRepository.findByObjectIdAndVersion(objectId, meta.getVersion());
@@ -477,14 +489,15 @@ public class ObjectController {
                 Map.entry("createdAt", meta.getCreatedAt() != null ? meta.getCreatedAt().toString() : "")
             ));
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
         } catch (MetadataIntegrityException e) {
             log.error("Metadata integrity check failed while inspecting object {}", objectId);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Map.of("error", "Metadata integrity verification failed"));
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Metadata integrity verification failed");
         } catch (Exception e) {
             log.error("Failed to inspect object {}", objectId, e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", e.getMessage());
         }
     }
 
@@ -509,10 +522,11 @@ public class ObjectController {
             ));
         } catch (MetadataIntegrityException e) {
             log.error("Metadata integrity check failed while listing objects with prefix '{}'", prefix);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Map.of("error", "Metadata integrity verification failed"));
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Metadata integrity verification failed");
         } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Failed to list objects");
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to list objects");
         }
     }
 
@@ -534,7 +548,8 @@ public class ObjectController {
             if (!nodeState.isLeader()) {
                 String leaderAddr = nodeState.getLeaderAddress();
                 if (leaderAddr == null) {
-                    return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body("No leader - retry later");
+                    return com.vault.node.security.ErrorResponses.entity(
+                            HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "No leader - retry later");
                 }
                 URI redirectUri = UriComponentsBuilder.fromHttpUrl("http://" + leaderAddr + "/api/v1/objects")
                         .queryParam("key", objectId)
@@ -551,19 +566,21 @@ public class ObjectController {
             return ResponseEntity.noContent().build();
             
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
         } catch (com.vault.common.exception.StaleLeaderException e) {
-            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.CONFLICT, "STALE_LEADER", e.getMessage());
         } catch (MetadataIntegrityException e) {
             log.error("Metadata integrity check failed while deleting object {}", objectId);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Map.of("error", "Metadata integrity verification failed"));
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Metadata integrity verification failed");
         } catch (Exception e) {
             log.error("Failed to delete object {}", objectId, e);
             if (e instanceof com.vault.common.exception.InsufficientQuorumException) {
-                return ResponseEntity.status(507).body(e.getMessage());
+                return com.vault.node.security.ErrorResponses.entity(
+                        HttpStatus.INSUFFICIENT_STORAGE, "INSUFFICIENT_QUORUM", e.getMessage());
             }
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(e.getMessage());
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", e.getMessage());
         }
     }
 }

@@ -7,6 +7,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
@@ -49,8 +50,12 @@ public class ApiKeyFilter extends OncePerRequestFilter {
 
         if (bootstrapAdminKeys.isEmpty() && apiKeyService == null) {
             log.warn("API Key validation rejected - no API keys configured (fail-closed)");
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.getWriter().write("API access disabled: No valid API keys configured");
+            ErrorResponses.writeFilterError(
+                    request,
+                    response,
+                    HttpStatus.UNAUTHORIZED,
+                    "UNAUTHORIZED",
+                    "API access disabled: No valid API keys configured");
             return;
         }
 
@@ -59,8 +64,12 @@ public class ApiKeyFilter extends OncePerRequestFilter {
         if (authenticated.isEmpty()) {
             String maskedKey = apiKey == null ? "null" : (apiKey.length() > 4 ? apiKey.substring(0, 4) + "***" : "***");
             log.warn("Unauthorized API access attempt to {} with key {}", path, maskedKey);
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.getWriter().write("Invalid, revoked, or missing X-API-Key");
+            ErrorResponses.writeFilterError(
+                    request,
+                    response,
+                    HttpStatus.UNAUTHORIZED,
+                    "UNAUTHORIZED",
+                    "Invalid, revoked, or missing X-API-Key");
             return;
         }
 
@@ -69,8 +78,12 @@ public class ApiKeyFilter extends OncePerRequestFilter {
         if (!hasScope(auth.scopes(), requiredScope)) {
             log.warn("Forbidden API access to {} {} for apiKeyId={} (missing scope {})",
                     request.getMethod(), path, auth.apiKeyId(), requiredScope);
-            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
-            response.getWriter().write("Forbidden: insufficient scope (" + requiredScope + " required)");
+            ErrorResponses.writeFilterError(
+                    request,
+                    response,
+                    HttpStatus.FORBIDDEN,
+                    "FORBIDDEN",
+                    "Forbidden: insufficient scope (" + requiredScope + " required)");
             return;
         }
 

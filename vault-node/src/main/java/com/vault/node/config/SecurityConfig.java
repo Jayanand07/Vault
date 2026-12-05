@@ -3,12 +3,14 @@ package com.vault.node.config;
 import com.vault.node.security.ApiKeyFilter;
 import com.vault.node.security.InternalEndpointFilter;
 import com.vault.node.security.RateLimitFilter;
+import com.vault.node.security.RequestCorrelationFilter;
 import com.vault.node.service.ApiKeyService;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
 import org.springframework.util.StringUtils;
 
 import java.util.Arrays;
@@ -30,6 +32,15 @@ public class SecurityConfig {
 
     @Value("${vault.internal.port:0}")
     private int internalPort;
+
+    @Bean
+    public FilterRegistrationBean<RequestCorrelationFilter> requestCorrelationFilter() {
+        FilterRegistrationBean<RequestCorrelationFilter> registrationBean = new FilterRegistrationBean<>();
+        registrationBean.setFilter(new RequestCorrelationFilter());
+        registrationBean.addUrlPatterns("/*");
+        registrationBean.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        return registrationBean;
+    }
 
     @Bean
     public FilterRegistrationBean<InternalEndpointFilter> internalEndpointFilter() {

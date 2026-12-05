@@ -39,7 +39,7 @@ public class AdminKeyController {
     }
 
     @DeleteMapping("/{id}")
-    public ResponseEntity<Void> revokeKey(@PathVariable("id") String rawId) {
+    public ResponseEntity<?> revokeKey(@PathVariable("id") String rawId) {
         UUID id;
         try {
             id = UUID.fromString(rawId);
@@ -47,7 +47,8 @@ public class AdminKeyController {
             throw new IllegalArgumentException("Invalid API key UUID: " + rawId);
         }
         if (!apiKeyService.revokeKey(id)) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.NOT_FOUND, "NOT_FOUND", "API key not found: " + rawId);
         }
         return ResponseEntity.noContent().build();
     }
