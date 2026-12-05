@@ -57,7 +57,8 @@ class PostgresSchemaMigrationIntegrationTest {
             assertEquals("character", columnDataType(ds, "objects", "checksum_sha256"));
             assertEquals("character", columnDataType(ds, "replicas", "checksum_sha256"));
 
-            Throwable err = assertThrows(Throwable.class, () -> validateHibernateEntities(ds),
+            Throwable err = assertThrows(Throwable.class,
+                    () -> validateHibernateEntities(ds, com.vault.node.model.ObjectMeta.class),
                     "V1..V6 CHAR(64) checksum columns must fail Hibernate ddl-auto=validate");
             String msg = flattenMessages(err).toLowerCase();
             assertTrue(msg.contains("checksum_sha256") && msg.contains("bpchar"),
@@ -161,10 +162,71 @@ class PostgresSchemaMigrationIntegrationTest {
         });
     }
 
-    private static EntityManagerFactory validateHibernateEntities(DataSource ds) {
+    @Test
+    void upgradeFromV8ToV9PreservesLegacyIdempotencyRows() throws Exception {
+        postgres.withFreshDatabase("upgrade_v9", ds -> {
+            // 1. Migrate strictly to V8
+            Flyway.configure()
+                    .dataSource(ds)
+                    .locations("classpath:db/migration")
+                    .target("8")
+                    .load()
+                    .migrate();
+
+            // 2. Seed sample V8 idempotency_keys rows (DONE + IN_PROGRESS)
+            try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+                stmt.execute("INSERT INTO idempotency_keys (key, status, response_code, response_payload) " +
+                        "VALUES ('legacy-v8-done', 'DONE', 201, '{\"objectId\":\"legacy/a.txt\",\"version\":1}'::jsonb)");
+                stmt.execute("INSERT INTO idempotency_keys (key, status) " +
+                        "VALUES ('legacy-v8-inflight', 'IN_PROGRESS')");
+            }
+
+            // 3. Upgrade through V9
+            var upgrade = Flyway.configure()
+                    .dataSource(ds)
+                    .locations("classpath:db/migration")
+                    .load()
+                    .migrate();
+            assertEquals(1, upgrade.migrationsExecuted, "Expected exactly V9 migration to execute on V8 schema");
+
+            // 4. Assert legacy rows survived intact and Hibernate entity validation passes
+            try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery(
+                         "SELECT key, status, response_code, fingerprint, owner_token, lease_expires_at FROM idempotency_keys ORDER BY key")) {
+                assertTrue(rs.next());
+                assertEquals("legacy-v8-done", rs.getString("key"));
+                assertEquals("DONE", rs.getString("status"));
+                assertEquals(201, rs.getInt("response_code"));
+                assertNull(rs.getString("fingerprint"));
+                assertNull(rs.getString("owner_token"));
+                assertNull(rs.getTimestamp("lease_expires_at"));
+
+                assertTrue(rs.next());
+                assertEquals("legacy-v8-inflight", rs.getString("key"));
+                assertEquals("IN_PROGRESS", rs.getString("status"));
+                assertFalse(rs.next());
+            }
+
+            EntityManagerFactory emf = validateHibernateEntities(ds);
+            try {
+                EntityManager em = emf.createEntityManager();
+                assertEquals(2L, em.createQuery("SELECT COUNT(k) FROM IdempotencyKey k", Long.class).getSingleResult());
+                em.close();
+            } finally {
+                emf.close();
+            }
+        });
+    }
+
+    private static EntityManagerFactory validateHibernateEntities(DataSource ds, Class<?>... explicitEntities) {
         LocalContainerEntityManagerFactoryBean factoryBean = new LocalContainerEntityManagerFactoryBean();
         factoryBean.setDataSource(ds);
-        factoryBean.setPackagesToScan("com.vault.node.model");
+        if (explicitEntities != null && explicitEntities.length > 0) {
+            java.util.List<String> names = java.util.Arrays.stream(explicitEntities).map(Class::getName).toList();
+            factoryBean.setManagedTypes(org.springframework.orm.jpa.persistenceunit.PersistenceManagedTypes.of(names, java.util.List.of()));
+        } else {
+            factoryBean.setPackagesToScan("com.vault.node.model");
+        }
         factoryBean.setJpaVendorAdapter(new HibernateJpaVendorAdapter());
         factoryBean.setJpaPropertyMap(Map.of(
                 "hibernate.hbm2ddl.auto", "validate",

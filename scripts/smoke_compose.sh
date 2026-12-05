@@ -66,8 +66,16 @@ GF_SECURITY_ADMIN_PASSWORD=${SMOKE_GRAFANA_VAL}
 EOF
   CREATED_ENV=1
 else
-  # Read first configured key if .env already exists locally
-  SMOKE_API_KEY="$(grep -E '^VAULT_API_KEYS=' .env | head -n1 | cut -d= -f2- | cut -d, -f1 | tr -d '\r')"
+  # Read first configured key if .env already exists locally, and fill any newly required compose vars via env
+  ENV_API_KEY="$(grep -E '^VAULT_API_KEYS=' .env | head -n1 | cut -d= -f2- | cut -d, -f1 | tr -d '\r' || true)"
+  if [ -n "$ENV_API_KEY" ]; then
+    SMOKE_API_KEY="$ENV_API_KEY"
+  else
+    export VAULT_API_KEYS="${SMOKE_API_KEY}"
+  fi
+  grep -qE '^VAULT_NODE_SECRET=.+' .env || export VAULT_NODE_SECRET="${SMOKE_NODE_SECRET}"
+  grep -qE '^VAULT_METADATA_HMAC_KEY=.+' .env || export VAULT_METADATA_HMAC_KEY="${SMOKE_METADATA_HMAC_KEY}"
+  grep -qE '^GF_SECURITY_ADMIN_PASSWORD=.+' .env || export GF_SECURITY_ADMIN_PASSWORD="${SMOKE_GRAFANA_VAL}"
 fi
 
 echo "[1/6] Starting PostgreSQL + 3 Vault nodes..."

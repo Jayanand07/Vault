@@ -108,6 +108,7 @@ class VaultPostgresIntegrationTest {
     @Autowired private LocalStorageService localStorageService;
     @Autowired private GarbageCollector garbageCollector;
     @Autowired private NodeState nodeState;
+    @Autowired private com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
 
     private HttpServer peerServer;
     private volatile byte[] peerBytes = new byte[0];
@@ -240,9 +241,12 @@ class VaultPostgresIntegrationTest {
         assertEquals("TOMBSTONE", tombMeta.getChecksumSha256(),
                 "V7 VARCHAR(64) schema must persist exact unpadded TOMBSTONE marker");
 
-        jdbcTemplate.update(
-                "UPDATE objects SET created_at = NOW() - INTERVAL '100 hours' WHERE object_id = 'pg/folder/item.bin'",
-                new MapSqlParameterSource());
+        for (var row : objectMetaRepository.findByObjectId("pg/folder/item.bin")) {
+            row.setCreatedAt(java.time.OffsetDateTime.now().minusHours(100));
+            row.normalizeCreatedAt();
+            metadataIntegrityService.sign(row);
+            objectMetaRepository.saveAndFlush(row);
+        }
         assertDoesNotThrow(() -> garbageCollector.sweep());
         assertTrue(objectMetaRepository.findByObjectId("pg/folder/item.bin").isEmpty(),
                 "Postgres GC sweep must cleanly clear all replicas & objects without FK error");
