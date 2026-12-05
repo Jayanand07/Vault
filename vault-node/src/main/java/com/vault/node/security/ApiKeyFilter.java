@@ -1,11 +1,11 @@
 package com.vault.node.security;
 
 import com.vault.common.util.ChecksumUtil;
+import com.vault.node.service.ApiKeyService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.filter.OncePerRequestFilter;
 
@@ -13,28 +13,41 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.Set;
 
 @Slf4j
-@RequiredArgsConstructor
 public class ApiKeyFilter extends OncePerRequestFilter {
 
     public static final String REQUEST_API_KEY_ID_ATTR = "vault.auth.apiKeyId";
+    public static final String REQUEST_API_KEY_SCOPES_ATTR = "vault.auth.scopes";
 
-    private final List<String> validApiKeys;
+    private final List<String> bootstrapAdminKeys;
+    private final ApiKeyService apiKeyService;
+
+    public ApiKeyFilter(List<String> bootstrapAdminKeys) {
+        this(bootstrapAdminKeys, null);
+    }
+
+    public ApiKeyFilter(List<String> bootstrapAdminKeys, ApiKeyService apiKeyService) {
+        this.bootstrapAdminKeys = bootstrapAdminKeys == null ? List.of() : bootstrapAdminKeys;
+        this.apiKeyService = apiKeyService;
+    }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
             throws ServletException, IOException {
 
         String path = request.getRequestURI();
-        
+
         // Protect external API paths and S3 adapter
         if (!path.startsWith("/api/") && !path.startsWith("/s3/")) {
             filterChain.doFilter(request, response);
             return;
         }
 
-        if (validApiKeys.isEmpty()) {
+        if (bootstrapAdminKeys.isEmpty() && apiKeyService == null) {
             log.warn("API Key validation rejected - no API keys configured (fail-closed)");
             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
             response.getWriter().write("API access disabled: No valid API keys configured");
@@ -42,28 +55,66 @@ public class ApiKeyFilter extends OncePerRequestFilter {
         }
 
         String apiKey = request.getHeader("X-API-Key");
-        boolean matches = false;
-        if (apiKey != null) {
-            byte[] apiKeyBytes = apiKey.getBytes(StandardCharsets.UTF_8);
-            for (String validKey : validApiKeys) {
-                byte[] validKeyBytes = validKey.getBytes(StandardCharsets.UTF_8);
-                if (MessageDigest.isEqual(validKeyBytes, apiKeyBytes)) {
-                    matches = true;
-                }
-            }
-        }
-
-        if (!matches) {
+        Optional<ApiKeyService.AuthenticatedKey> authenticated = authenticate(apiKey);
+        if (authenticated.isEmpty()) {
             String maskedKey = apiKey == null ? "null" : (apiKey.length() > 4 ? apiKey.substring(0, 4) + "***" : "***");
             log.warn("Unauthorized API access attempt to {} with key {}", path, maskedKey);
             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.getWriter().write("Invalid or missing X-API-Key");
+            response.getWriter().write("Invalid, revoked, or missing X-API-Key");
             return;
         }
 
-        request.setAttribute(REQUEST_API_KEY_ID_ATTR,
-                ChecksumUtil.sha256(apiKey.getBytes(StandardCharsets.UTF_8)));
+        ApiKeyService.AuthenticatedKey auth = authenticated.get();
+        String requiredScope = requiredScopeFor(path, request.getMethod());
+        if (!hasScope(auth.scopes(), requiredScope)) {
+            log.warn("Forbidden API access to {} {} for apiKeyId={} (missing scope {})",
+                    request.getMethod(), path, auth.apiKeyId(), requiredScope);
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            response.getWriter().write("Forbidden: insufficient scope (" + requiredScope + " required)");
+            return;
+        }
+
+        request.setAttribute(REQUEST_API_KEY_ID_ATTR, auth.apiKeyId());
+        request.setAttribute(REQUEST_API_KEY_SCOPES_ATTR, auth.scopes());
 
         filterChain.doFilter(request, response);
+    }
+
+    private Optional<ApiKeyService.AuthenticatedKey> authenticate(String rawKey) {
+        if (rawKey == null || rawKey.isBlank()) {
+            return Optional.empty();
+        }
+        byte[] apiKeyBytes = rawKey.getBytes(StandardCharsets.UTF_8);
+        for (String bootstrapKey : bootstrapAdminKeys) {
+            if (bootstrapKey != null && !bootstrapKey.isBlank()) {
+                byte[] bootstrapBytes = bootstrapKey.getBytes(StandardCharsets.UTF_8);
+                if (MessageDigest.isEqual(bootstrapBytes, apiKeyBytes)) {
+                    return Optional.of(new ApiKeyService.AuthenticatedKey(
+                            ChecksumUtil.sha256(apiKeyBytes), Set.of("admin"), true));
+                }
+            }
+        }
+        if (apiKeyService != null) {
+            return apiKeyService.authenticateStoredKey(rawKey);
+        }
+        return Optional.empty();
+    }
+
+    private static String requiredScopeFor(String path, String method) {
+        if (path.startsWith("/api/v1/admin/")) {
+            return "admin";
+        }
+        String upper = method == null ? "GET" : method.toUpperCase(Locale.ROOT);
+        if ("GET".equals(upper) || "HEAD".equals(upper) || "OPTIONS".equals(upper)) {
+            return "read";
+        }
+        return "write";
+    }
+
+    private static boolean hasScope(Set<String> grantedScopes, String requiredScope) {
+        if (grantedScopes == null || grantedScopes.isEmpty()) {
+            return false;
+        }
+        return grantedScopes.contains("admin") || grantedScopes.contains(requiredScope);
     }
 }

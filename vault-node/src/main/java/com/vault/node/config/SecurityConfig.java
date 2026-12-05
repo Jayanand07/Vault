@@ -3,6 +3,8 @@ package com.vault.node.config;
 import com.vault.node.security.ApiKeyFilter;
 import com.vault.node.security.InternalEndpointFilter;
 import com.vault.node.security.RateLimitFilter;
+import com.vault.node.service.ApiKeyService;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -39,14 +41,14 @@ public class SecurityConfig {
     }
 
     @Bean
-    public FilterRegistrationBean<ApiKeyFilter> apiKeyFilter() {
+    public FilterRegistrationBean<ApiKeyFilter> apiKeyFilter(ObjectProvider<ApiKeyService> apiKeyServiceProvider) {
         FilterRegistrationBean<ApiKeyFilter> registrationBean = new FilterRegistrationBean<>();
         
         List<String> keys = StringUtils.hasText(apiKeysString) 
             ? Arrays.stream(apiKeysString.split(",")).map(String::trim).collect(Collectors.toList())
             : Collections.emptyList();
             
-        registrationBean.setFilter(new ApiKeyFilter(keys));
+        registrationBean.setFilter(new ApiKeyFilter(keys, apiKeyServiceProvider.getIfAvailable()));
         registrationBean.addUrlPatterns("/api/*", "/s3/*");
         registrationBean.setOrder(1); // Execute first
         
