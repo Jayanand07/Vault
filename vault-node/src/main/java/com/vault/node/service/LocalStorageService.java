@@ -1,6 +1,7 @@
 package com.vault.node.service;
 
 import com.vault.common.dto.WriteResult;
+import com.vault.common.util.ChecksumUtil;
 import com.vault.common.util.ObjectKey;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
@@ -21,6 +22,9 @@ import java.util.UUID;
 @Service
 @Slf4j
 public class LocalStorageService {
+
+    private final com.google.common.util.concurrent.Striped<java.util.concurrent.locks.Lock> publishLocks =
+            com.google.common.util.concurrent.Striped.lock(256);
 
     @Value("${vault.node.data-dir}")
     private String dataDirStr;
@@ -100,16 +104,54 @@ public class LocalStorageService {
         Path finalPath = getFilePath(objectId, version);
         Files.createDirectories(finalPath.getParent());
 
-        // 3. Atomic rename (StandardCopyOption.ATOMIC_MOVE)
+        // 3. Immutable publish: never REPLACE_EXISTING; no-op if identical checksum, else throw
+        java.util.concurrent.locks.Lock lock = publishLocks.get(finalPath.toString());
+        lock.lock();
         try {
-            Files.move(tempPath, finalPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(tempPath, finalPath, StandardCopyOption.REPLACE_EXISTING);
-        }
+            boolean alreadyExists = Files.exists(finalPath);
+            if (!alreadyExists) {
+                try {
+                    Files.createLink(finalPath, tempPath);
+                } catch (FileAlreadyExistsException e) {
+                    alreadyExists = true;
+                } catch (UnsupportedOperationException | SecurityException | IOException linkFallback) {
+                    if (Files.exists(finalPath)) {
+                        alreadyExists = true;
+                    } else {
+                        try {
+                            Files.move(tempPath, finalPath);
+                        } catch (FileAlreadyExistsException fe) {
+                            alreadyExists = true;
+                        }
+                    }
+                }
+            }
 
-        log.info("Stored file locally: {} (v{}), path: {}, size: {} bytes, sha256: {}",
-                objectId, version, finalPath.getFileName(), sizeBytes, checksum);
-        return new WriteResult(checksum, sizeBytes);
+            if (alreadyExists) {
+                String existingChecksum = ChecksumUtil.sha256File(finalPath);
+                if (checksum.equals(existingChecksum)) {
+                    long existingSize = Files.size(finalPath);
+                    log.info("Immutable version {} (v{}) already exists with matching checksum {}; skipping overwrite",
+                            objectId, version, checksum);
+                    return new WriteResult(checksum, existingSize);
+                }
+                log.error("Immutable version conflict for {} (v{}): existing sha256={}, incoming sha256={}",
+                        objectId, version, existingChecksum, checksum);
+                throw new FileAlreadyExistsException(
+                        finalPath.toString(),
+                        null,
+                        "Immutable version " + objectId + " v" + version + " already exists with different content");
+            }
+
+            log.info("Stored file locally: {} (v{}), path: {}, size: {} bytes, sha256: {}",
+                    objectId, version, finalPath.getFileName(), sizeBytes, checksum);
+            return new WriteResult(checksum, sizeBytes);
+        } finally {
+            lock.unlock();
+            try {
+                Files.deleteIfExists(tempPath);
+            } catch (IOException ignored) {}
+        }
     }
 
     public Path getFilePath(String objectId, long version) {

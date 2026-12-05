@@ -106,7 +106,7 @@ class DeleteGcLifecycleRegressionTest {
         when(nodeState.getCurrentTerm()).thenReturn(1L);
 
         internalController = new InternalController(
-                localStorageService, replicaRepository, nodeRegistryService,
+                localStorageService, replicaRepository, objectMetaRepository, nodeRegistryService,
                 electionService, nodeState, objectIdValidator);
         ReflectionTestUtils.setField(internalController, "nodeSecret", NODE_SECRET);
 
@@ -195,7 +195,7 @@ class DeleteGcLifecycleRegressionTest {
                 .when(failingRepo).deleteById(any(ReplicaId.class));
 
         InternalController ctrl = new InternalController(
-                mockStorage, failingRepo, nodeRegistryService, electionService, nodeState, objectIdValidator);
+                mockStorage, failingRepo, mock(ObjectMetaRepository.class), nodeRegistryService, electionService, nodeState, objectIdValidator);
         ReflectionTestUtils.setField(ctrl, "nodeSecret", NODE_SECRET);
 
         var resp = ctrl.garbageCollectReplica("safe/keep.dat", 1L, NODE_SECRET);

@@ -136,7 +136,7 @@ class VerifiedReadPeerFallbackRegressionTest {
         ReflectionTestUtils.setField(objectController, "nodeSecret", NODE_SECRET);
 
         internalController = new InternalController(
-                localStorageService, replicaRepository, nodeRegistryService,
+                localStorageService, replicaRepository, mock(com.vault.node.repository.ObjectMetaRepository.class), nodeRegistryService,
                 electionService, nodeState, validator
         );
         ReflectionTestUtils.setField(internalController, "nodeSecret", NODE_SECRET);

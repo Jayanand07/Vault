@@ -1,8 +1,12 @@
 package com.vault.node.controller;
 
+import com.vault.common.model.ObjectStatus;
 import com.vault.common.util.ChecksumUtil;
 import com.vault.node.election.ElectionService;
+import com.vault.node.model.ObjectMeta;
+import com.vault.node.model.ObjectMetaId;
 import com.vault.node.model.Replica;
+import com.vault.node.repository.ObjectMetaRepository;
 import com.vault.node.repository.ReplicaRepository;
 import com.vault.node.security.ObjectIdValidator;
 import com.vault.node.service.LocalStorageService;
@@ -31,6 +35,7 @@ public class InternalController {
 
     private final LocalStorageService localStorageService;
     private final ReplicaRepository replicaRepository;
+    private final ObjectMetaRepository objectMetaRepository;
     private final NodeRegistryService nodeRegistryService;
     private final ElectionService electionService;
     private final com.vault.node.election.NodeState nodeState;
@@ -88,6 +93,11 @@ public class InternalController {
             return ResponseEntity.status(HttpStatus.CONFLICT).body("Stale term");
         }
 
+        ResponseEntity<?> preCheckRejection = validatePendingObjectMetadata(objectId, version, expectedChecksum, term);
+        if (preCheckRejection != null) {
+            return preCheckRejection;
+        }
+
         long declaredLength = request.getContentLengthLong();
         if (declaredLength > maxObjectSizeBytes) {
             return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body("Payload exceeds size limit");
@@ -121,7 +131,12 @@ public class InternalController {
                 return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Checksum mismatch");
             }
 
-            // Store locally
+            ResponseEntity<?> postStreamRejection = validatePendingObjectMetadata(objectId, version, expectedChecksum, term);
+            if (postStreamRejection != null) {
+                return postStreamRejection;
+            }
+
+            // Store locally (immutable version enforcement)
             try (InputStream fileIs = Files.newInputStream(tempFile)) {
                 localStorageService.store(objectId, version, fileIs);
             }
@@ -136,6 +151,9 @@ public class InternalController {
 
             return ResponseEntity.ok().build();
 
+        } catch (java.nio.file.FileAlreadyExistsException e) {
+            log.warn("Immutable version conflict during replication for {} v{}: {}", objectId, version, e.getMessage());
+            return ResponseEntity.status(HttpStatus.CONFLICT).body("Immutable version conflict");
         } catch (Exception e) {
             log.error("Internal replication failed for {}", objectId, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -146,6 +164,28 @@ public class InternalController {
                 } catch (Exception ignore) {}
             }
         }
+    }
+
+    private ResponseEntity<?> validatePendingObjectMetadata(
+            String objectId, long version, String expectedChecksum, long term) {
+        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version)).orElse(null);
+        if (meta == null) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("No objects metadata row for " + objectId + " v" + version);
+        }
+        if (meta.getStatus() != ObjectStatus.PENDING) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Object version " + objectId + " v" + version + " is not PENDING (" + meta.getStatus() + ")");
+        }
+        if (expectedChecksum == null || !expectedChecksum.equals(meta.getChecksumSha256())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Replication checksum does not match PENDING metadata");
+        }
+        if (meta.getTerm() == null || meta.getTerm() != term) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Replication term " + term + " does not match PENDING metadata term " + meta.getTerm());
+        }
+        return null;
     }
 
     @GetMapping("/objects")

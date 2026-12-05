@@ -1,8 +1,12 @@
 package com.vault.node.controller;
 
+import com.vault.common.model.ObjectStatus;
 import com.vault.common.util.ChecksumUtil;
 import com.vault.node.election.ElectionService;
 import com.vault.node.election.NodeState;
+import com.vault.node.model.ObjectMeta;
+import com.vault.node.model.ObjectMetaId;
+import com.vault.node.repository.ObjectMetaRepository;
 import com.vault.node.repository.ReplicaRepository;
 import com.vault.node.security.ObjectIdValidator;
 import com.vault.node.service.LocalStorageService;
@@ -22,6 +26,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -37,7 +42,10 @@ class InternalControllerTest {
     
     @Mock
     private ReplicaRepository replicaRepository;
-    
+
+    @Mock
+    private ObjectMetaRepository objectMetaRepository;
+
     @Mock
     private NodeRegistryService nodeRegistryService;
     
@@ -69,6 +77,8 @@ class InternalControllerTest {
         String expectedChecksum = ChecksumUtil.sha256(data);
         
         when(nodeState.getCurrentTerm()).thenReturn(1L);
+        lenient().when(objectMetaRepository.findById(new ObjectMetaId("obj-1", 1L)))
+                .thenReturn(Optional.of(meta("obj-1", 1L, expectedChecksum, 1L, ObjectStatus.PENDING)));
         
         ServletInputStream servletInputStream = new ServletInputStream() {
             private final ByteArrayInputStream bais = new ByteArrayInputStream(data);
@@ -104,6 +114,8 @@ class InternalControllerTest {
         String mismatchedChecksum = "wronghash123";
         
         when(nodeState.getCurrentTerm()).thenReturn(1L);
+        lenient().when(objectMetaRepository.findById(new ObjectMetaId("obj-2", 1L)))
+                .thenReturn(Optional.of(meta("obj-2", 1L, mismatchedChecksum, 1L, ObjectStatus.PENDING)));
         
         ServletInputStream servletInputStream = new ServletInputStream() {
             private final ByteArrayInputStream bais = new ByteArrayInputStream(data);
@@ -133,5 +145,103 @@ class InternalControllerTest {
         // Verify we didn't save anything
         verify(localStorageService, never()).store(anyString(), anyLong(), any());
         verify(replicaRepository, never()).save(any());
+    }
+
+    @Test
+    void testReplicateRejectsMissingMetadataRow() throws Exception {
+        byte[] data = "orphan payload".getBytes();
+        String checksum = ChecksumUtil.sha256(data);
+
+        when(nodeState.getCurrentTerm()).thenReturn(1L);
+        lenient().when(objectMetaRepository.findById(new ObjectMetaId("obj-missing", 1L))).thenReturn(Optional.empty());
+        lenient().when(request.getInputStream()).thenReturn(streamOf(data));
+        lenient().when(nodeRegistryService.getSelfNodeId()).thenReturn(UUID.randomUUID());
+
+        ResponseEntity<?> response = controller.replicate(
+                RUNTIME_NODE_CRED, checksum, 1L, 1L, "obj-missing", request);
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        verify(localStorageService, never()).store(anyString(), anyLong(), any());
+        verify(replicaRepository, never()).save(any());
+    }
+
+    @Test
+    void testReplicateRejectsNonPendingMetadataRow() throws Exception {
+        byte[] data = "already committed payload".getBytes();
+        String checksum = ChecksumUtil.sha256(data);
+
+        when(nodeState.getCurrentTerm()).thenReturn(1L);
+        lenient().when(objectMetaRepository.findById(new ObjectMetaId("obj-active", 1L)))
+                .thenReturn(Optional.of(meta("obj-active", 1L, checksum, 1L, ObjectStatus.ACTIVE)));
+        lenient().when(request.getInputStream()).thenReturn(streamOf(data));
+        lenient().when(nodeRegistryService.getSelfNodeId()).thenReturn(UUID.randomUUID());
+
+        ResponseEntity<?> response = controller.replicate(
+                RUNTIME_NODE_CRED, checksum, 1L, 1L, "obj-active", request);
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        verify(localStorageService, never()).store(anyString(), anyLong(), any());
+        verify(replicaRepository, never()).save(any());
+    }
+
+    @Test
+    void testReplicateRejectsMetadataChecksumMismatch() throws Exception {
+        byte[] data = "payload".getBytes();
+        String headerChecksum = ChecksumUtil.sha256(data);
+        String dbChecksum = ChecksumUtil.sha256("different".getBytes());
+
+        when(nodeState.getCurrentTerm()).thenReturn(1L);
+        lenient().when(objectMetaRepository.findById(new ObjectMetaId("obj-chk", 1L)))
+                .thenReturn(Optional.of(meta("obj-chk", 1L, dbChecksum, 1L, ObjectStatus.PENDING)));
+        lenient().when(request.getInputStream()).thenReturn(streamOf(data));
+        lenient().when(nodeRegistryService.getSelfNodeId()).thenReturn(UUID.randomUUID());
+
+        ResponseEntity<?> response = controller.replicate(
+                RUNTIME_NODE_CRED, headerChecksum, 1L, 1L, "obj-chk", request);
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        verify(localStorageService, never()).store(anyString(), anyLong(), any());
+        verify(replicaRepository, never()).save(any());
+    }
+
+    @Test
+    void testReplicateRejectsMetadataTermMismatch() throws Exception {
+        byte[] data = "payload".getBytes();
+        String checksum = ChecksumUtil.sha256(data);
+
+        when(nodeState.getCurrentTerm()).thenReturn(2L);
+        lenient().when(objectMetaRepository.findById(new ObjectMetaId("obj-term", 1L)))
+                .thenReturn(Optional.of(meta("obj-term", 1L, checksum, 1L, ObjectStatus.PENDING)));
+        lenient().when(request.getInputStream()).thenReturn(streamOf(data));
+        lenient().when(nodeRegistryService.getSelfNodeId()).thenReturn(UUID.randomUUID());
+
+        ResponseEntity<?> response = controller.replicate(
+                RUNTIME_NODE_CRED, checksum, 1L, 2L, "obj-term", request);
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        verify(localStorageService, never()).store(anyString(), anyLong(), any());
+        verify(replicaRepository, never()).save(any());
+    }
+
+    private static ObjectMeta meta(String objectId, long version, String checksum, long term, ObjectStatus status) {
+        ObjectMeta meta = new ObjectMeta();
+        meta.setObjectId(objectId);
+        meta.setVersion(version);
+        meta.setSizeBytes(10L);
+        meta.setChecksumSha256(checksum);
+        meta.setTerm(term);
+        meta.setStatus(status);
+        return meta;
+    }
+
+    private static ServletInputStream streamOf(byte[] data) {
+        return new ServletInputStream() {
+            private final ByteArrayInputStream bais = new ByteArrayInputStream(data);
+            @Override public boolean isFinished() { return bais.available() == 0; }
+            @Override public boolean isReady() { return true; }
+            @Override public void setReadListener(ReadListener readListener) {}
+            @Override public int read() { return bais.read(); }
+            @Override public int read(byte[] b, int off, int len) { return bais.read(b, off, len); }
+        };
     }
 }
