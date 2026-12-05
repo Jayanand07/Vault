@@ -27,6 +27,14 @@ public class IdempotencyKey {
     @Column(columnDefinition = "jsonb")
     private String responsePayload;
 
+    @Column(name = "fingerprint", length = 64)
+    private String fingerprint;
+
+    @Column(name = "owner_token", length = 64)
+    private String ownerToken;
+
+    private OffsetDateTime leaseExpiresAt;
+
     private OffsetDateTime createdAt;
     private OffsetDateTime expiresAt;
 

@@ -137,13 +137,16 @@ class PostgresSchemaMigrationIntegrationTest {
 
     @Test
     void freshDatabaseMigratesV1ThroughV7AndPassesHibernateValidation() throws Exception {
-        postgres.withFreshDatabase("fresh_v7", ds -> {
+        postgres.withFreshDatabase("fresh_v9", ds -> {
             var result = Flyway.configure()
                     .dataSource(ds)
                     .locations("classpath:db/migration")
                     .load()
                     .migrate();
-            assertTrue(result.migrationsExecuted >= 7, "Expected V1..V7 migrations on fresh Postgres database");
+            assertTrue(result.migrationsExecuted >= 9, "Expected V1..V9 migrations on fresh Postgres database");
+            assertEquals("character varying", columnDataType(ds, "idempotency_keys", "fingerprint"));
+            assertEquals(64, columnMaxLength(ds, "idempotency_keys", "fingerprint"));
+            assertEquals("character varying", columnDataType(ds, "idempotency_keys", "owner_token"));
 
             EntityManagerFactory emf = validateHibernateEntities(ds);
             try {

@@ -90,7 +90,8 @@ class ObjectIdentityUploadContractRegressionTest {
         when(nodeState.isLeader()).thenReturn(true);
         when(nodeState.getCurrentTerm()).thenReturn(1L);
         when(nodeRegistryService.getSelfNodeId()).thenReturn(selfId);
-        when(idempotencyService.claimOrReplay(any())).thenReturn(IdempotencyService.ClaimResult.claimed());
+        when(idempotencyService.claimOrReplay(any(), any(), any(), any(), any()))
+                .thenReturn(IdempotencyService.ClaimResult.claimed());
         when(adaptiveConsistencyEngine.determineConsistency(any()))
                 .thenReturn(com.vault.common.model.ConsistencyMode.EVENTUAL);
         when(localStorageService.getRelativePath(anyString(), anyLong()))
