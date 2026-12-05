@@ -7,6 +7,7 @@ vault:
   cluster:
     seeds: ${VAULT_CLUSTER_SEEDS:localhost:8080}       # "vault-node-1:8080,vault-node-2:8080,vault-node-3:8080"
     node-secret: ${VAULT_NODE_SECRET:}               # shared secret for internal APIs (required outside dev profile)
+    previous-node-secrets: ${VAULT_NODE_SECRET_PREVIOUS:} # comma-separated previous secrets accepted during rotation
 
   replication:
     timeout-ms: 5000                    # give up on a node after 5 seconds
