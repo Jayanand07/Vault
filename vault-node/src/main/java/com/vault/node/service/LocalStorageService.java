@@ -1,6 +1,7 @@
 package com.vault.node.service;
 
 import com.vault.common.dto.WriteResult;
+import com.vault.common.util.ChecksumUtil;
 import com.vault.common.util.ObjectKey;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
@@ -22,12 +23,16 @@ import java.util.UUID;
 @Slf4j
 public class LocalStorageService {
 
+    private final com.google.common.util.concurrent.Striped<java.util.concurrent.locks.Lock> publishLocks =
+            com.google.common.util.concurrent.Striped.lock(256);
+
     @Value("${vault.node.data-dir}")
     private String dataDirStr;
 
     private Path objectsDir;
     private Path tmpDir;
     private Path tombstonesDir;
+    private Path quarantineDir;
 
     @PostConstruct
     public void init() throws IOException {
@@ -35,12 +40,18 @@ public class LocalStorageService {
         objectsDir = baseDir.resolve("objects");
         tmpDir = baseDir.resolve("tmp");
         tombstonesDir = baseDir.resolve("tombstones");
+        quarantineDir = baseDir.resolve("quarantine");
 
         Files.createDirectories(objectsDir);
         Files.createDirectories(tmpDir);
         Files.createDirectories(tombstonesDir);
+        Files.createDirectories(quarantineDir);
 
         cleanTmpDir();
+    }
+
+    public Path getQuarantineDir() {
+        return quarantineDir;
     }
 
     public void cleanTmpDir() {
@@ -58,14 +69,87 @@ public class LocalStorageService {
         }
     }
 
+    private record StagedWrite(Path tempPath, String checksum, long sizeBytes) {}
+
     public WriteResult store(String objectId, long version, InputStream data) throws IOException, NoSuchAlgorithmException {
+        StagedWrite staged = writeToTempAndHash(objectId, version, data);
+        Path finalPath = getFilePath(objectId, version);
+        Files.createDirectories(finalPath.getParent());
+
+        java.util.concurrent.locks.Lock lock = publishLocks.get(finalPath.toString());
+        lock.lock();
+        try {
+            return publishImmutableLocked(staged, finalPath, objectId, version);
+        } finally {
+            lock.unlock();
+            cleanupTempQuietly(staged.tempPath());
+        }
+    }
+
+    /**
+     * Self-healing replacement path for corrupt or missing local replicas.
+     * Verifies the incoming stream SHA-256 against {@code expectedChecksum}, moves any corrupt
+     * existing {@code .dat} file into {@code <data-dir>/quarantine/}, and installs the replacement
+     * via the non-overwriting immutable publish path.
+     */
+    public WriteResult replaceCorrupt(String objectId, long version, String expectedChecksum, InputStream data)
+            throws IOException, NoSuchAlgorithmException {
+        if (expectedChecksum == null || expectedChecksum.isBlank()) {
+            throw new IllegalArgumentException("expectedChecksum must be provided for replaceCorrupt");
+        }
+
+        StagedWrite staged = writeToTempAndHash(objectId, version, data);
+        if (!expectedChecksum.equals(staged.checksum())) {
+            cleanupTempQuietly(staged.tempPath());
+            log.error("Refusing replaceCorrupt for {} v{}: stream sha256={} != expected={}",
+                    objectId, version, staged.checksum(), expectedChecksum);
+            throw new CorruptReplicaException(
+                    "Replacement stream checksum mismatch for " + objectId + " v" + version);
+        }
+
+        Path finalPath = getFilePath(objectId, version);
+        Files.createDirectories(finalPath.getParent());
+        Files.createDirectories(quarantineDir);
+
+        java.util.concurrent.locks.Lock lock = publishLocks.get(finalPath.toString());
+        lock.lock();
+        try {
+            if (Files.exists(finalPath)) {
+                String existingChecksum = ChecksumUtil.sha256File(finalPath);
+                if (expectedChecksum.equals(existingChecksum)) {
+                    long existingSize = Files.size(finalPath);
+                    log.debug("Local replica {} v{} is already healthy ({}); skipping quarantine/replace",
+                            objectId, version, expectedChecksum);
+                    return new WriteResult(existingChecksum, existingSize);
+                }
+
+                String keyHash = ObjectKey.keyHash(objectId);
+                Path quarantinedPath = quarantineDir.resolve(
+                        keyHash + ".v" + version + "." + UUID.randomUUID() + ".corrupt");
+                try {
+                    Files.move(finalPath, quarantinedPath, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(finalPath, quarantinedPath);
+                }
+                log.warn("Quarantined corrupt local replica for {} (v{}): bad sha256={}, expected={}, quarantine={}",
+                        objectId, version, existingChecksum, expectedChecksum, quarantinedPath.getFileName());
+            }
+
+            return publishImmutableLocked(staged, finalPath, objectId, version);
+        } finally {
+            lock.unlock();
+            cleanupTempQuietly(staged.tempPath());
+        }
+    }
+
+    private StagedWrite writeToTempAndHash(String objectId, long version, InputStream data)
+            throws IOException, NoSuchAlgorithmException {
         String keyHash = ObjectKey.keyHash(objectId);
         Path tempPath = tmpDir.resolve(keyHash + ".v" + version + "." + UUID.randomUUID() + ".partial");
 
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         long sizeBytes = 0;
 
-        // 1. Write to temp file, compute SHA-256 in one pass, and fsync before publish
         try {
             try (DigestInputStream dis = new DigestInputStream(data, digest);
                  FileChannel channel = FileChannel.open(tempPath,
@@ -83,9 +167,7 @@ public class LocalStorageService {
                 channel.force(true);
             }
         } catch (Exception e) {
-            try {
-                Files.deleteIfExists(tempPath);
-            } catch (IOException ignored) {}
+            cleanupTempQuietly(tempPath);
             throw e;
         }
 
@@ -94,22 +176,55 @@ public class LocalStorageService {
         for (byte b : hashBytes) {
             sb.append(String.format("%02x", b));
         }
-        String checksum = sb.toString();
+        return new StagedWrite(tempPath, sb.toString(), sizeBytes);
+    }
 
-        // 2. Determine collision-free final path sharded by SHA-256(objectId)
-        Path finalPath = getFilePath(objectId, version);
-        Files.createDirectories(finalPath.getParent());
+    private WriteResult publishImmutableLocked(
+            StagedWrite staged, Path finalPath, String objectId, long version) throws IOException {
+        boolean alreadyExists = Files.exists(finalPath);
+        if (!alreadyExists) {
+            try {
+                Files.createLink(finalPath, staged.tempPath());
+            } catch (FileAlreadyExistsException e) {
+                alreadyExists = true;
+            } catch (UnsupportedOperationException | SecurityException | IOException linkFallback) {
+                if (Files.exists(finalPath)) {
+                    alreadyExists = true;
+                } else {
+                    try {
+                        Files.move(staged.tempPath(), finalPath);
+                    } catch (FileAlreadyExistsException fe) {
+                        alreadyExists = true;
+                    }
+                }
+            }
+        }
 
-        // 3. Atomic rename (StandardCopyOption.ATOMIC_MOVE)
-        try {
-            Files.move(tempPath, finalPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(tempPath, finalPath, StandardCopyOption.REPLACE_EXISTING);
+        if (alreadyExists) {
+            String existingChecksum = ChecksumUtil.sha256File(finalPath);
+            if (staged.checksum().equals(existingChecksum)) {
+                long existingSize = Files.size(finalPath);
+                log.info("Immutable version {} (v{}) already exists with matching checksum {}; skipping overwrite",
+                        objectId, version, staged.checksum());
+                return new WriteResult(staged.checksum(), existingSize);
+            }
+            log.error("Immutable version conflict for {} (v{}): existing sha256={}, incoming sha256={}",
+                    objectId, version, existingChecksum, staged.checksum());
+            throw new FileAlreadyExistsException(
+                    finalPath.toString(),
+                    null,
+                    "Immutable version " + objectId + " v" + version + " already exists with different content");
         }
 
         log.info("Stored file locally: {} (v{}), path: {}, size: {} bytes, sha256: {}",
-                objectId, version, finalPath.getFileName(), sizeBytes, checksum);
-        return new WriteResult(checksum, sizeBytes);
+                objectId, version, finalPath.getFileName(), staged.sizeBytes(), staged.checksum());
+        return new WriteResult(staged.checksum(), staged.sizeBytes());
+    }
+
+    private void cleanupTempQuietly(Path tempPath) {
+        try {
+            Files.deleteIfExists(tempPath);
+        } catch (IOException ignored) {}
     }
 
     public Path getFilePath(String objectId, long version) {
@@ -209,20 +324,6 @@ public class LocalStorageService {
     }
 
     /**
-     * Atomically installs a staged, pre-verified temp file into the final object path.
-     */
-    public void installVerifiedTempFile(String objectId, long version, Path verifiedTempFile) throws IOException {
-        Path finalPath = getFilePath(objectId, version);
-        Files.createDirectories(finalPath.getParent());
-        try {
-            Files.move(verifiedTempFile, finalPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(verifiedTempFile, finalPath, StandardCopyOption.REPLACE_EXISTING);
-        }
-        log.info("Installed pre-verified file for {} (v{}) at {}", objectId, version, finalPath.getFileName());
-    }
-
-    /**
      * Pre-verifies full SHA-256 before writing any bytes to the destination stream.
      */
     public void streamVerified(String objectId, long version, String expectedChecksum, java.io.OutputStream out) throws IOException, NoSuchAlgorithmException {
@@ -262,14 +363,17 @@ public class LocalStorageService {
     
     /**
      * Deletes both the version payload (.dat) and any tombstone marker for {@code (objectId, version)}.
+     * Propagates any I/O failure so callers never drop replica rows before physical cleanup succeeds.
      */
     public void deleteVersionFiles(String objectId, long version) {
         try {
             Files.deleteIfExists(getFilePath(objectId, version));
             Files.deleteIfExists(tombstonesDir.resolve(ObjectKey.tombstoneFileName(objectId, version)));
             log.info("Deleted local version files for {} (v{})", objectId, version);
-        } catch (Exception e) {
+        } catch (IOException e) {
             log.error("Failed to delete local version files for {} v{}", objectId, version, e);
+            throw new java.io.UncheckedIOException(
+                    "Failed to delete local version files for " + objectId + " v" + version, e);
         }
     }
 

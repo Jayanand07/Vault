@@ -11,6 +11,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 @Service
 @RequiredArgsConstructor
@@ -34,10 +35,18 @@ public class HeartbeatService {
 
     private final java.util.Map<java.util.UUID, Integer> failureCounts = new java.util.concurrent.ConcurrentHashMap<>();
 
+    public void clearFailureCounts() {
+        failureCounts.clear();
+    }
+
     @Scheduled(fixedRateString = "${vault.election.heartbeat-interval-ms:1000}")
     public void sendHeartbeats() {
+        sendHeartbeatsAsync();
+    }
+
+    public CompletableFuture<Void> sendHeartbeatsAsync() {
         if (!nodeState.isLeader()) {
-            return; // Only leaders send heartbeats
+            return CompletableFuture.completedFuture(null); // Only leaders send heartbeats
         }
 
         // 1. Renew lease in Postgres
@@ -47,7 +56,7 @@ public class HeartbeatService {
         } catch (org.springframework.dao.DataAccessException e) {
             log.warn("Database unavailable. Cannot renew lease. Stepping down.");
         }
-        
+
         if (currentTerm == null) {
             log.warn("Failed to renew lease in Postgres. Stepping down as leader.");
             try {
@@ -60,43 +69,55 @@ public class HeartbeatService {
             } catch (Exception e) {
                 nodeState.setLeaderId(null, nodeState.getCurrentTerm());
             }
-            return;
+            return CompletableFuture.completedFuture(null);
         }
 
         // 2. Broadcast heartbeat to all non-decommissioned nodes (including DOWN for recovery)
+        final long heartbeatTerm = currentTerm;
         List<Node> others = nodeRegistryService.getMonitoredNodes().stream()
                 .filter(n -> !n.getNodeId().equals(nodeRegistryService.getSelfNodeId()))
                 .toList();
 
-        for (Node node : others) {
+        List<CompletableFuture<Void>> futures = others.stream().map(node -> {
             long startTime = System.currentTimeMillis();
+            CompletableFuture<Void> done = new CompletableFuture<>();
             internalWebClient.post()
-                    .uri("http://" + node.getAddress() + "/internal/heartbeat?term=" + currentTerm + "&leaderId=" + nodeRegistryService.getSelfNodeId())
+                    .uri("http://" + node.getAddress() + "/internal/heartbeat?term=" + heartbeatTerm + "&leaderId=" + nodeRegistryService.getSelfNodeId())
                     .header("X-Vault-Node-Secret", nodeSecret)
                     .retrieve()
                     .toBodilessEntity()
                     .subscribe(
                             response -> {
-                                long latency = System.currentTimeMillis() - startTime;
-                                failurePredictionEngine.recordLatency(node.getNodeId().toString(), latency);
+                                try {
+                                    long latency = System.currentTimeMillis() - startTime;
+                                    failurePredictionEngine.recordLatency(node.getNodeId().toString(), latency);
 
-                                Integer failures = failureCounts.getOrDefault(node.getNodeId(), 0);
-                                if (failures > 0 || node.getStatus() != com.vault.common.model.NodeStatus.UP) {
-                                    failureCounts.put(node.getNodeId(), 0);
-                                    nodeRegistryService.markNodeUp(node.getNodeId());
+                                    Integer failures = failureCounts.getOrDefault(node.getNodeId(), 0);
+                                    if (failures > 0 || node.getStatus() != com.vault.common.model.NodeStatus.UP) {
+                                        failureCounts.put(node.getNodeId(), 0);
+                                        nodeRegistryService.markNodeUp(node.getNodeId());
+                                    }
+                                } finally {
+                                    done.complete(null);
                                 }
                             },
                             error -> {
-                                int failures = failureCounts.getOrDefault(node.getNodeId(), 0) + 1;
-                                failureCounts.put(node.getNodeId(), failures);
-                                log.debug("Failed to send heartbeat to {}: {} (count: {})", node.getAddress(), error.getMessage(), failures);
-                                if (failures >= downThreshold) {
-                                    nodeRegistryService.markNodeDown(node.getNodeId());
-                                } else if (failures >= suspectThreshold) {
-                                    nodeRegistryService.markNodeSuspect(node.getNodeId());
+                                try {
+                                    int failures = failureCounts.getOrDefault(node.getNodeId(), 0) + 1;
+                                    failureCounts.put(node.getNodeId(), failures);
+                                    log.debug("Failed to send heartbeat to {}: {} (count: {})", node.getAddress(), error.getMessage(), failures);
+                                    if (failures >= downThreshold) {
+                                        nodeRegistryService.markNodeDown(node.getNodeId());
+                                    } else if (failures >= suspectThreshold) {
+                                        nodeRegistryService.markNodeSuspect(node.getNodeId());
+                                    }
+                                } finally {
+                                    done.complete(null);
                                 }
                             }
                     );
-        }
+            return done;
+        }).toList();
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]));
     }
 }

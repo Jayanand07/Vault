@@ -27,6 +27,9 @@ class TombstoneIntegrationTest {
     @Mock
     private ObjectMetaRepository repository;
 
+    @Mock
+    private com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
+
     @InjectMocks
     private MetadataService metadataService;
 

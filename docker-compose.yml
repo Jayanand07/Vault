@@ -14,8 +14,13 @@ services:
       VAULT_METADATA_HMAC_KEY_ID: "${VAULT_METADATA_HMAC_KEY_ID:-v1}"
       VAULT_METADATA_HMAC_VERIFICATION_KEYS: "${VAULT_METADATA_HMAC_VERIFICATION_KEYS:-}"
       VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED: "${VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED:-false}"
+      VAULT_INTERNAL_PORT: "8090"
     ports: ["8081:8080"]
+    expose: ["8090"]
     volumes: ["vault-data-1:/data/vault"]
+    networks:
+      - vault-public
+      - vault-internal
     depends_on:
       postgres: { condition: service_healthy }
     secrets:
@@ -41,8 +46,13 @@ services:
       VAULT_METADATA_HMAC_KEY_ID: "${VAULT_METADATA_HMAC_KEY_ID:-v1}"
       VAULT_METADATA_HMAC_VERIFICATION_KEYS: "${VAULT_METADATA_HMAC_VERIFICATION_KEYS:-}"
       VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED: "${VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED:-false}"
+      VAULT_INTERNAL_PORT: "8090"
     ports: ["8082:8080"]
+    expose: ["8090"]
     volumes: ["vault-data-2:/data/vault"]
+    networks:
+      - vault-public
+      - vault-internal
     depends_on:
       postgres: { condition: service_healthy }
     secrets:
@@ -68,8 +78,13 @@ services:
       VAULT_METADATA_HMAC_KEY_ID: "${VAULT_METADATA_HMAC_KEY_ID:-v1}"
       VAULT_METADATA_HMAC_VERIFICATION_KEYS: "${VAULT_METADATA_HMAC_VERIFICATION_KEYS:-}"
       VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED: "${VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED:-false}"
+      VAULT_INTERNAL_PORT: "8090"
     ports: ["8083:8080"]
+    expose: ["8090"]
     volumes: ["vault-data-3:/data/vault"]
+    networks:
+      - vault-public
+      - vault-internal
     depends_on:
       postgres: { condition: service_healthy }
     secrets:
@@ -89,6 +104,9 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/db_password
     ports: ["127.0.0.1:5432:5432"]
     volumes: ["postgres-data:/var/lib/postgresql/data"]
+    networks:
+      - vault-public
+      - vault-internal
     secrets:
       - db_password
     healthcheck:
@@ -103,7 +121,10 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
+    networks:
+      - vault-public
+      - vault-internal
 
   grafana:
     image: grafana/grafana:latest
@@ -114,9 +135,19 @@ services:
       - ./grafana/provisioning:/etc/grafana/provisioning
       - ./grafana/dashboards:/var/lib/grafana/dashboards
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    networks:
+      - vault-public
+      - vault-internal
     depends_on:
       - prometheus
+
+networks:
+  vault-public:
+    driver: bridge
+  vault-internal:
+    driver: bridge
+    internal: true
 
 volumes:
   vault-data-1:

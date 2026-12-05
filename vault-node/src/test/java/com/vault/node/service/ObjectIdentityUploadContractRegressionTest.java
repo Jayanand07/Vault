@@ -16,6 +16,7 @@ import com.vault.node.model.ObjectMeta;
 import com.vault.node.model.Replica;
 import com.vault.node.model.ReplicaId;
 import com.vault.node.placement.ConsistentHashRing;
+import com.vault.node.repository.ObjectMetaRepository;
 import com.vault.node.repository.ReplicaRepository;
 import com.vault.node.security.ObjectIdValidator;
 import org.junit.jupiter.api.BeforeEach;
@@ -80,6 +81,7 @@ class ObjectIdentityUploadContractRegressionTest {
     @MockBean private CorruptionGenealogyTracker corruptionGenealogyTracker;
     @MockBean private VaultMetrics vaultMetrics;
     @MockBean private ReplicaRepository replicaRepository;
+    @MockBean private ObjectMetaRepository objectMetaRepository;
     @MockBean private ElectionService electionService;
 
     @BeforeEach
@@ -88,7 +90,8 @@ class ObjectIdentityUploadContractRegressionTest {
         when(nodeState.isLeader()).thenReturn(true);
         when(nodeState.getCurrentTerm()).thenReturn(1L);
         when(nodeRegistryService.getSelfNodeId()).thenReturn(selfId);
-        when(idempotencyService.claimOrReplay(any())).thenReturn(IdempotencyService.ClaimResult.claimed());
+        when(idempotencyService.claimOrReplay(any(), any(), any(), any(), any()))
+                .thenReturn(IdempotencyService.ClaimResult.claimed());
         when(adaptiveConsistencyEngine.determineConsistency(any()))
                 .thenReturn(com.vault.common.model.ConsistencyMode.EVENTUAL);
         when(localStorageService.getRelativePath(anyString(), anyLong()))

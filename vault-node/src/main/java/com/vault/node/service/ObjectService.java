@@ -107,8 +107,13 @@ public class ObjectService {
                 throw new RuntimeException("Tombstone replication failed for " + objectId, e);
             }
 
-            // 4. Only after tombstone commits: purge prior versions' replicas and disk payloads
-            garbageCollector.purgePriorVersions(objectId, version);
+            // 4. Only after tombstone commits: purge prior versions' replicas and disk payloads (best-effort)
+            try {
+                garbageCollector.purgePriorVersions(objectId, version);
+            } catch (Exception e) {
+                log.warn("Best-effort purgePriorVersions failed after tombstone commit for {} v{}: {}",
+                        objectId, version, e.getMessage(), e);
+            }
         } finally {
             lock.unlock();
         }

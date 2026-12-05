@@ -234,6 +234,9 @@ vault/
 | [**BENCHMARKS.md**](docs/BENCHMARKS.md) | Empirical throughput/latency analysis and comparison against MinIO and PostgreSQL `bytea`. |
 | [**DEMO_SCRIPT.md**](docs/DEMO_SCRIPT.md) | 5-minute capstone presentation walkthrough and viva defense cheat sheet (top 5 tough questions). |
 | [**SECRETS_REMEDIATION.md**](docs/SECRETS_REMEDIATION.md) | Secret rotation, credential hygiene, and Git history cleanup procedure. |
+| [**SECURITY_THREATS_AND_MITIGATIONS.md**](docs/SECURITY_THREATS_AND_MITIGATIONS.md) | Threat model and recommended safeguards for metadata and storage boundaries. |
+| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V9`) and batch readiness status. |
+| [**FUTURE_SCOPE.md**](docs/FUTURE_SCOPE.md) | Security, local encryption-at-rest, multi-tenancy, dual dashboards, and commercial roadmap. |
 
 ---
 

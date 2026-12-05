@@ -37,6 +37,7 @@ class BackgroundScrubberTest {
     @Mock private ReadRepairService readRepairService;
     @Mock private CorruptionGenealogyTracker corruptionGenealogyTracker;
     @Mock private ObjectMetaRepository objectMetaRepository;
+    @Mock private com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
 
     @InjectMocks
     private BackgroundScrubber backgroundScrubber;

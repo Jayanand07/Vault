@@ -136,7 +136,7 @@ class VerifiedReadPeerFallbackRegressionTest {
         ReflectionTestUtils.setField(objectController, "nodeSecret", NODE_SECRET);
 
         internalController = new InternalController(
-                localStorageService, replicaRepository, nodeRegistryService,
+                localStorageService, replicaRepository, mock(com.vault.node.repository.ObjectMetaRepository.class), nodeRegistryService,
                 electionService, nodeState, validator
         );
         ReflectionTestUtils.setField(internalController, "nodeSecret", NODE_SECRET);
@@ -316,7 +316,7 @@ class VerifiedReadPeerFallbackRegressionTest {
                 os.write(payload);
             }
         });
-        peerServer.createContext("/internal/replicate", exchange -> {
+        peerServer.createContext("/internal/repair-push", exchange -> {
             receivedTerm.set(exchange.getRequestHeaders().getFirst("X-Vault-Term"));
             receivedPushBytes.set(exchange.getRequestBody().readAllBytes());
             exchange.sendResponseHeaders(200, -1);

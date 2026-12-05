@@ -1,5 +1,6 @@
 package com.vault.node.security;
 
+import com.vault.common.util.ChecksumUtil;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -16,6 +17,8 @@ import java.util.List;
 @Slf4j
 @RequiredArgsConstructor
 public class ApiKeyFilter extends OncePerRequestFilter {
+
+    public static final String REQUEST_API_KEY_ID_ATTR = "vault.auth.apiKeyId";
 
     private final List<String> validApiKeys;
 
@@ -57,6 +60,9 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             response.getWriter().write("Invalid or missing X-API-Key");
             return;
         }
+
+        request.setAttribute(REQUEST_API_KEY_ID_ATTR,
+                ChecksumUtil.sha256(apiKey.getBytes(StandardCharsets.UTF_8)));
 
         filterChain.doFilter(request, response);
     }

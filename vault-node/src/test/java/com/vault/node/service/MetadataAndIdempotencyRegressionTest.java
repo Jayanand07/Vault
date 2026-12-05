@@ -86,6 +86,7 @@ import static org.mockito.Mockito.*;
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @Import({
         MetadataService.class,
+        com.vault.node.security.MetadataIntegrityService.class,
         ElectionRepository.class,
         IdempotencyService.class,
         ObjectIdValidator.class,
@@ -111,6 +112,7 @@ class MetadataAndIdempotencyRegressionTest {
     Path tempDir;
 
     @Autowired private MetadataService metadataService;
+    @Autowired private com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
     @Autowired private IdempotencyService idempotencyService;
     @Autowired private IdempotencyKeyRepository idempotencyKeyRepository;
     @Autowired private NamedParameterJdbcTemplate jdbcTemplate;
@@ -183,6 +185,8 @@ class MetadataAndIdempotencyRegressionTest {
         v1.setTerm(1L);
         v1.setDurabilityTier(DurabilityTier.STANDARD);
         v1.setStatus(ObjectStatus.ACTIVE);
+        v1.normalizeCreatedAt();
+        metadataIntegrityService.sign(v1);
         objectMetaRepository.saveAndFlush(v1);
 
         // Simulate Writer #1 committing v2 in an independent transaction between Writer #2's MAX(version) read and INSERT
@@ -285,9 +289,12 @@ class MetadataAndIdempotencyRegressionTest {
         verify(objectService, times(1)).put(anyString(), any(), any());
 
         // D. Expired DONE key must allow fresh execution
+        String scopedReplayKey = idempotencyService.scopeKey(null, "key-replay-3");
         jdbcTemplate.update(
-                "UPDATE idempotency_keys SET expires_at = :expired WHERE key = 'key-replay-3'",
-                new MapSqlParameterSource().addValue("expired", Timestamp.from(Instant.now().minusSeconds(3600))));
+                "UPDATE idempotency_keys SET expires_at = :expired WHERE key = :key",
+                new MapSqlParameterSource()
+                        .addValue("expired", Timestamp.from(Instant.now().minusSeconds(3600)))
+                        .addValue("key", scopedReplayKey));
         when(objectService.put(anyString(), any(), any())).thenReturn(new WriteResult("sha-after-expiry", 55L));
         ResponseEntity<?> expiredRetry = objectController.putObject(
                 "idem/replay.txt", "key-replay-3", DurabilityTier.STANDARD, uploadFile);

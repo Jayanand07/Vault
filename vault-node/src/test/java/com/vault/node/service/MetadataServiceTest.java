@@ -32,6 +32,9 @@ class MetadataServiceTest {
     @Mock
     private NodeRegistryService nodeRegistryService;
 
+    @Mock
+    private com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
+
     @InjectMocks
     private MetadataService metadataService;
 

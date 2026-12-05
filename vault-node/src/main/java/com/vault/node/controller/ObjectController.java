@@ -2,10 +2,12 @@ package com.vault.node.controller;
 
 import com.vault.common.dto.WriteResult;
 import com.vault.common.model.DurabilityTier;
+import com.vault.common.util.ChecksumUtil;
 import com.vault.node.election.NodeState;
 import com.vault.node.model.Node;
 import com.vault.node.model.ObjectMeta;
 import com.vault.node.placement.ConsistentHashRing;
+import com.vault.node.security.ApiKeyFilter;
 import com.vault.node.security.MetadataIntegrityException;
 import com.vault.node.security.ObjectIdValidator;
 import com.vault.node.service.*;
@@ -28,6 +30,9 @@ import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 @RestController
 @RequestMapping("/api/v1/objects")
@@ -88,7 +93,10 @@ public class ObjectController {
         try {
             objectIdValidator.validateOrThrow(objectId);
             tempFile = uploadSpooler.spoolBounded(request, "vault-native-upload-", true);
-            return putObject(objectId, idempotencyKey, tier, tempFile);
+            String apiKeyId = (String) request.getAttribute(ApiKeyFilter.REQUEST_API_KEY_ID_ATTR);
+            String canonicalTarget = request.getRequestURI()
+                    + (request.getQueryString() != null ? "?" + request.getQueryString() : "");
+            return putObject(objectId, idempotencyKey, tier, tempFile, apiKeyId, request.getMethod(), canonicalTarget);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (UploadSpooler.UnsupportedUploadMediaTypeException e) {
@@ -112,8 +120,21 @@ public class ObjectController {
             String idempotencyKey,
             DurabilityTier tier,
             Path tempFile) {
+        return putObject(objectId, idempotencyKey, tier, tempFile, null, "PUT", "/api/v1/objects?key=" + objectId);
+    }
+
+    public ResponseEntity<?> putObject(
+            String objectId,
+            String idempotencyKey,
+            DurabilityTier tier,
+            Path tempFile,
+            String apiKeyId,
+            String httpMethod,
+            String requestPath) {
 
         boolean idempotencyClaimed = false;
+        String claimedScopedKey = null;
+        String claimedOwnerToken = null;
         try {
             objectIdValidator.validateOrThrow(objectId);
 
@@ -134,24 +155,65 @@ public class ObjectController {
                         .build();
             }
 
-            IdempotencyService.ClaimResult claim = idempotencyService.claimOrReplay(idempotencyKey);
+            boolean hasIdempotencyKey = (idempotencyKey != null && !idempotencyKey.isBlank());
+            String bodySha256 = hasIdempotencyKey ? ChecksumUtil.sha256File(tempFile) : "";
+            IdempotencyService.ClaimResult claim = idempotencyService.claimOrReplay(
+                    idempotencyKey, apiKeyId, httpMethod, requestPath, bodySha256);
+            if (claim == null) {
+                claim = IdempotencyService.ClaimResult.claimed();
+            }
             if (claim.status() == IdempotencyService.ClaimStatus.REPLAY) {
                 int cachedStatus = claim.responseCode() != null ? claim.responseCode() : HttpStatus.CREATED.value();
                 return ResponseEntity.status(cachedStatus)
                         .header("X-Idempotency-Replayed", "true")
                         .body(idempotencyService.deserializePayload(claim.responsePayload()));
             }
+            if (claim.status() == IdempotencyService.ClaimStatus.FINGERPRINT_MISMATCH) {
+                return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                        .body(Map.of("error", "Idempotency key reused with a different request fingerprint"));
+            }
             if (claim.status() == IdempotencyService.ClaimStatus.IN_PROGRESS) {
                 return ResponseEntity.status(HttpStatus.CONFLICT)
                         .body(Map.of("error", "Request already in progress"));
             }
-            idempotencyClaimed = (idempotencyKey != null && !idempotencyKey.isBlank());
+            idempotencyClaimed = hasIdempotencyKey && claim.scopedKey() != null;
+            claimedScopedKey = claim.scopedKey();
+            claimedOwnerToken = claim.ownerToken();
 
             // Phase 7: Compute consistency mode
             com.vault.common.model.ConsistencyMode mode = adaptiveConsistencyEngine.determineConsistency(tier);
 
-            // Process write via ObjectService using the requested tier
-            WriteResult result = objectService.put(objectId, tempFile, tier);
+            // Process write via ObjectService while keeping the idempotency lease refreshed
+            WriteResult result;
+            ScheduledExecutorService leaseRefresher = null;
+            if (idempotencyClaimed && claimedOwnerToken != null) {
+                long intervalMs = Math.max(50L, idempotencyService.getLeaseMs() / 3);
+                final String scoped = claimedScopedKey;
+                final String token = claimedOwnerToken;
+                leaseRefresher = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "vault-idempotency-lease");
+                    t.setDaemon(true);
+                    return t;
+                });
+                leaseRefresher.scheduleAtFixedRate(
+                        () -> {
+                            try {
+                                idempotencyService.refreshLease(scoped, token);
+                            } catch (Exception ex) {
+                                log.warn("Failed to refresh idempotency lease", ex);
+                            }
+                        },
+                        intervalMs,
+                        intervalMs,
+                        TimeUnit.MILLISECONDS);
+            }
+            try {
+                result = objectService.put(objectId, tempFile, tier);
+            } finally {
+                if (leaseRefresher != null) {
+                    leaseRefresher.shutdownNow();
+                }
+            }
 
             var responsePayload = Map.of(
                     "objectId", objectId,
@@ -159,7 +221,9 @@ public class ObjectController {
                     "size", result.getSizeBytes()
             );
 
-            idempotencyService.completeKey(idempotencyKey, 201, responsePayload);
+            if (idempotencyClaimed) {
+                idempotencyService.completeKey(claimedScopedKey, claimedOwnerToken, 201, responsePayload);
+            }
             vaultMetrics.incrementWrites();
             return ResponseEntity.status(HttpStatus.CREATED)
                     .header("X-Vault-Consistency-Mode", mode.name())
@@ -167,29 +231,29 @@ public class ObjectController {
 
         } catch (IllegalArgumentException e) {
             if (idempotencyClaimed) {
-                idempotencyService.releaseKey(idempotencyKey);
+                idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
             }
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (com.vault.common.exception.StaleLeaderException e) {
             if (idempotencyClaimed) {
-                idempotencyService.releaseKey(idempotencyKey);
+                idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
             }
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
         } catch (com.vault.common.exception.InsufficientQuorumException e) {
             if (idempotencyClaimed) {
-                idempotencyService.releaseKey(idempotencyKey);
+                idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
             }
             return ResponseEntity.status(507).body(e.getMessage());
         } catch (MetadataIntegrityException e) {
             if (idempotencyClaimed) {
-                idempotencyService.releaseKey(idempotencyKey);
+                idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
             }
             log.error("Metadata integrity check failed while storing object {}", objectId);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Metadata integrity verification failed");
         } catch (Exception e) {
             log.error("Failed to store object {}", objectId, e);
             if (idempotencyClaimed) {
-                idempotencyService.releaseKey(idempotencyKey);
+                idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
             }
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Failed to store object");
         }

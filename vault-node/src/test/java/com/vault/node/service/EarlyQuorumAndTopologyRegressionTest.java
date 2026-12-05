@@ -127,10 +127,11 @@ class EarlyQuorumAndTopologyRegressionTest {
 
     private HttpServer fastPeerServer;
     private HttpServer hungPeerServer;
-    private volatile boolean allowHungServerRelease = false;
+    private volatile CountDownLatch hungReleaseLatch = new CountDownLatch(0);
 
     @BeforeEach
     void setUp() throws Exception {
+        heartbeatService.clearFailureCounts();
         replicaRepository.deleteAll();
         objectMetaRepository.deleteAll();
         nodeRepository.deleteAll();
@@ -146,12 +147,13 @@ class EarlyQuorumAndTopologyRegressionTest {
         when(nodeState.getCurrentTerm()).thenReturn(1L);
         when(electionRepository.renewLease(SELF_ID)).thenReturn(1L);
         when(adaptiveConsistencyEngine.determineConsistency(any())).thenReturn(ConsistencyMode.EVENTUAL);
-        allowHungServerRelease = false;
+        hungReleaseLatch = new CountDownLatch(1);
     }
 
     @AfterEach
     void tearDown() {
-        allowHungServerRelease = true;
+        hungReleaseLatch.countDown();
+        heartbeatService.clearFailureCounts();
         if (fastPeerServer != null) fastPeerServer.stop(0);
         if (hungPeerServer != null) hungPeerServer.stop(0);
     }
@@ -167,17 +169,14 @@ class EarlyQuorumAndTopologyRegressionTest {
         fastPeerServer.start();
 
         CountDownLatch hungReached = new CountDownLatch(1);
+        CountDownLatch releaseHung = this.hungReleaseLatch;
         hungPeerServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hungPeerServer.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
         hungPeerServer.createContext("/internal/replicate", exchange -> {
             hungReached.countDown();
-            long deadline = System.currentTimeMillis() + 6000L;
-            while (!allowHungServerRelease && System.currentTimeMillis() < deadline) {
-                try {
-                    Thread.sleep(100);
-                } catch (InterruptedException ignored) {
-                    break;
-                }
-            }
+            try {
+                releaseHung.await(6, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {}
             exchange.sendResponseHeaders(500, -1);
             exchange.close();
         });
@@ -196,29 +195,36 @@ class EarlyQuorumAndTopologyRegressionTest {
         saveObjectMeta("early/quorum.bin", 1L, content.length, checksum, DurabilityTier.STANDARD);
         saveObjectMeta("early/quorum.bin", 2L, 0L, "TOMBSTONE", DurabilityTier.STANDARD);
 
-        long startMs = System.currentTimeMillis();
-        var result = replicationService.replicate("early/quorum.bin", 1L, DurabilityTier.STANDARD, payload, checksum, 1L);
-        long elapsedMs = System.currentTimeMillis() - startMs;
+        try {
+            long startMs = System.currentTimeMillis();
+            var result = replicationService.replicate("early/quorum.bin", 1L, DurabilityTier.STANDARD, payload, checksum, 1L);
+            long elapsedMs = System.currentTimeMillis() - startMs;
 
-        assertTrue(result.getAcks() >= 2);
-        assertTrue(elapsedMs < 2000L,
-                "Early quorum W=2 must return immediately instead of waiting for hung 3rd peer (took " + elapsedMs + "ms)");
+            assertTrue(result.getAcks() >= 2);
+            assertTrue(elapsedMs < 2000L,
+                    "Early quorum W=2 must return immediately instead of waiting for hung 3rd peer (took " + elapsedMs + "ms)");
+            assertTrue(hungReached.await(1, TimeUnit.SECONDS), "Hung peer should have received slow request concurrently");
 
-        long tombStartMs = System.currentTimeMillis();
-        var tombResult = replicationService.replicateTombstone("early/quorum.bin", 2L, DurabilityTier.STANDARD, 1L);
-        long tombElapsedMs = System.currentTimeMillis() - tombStartMs;
-        assertTrue(tombResult.getAcks() >= 2);
-        assertTrue(tombElapsedMs < 2000L,
-                "Tombstone early quorum W=2 must return immediately (took " + tombElapsedMs + "ms)");
+            long tombStartMs = System.currentTimeMillis();
+            var tombResult = replicationService.replicateTombstone("early/quorum.bin", 2L, DurabilityTier.STANDARD, 1L);
+            long tombElapsedMs = System.currentTimeMillis() - tombStartMs;
+            assertTrue(tombResult.getAcks() >= 2);
+            assertTrue(tombElapsedMs < 2000L,
+                    "Tombstone early quorum W=2 must return immediately (took " + tombElapsedMs + "ms)");
+        } finally {
+            releaseHung.countDown();
+        }
     }
 
     @Test
     void criticalFailsFastWhenInsufficientNonDegradedTargetsAndInspectReflectsTrueReplicaHealth() throws Exception {
         // Hung 2nd node + only 2 total non-degraded nodes -> CRITICAL needs W=3, impossible!
+        CountDownLatch releaseHung = this.hungReleaseLatch;
         hungPeerServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hungPeerServer.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
         hungPeerServer.createContext("/internal/replicate", exchange -> {
             try {
-                Thread.sleep(4000);
+                releaseHung.await(4, TimeUnit.SECONDS);
             } catch (InterruptedException ignored) {}
             exchange.sendResponseHeaders(500, -1);
             exchange.close();
@@ -295,9 +301,8 @@ class EarlyQuorumAndTopologyRegressionTest {
         saveNode(FAST_PEER_ID, "127.0.0.1:" + deadPort, NodeStatus.UP);
         nodeRegistryService.refreshRing();
 
-        for (int i = 0; i < 8; i++) {
-            heartbeatService.sendHeartbeats();
-            Thread.sleep(80);
+        for (int i = 0; i < 6; i++) {
+            heartbeatService.sendHeartbeatsAsync().get(5, TimeUnit.SECONDS);
         }
 
         Node dead = nodeRepository.findById(FAST_PEER_ID).orElseThrow();

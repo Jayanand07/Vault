@@ -59,7 +59,11 @@ public class S3CompatibleController {
 
             tempFile = uploadSpooler.spoolBounded(request, "vault-s3-upload-", false);
 
-            ResponseEntity<?> response = vaultController.putObject(objectId, idempotencyKey, tier, tempFile);
+            String apiKeyId = (String) request.getAttribute(com.vault.node.security.ApiKeyFilter.REQUEST_API_KEY_ID_ATTR);
+            String canonicalTarget = request.getRequestURI()
+                    + (request.getQueryString() != null ? "?" + request.getQueryString() : "");
+            ResponseEntity<?> response = vaultController.putObject(
+                    objectId, idempotencyKey, tier, tempFile, apiKeyId, request.getMethod(), canonicalTarget);
 
             if (response.getStatusCode().is2xxSuccessful()) {
                 return ResponseEntity.ok()

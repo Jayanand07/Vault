@@ -15,6 +15,8 @@ import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 
+import java.io.InputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -116,8 +118,10 @@ public class ReadRepairService {
             stagedFile = fetch.tempFile();
 
             if (brokenNodeId.equals(nodeRegistryService.getSelfNodeId())) {
-                localStorageService.installVerifiedTempFile(objectId, expectedVersion, stagedFile);
-                stagedFile = null; // Moved atomically to final destination
+                try (InputStream stagedStream = Files.newInputStream(stagedFile)) {
+                    localStorageService.replaceCorrupt(
+                            objectId, expectedVersion, healthyReplica.getChecksumSha256(), stagedStream);
+                }
 
                 Replica r = replicaRepository.findById(new ReplicaId(objectId, expectedVersion, brokenNodeId))
                         .orElseGet(() -> {
@@ -137,7 +141,7 @@ public class ReadRepairService {
                 if (targetNode != null) {
                     long currentTerm = nodeState.getCurrentTerm();
                     internalWebClient.post()
-                            .uri("http://" + targetNode.getAddress() + "/internal/replicate")
+                            .uri("http://" + targetNode.getAddress() + "/internal/repair-push")
                             .header("X-Vault-Node-Secret", nodeSecret)
                             .header("X-Vault-Checksum", healthyReplica.getChecksumSha256())
                             .header("X-Vault-Version", String.valueOf(expectedVersion))
@@ -147,7 +151,7 @@ public class ReadRepairService {
                             .retrieve()
                             .toBodilessEntity()
                             .block();
-                    log.info("Successfully pushed verified replica of {} v{} (term {}) to {}",
+                    log.info("Successfully pushed verified replica of {} v{} (term {}) to {} via /internal/repair-push",
                             objectId, expectedVersion, currentTerm, targetNode.getAddress());
                 }
             }

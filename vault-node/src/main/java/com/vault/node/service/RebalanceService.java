@@ -92,9 +92,14 @@ public class RebalanceService {
                         break;
                     }
                     if (r.getStatus() == ReplicaStatus.HEALTHY && !shouldBeOnIds.contains(r.getNodeId())) {
-                        garbageCollector.queueRemoval(r);
-                        removalsQueued++;
-                        actionsQueued++;
+                        try {
+                            garbageCollector.queueRemoval(r);
+                            removalsQueued++;
+                            actionsQueued++;
+                        } catch (Exception e) {
+                            log.warn("Deferring extra replica removal for {} v{} on node {}: {}",
+                                    r.getObjectId(), r.getVersion(), r.getNodeId(), e.getMessage());
+                        }
                     }
                 }
             }

@@ -29,12 +29,13 @@ jobs:
           -e POSTGRES_PASSWORD="$PG_PW" \
           postgres:15-alpine
         for _ in $(seq 1 30); do
-          if docker exec ci-pg-it pg_isready -U vault -d vault >/dev/null 2>&1; then
+          if docker exec ci-pg-it pg_isready -h 127.0.0.1 -p 5432 -U vault -d vault >/dev/null 2>&1 \
+             && docker exec -e PGPASSWORD="$PG_PW" ci-pg-it psql -h 127.0.0.1 -U vault -d vault -c "SELECT 1" >/dev/null 2>&1; then
             break
           fi
           sleep 1
         done
-        docker exec ci-pg-it pg_isready -U vault -d vault
+        docker exec ci-pg-it pg_isready -h 127.0.0.1 -p 5432 -U vault -d vault
         echo "VAULT_IT_POSTGRES_URL=jdbc:postgresql://127.0.0.1:5433/vault" >> "$GITHUB_ENV"
         echo "VAULT_IT_POSTGRES_USER=vault" >> "$GITHUB_ENV"
         echo "VAULT_IT_POSTGRES_PASSWORD=$PG_PW" >> "$GITHUB_ENV"
@@ -61,6 +62,9 @@ jobs:
 
     - name: Docker Build and 3-Node Compose Smoke Test
       run: bash scripts/smoke_compose.sh
+
+    - name: 3-Node Compose Leader-Kill Chaos Test
+      run: python3 scripts/chaos_compose_leader_kill.py
 
     - name: Publish Surefire and Compose Logs on Failure
       if: failure()

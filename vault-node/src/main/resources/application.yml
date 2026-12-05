@@ -57,6 +57,12 @@ vault:
   storage:
     max-object-size-bytes: ${VAULT_MAX_OBJECT_SIZE_BYTES:134217728}  # 128 MiB hard raw-body limit
 
+  idempotency:
+    lease-ms: ${VAULT_IDEMPOTENCY_LEASE_MS:60000}
+
+  internal:
+    port: ${VAULT_INTERNAL_PORT:0}
+
   debug:
     enabled: false                      # enables PFD signal injection endpoint (NEVER in prod)
 

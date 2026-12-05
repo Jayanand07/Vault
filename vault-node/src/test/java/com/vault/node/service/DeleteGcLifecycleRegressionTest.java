@@ -41,6 +41,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.OffsetDateTime;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -70,7 +71,8 @@ import static org.mockito.Mockito.*;
 })
 @ContextConfiguration(initializers = TestEphemeralCredentials.class)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
-@Import({GarbageCollector.class, LocalStorageService.class, ObjectIdValidator.class, WebClientConfig.class})
+@Import({GarbageCollector.class, LocalStorageService.class, ObjectIdValidator.class, WebClientConfig.class,
+        com.vault.node.security.MetadataIntegrityService.class})
 class DeleteGcLifecycleRegressionTest {
 
     private static final UUID SELF_ID = UUID.fromString("11111111-1111-1111-1111-111111111111");
@@ -85,6 +87,7 @@ class DeleteGcLifecycleRegressionTest {
     @Autowired private GarbageCollector garbageCollector;
     @Autowired private LocalStorageService localStorageService;
     @Autowired private ObjectIdValidator objectIdValidator;
+    @Autowired private com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
 
     @MockBean private NodeRegistryService nodeRegistryService;
     @MockBean private NodeState nodeState;
@@ -106,7 +109,7 @@ class DeleteGcLifecycleRegressionTest {
         when(nodeState.getCurrentTerm()).thenReturn(1L);
 
         internalController = new InternalController(
-                localStorageService, replicaRepository, nodeRegistryService,
+                localStorageService, replicaRepository, objectMetaRepository, nodeRegistryService,
                 electionService, nodeState, objectIdValidator);
         ReflectionTestUtils.setField(internalController, "nodeSecret", NODE_SECRET);
 
@@ -195,7 +198,7 @@ class DeleteGcLifecycleRegressionTest {
                 .when(failingRepo).deleteById(any(ReplicaId.class));
 
         InternalController ctrl = new InternalController(
-                mockStorage, failingRepo, nodeRegistryService, electionService, nodeState, objectIdValidator);
+                mockStorage, failingRepo, mock(ObjectMetaRepository.class), nodeRegistryService, electionService, nodeState, objectIdValidator);
         ReflectionTestUtils.setField(ctrl, "nodeSecret", NODE_SECRET);
 
         var resp = ctrl.garbageCollectReplica("safe/keep.dat", 1L, NODE_SECRET);
@@ -251,6 +254,152 @@ class DeleteGcLifecycleRegressionTest {
         verify(gcMock).purgePriorVersions("crit/file.bin", 2L);
     }
 
+    @Test
+    void deleteReplicaAndFileDeletesFileFirstAndPropagatesFailureWithoutDroppingRows() {
+        LocalStorageService failingStorage = mock(LocalStorageService.class);
+        doThrow(new java.io.UncheckedIOException(new java.io.IOException("disk I/O error")))
+                .when(failingStorage).deleteVersionFiles("gc/fail-local.bin", 1L);
+
+        GarbageCollector gc = new GarbageCollector(
+                objectMetaRepository, replicaRepository, nodeRepository, nodeRegistryService,
+                new WebClientConfig().internalWebClient(), failingStorage, nodeState, metadataIntegrityService);
+
+        saveObjectMeta("gc/fail-local.bin", 1L, 5L, "sha-fail", ObjectStatus.FAILED,
+                OffsetDateTime.now().minusHours(48));
+        Replica rep = saveReplica("gc/fail-local.bin", 1L, SELF_ID, "sha-fail");
+
+        assertThrows(RuntimeException.class, () -> gc.queueRemoval(rep),
+                "queueRemoval/deleteReplicaAndFile must never swallow physical deletion failures");
+        assertTrue(replicaRepository.findById(new ReplicaId("gc/fail-local.bin", 1L, SELF_ID)).isPresent(),
+                "Replica row must NOT be deleted if physical deletion failed");
+    }
+
+    @Test
+    void missingNodeBranchMustNotDropReplicaOrMetadataWithoutCleanup() {
+        UUID orphanNodeId = UUID.fromString("99999999-9999-9999-9999-999999999999");
+        Node transientNode = new Node();
+        transientNode.setNodeId(orphanNodeId);
+        transientNode.setAddress("127.0.0.1:19999");
+        transientNode.setStatus(NodeStatus.DOWN);
+        nodeRepository.saveAndFlush(transientNode);
+
+        NodeRepository missingLookupRepo = mock(NodeRepository.class);
+        when(missingLookupRepo.findById(orphanNodeId)).thenReturn(Optional.empty());
+
+        GarbageCollector gcWithMissingNode = new GarbageCollector(
+                objectMetaRepository, replicaRepository, missingLookupRepo, nodeRegistryService,
+                new WebClientConfig().internalWebClient(), localStorageService, nodeState, metadataIntegrityService);
+        ReflectionTestUtils.setField(gcWithMissingNode, "dataDirStr", tempDir.toString());
+
+        saveObjectMeta("gc/missing-node.bin", 1L, 12L, "sha-missing", ObjectStatus.FAILED,
+                OffsetDateTime.now().minusHours(48));
+        Replica orphanNodeRep = saveReplica("gc/missing-node.bin", 1L, orphanNodeId, "sha-missing");
+
+        assertThrows(RuntimeException.class, () -> gcWithMissingNode.queueRemoval(orphanNodeRep),
+                "Missing node branch must reject cleanup failure instead of dropping replica row");
+        assertTrue(replicaRepository.findById(new ReplicaId("gc/missing-node.bin", 1L, orphanNodeId)).isPresent(),
+                "Missing-node branch must NOT drop replica row without physical cleanup");
+
+        gcWithMissingNode.sweep();
+        assertTrue(replicaRepository.findById(new ReplicaId("gc/missing-node.bin", 1L, orphanNodeId)).isPresent(),
+                "Replica row for missing node must remain after sweep");
+        assertTrue(objectMetaRepository.findById(new ObjectMetaId("gc/missing-node.bin", 1L)).isPresent(),
+                "Metadata row must NOT be deleted while replicas remain");
+    }
+
+    @Test
+    void queueRemovalPropagatesRemoteGcHttpError() throws Exception {
+        UUID peerId = UUID.fromString("33333333-3333-3333-3333-333333333333");
+        HttpServer failingPeer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        failingPeer.createContext("/internal/gc", exchange -> {
+            exchange.sendResponseHeaders(500, -1);
+            exchange.close();
+        });
+        failingPeer.start();
+        try {
+            Node peer = new Node();
+            peer.setNodeId(peerId);
+            peer.setAddress("127.0.0.1:" + failingPeer.getAddress().getPort());
+            peer.setStatus(NodeStatus.UP);
+            nodeRepository.saveAndFlush(peer);
+
+            saveObjectMeta("gc/remote-fail.bin", 1L, 8L, "sha-rem", ObjectStatus.FAILED,
+                    OffsetDateTime.now().minusHours(48));
+            Replica peerRep = saveReplica("gc/remote-fail.bin", 1L, peerId, "sha-rem");
+
+            assertThrows(RuntimeException.class, () -> garbageCollector.queueRemoval(peerRep),
+                    "Remote /internal/gc HTTP 500 must not be swallowed");
+
+            garbageCollector.sweep();
+            assertTrue(objectMetaRepository.findById(new ObjectMetaId("gc/remote-fail.bin", 1L)).isPresent(),
+                    "Metadata row must NOT be deleted when remote replica remains");
+        } finally {
+            failingPeer.stop(0);
+        }
+    }
+
+    @Test
+    void sweepIsolatesPerCandidateFailureIncrementsMetricAndContinues() throws Exception {
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry meterRegistry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        com.vault.node.metrics.VaultMetrics metrics = new com.vault.node.metrics.VaultMetrics(meterRegistry);
+
+        ObjectMetaRepository delegatingMetaRepo = mock(
+                ObjectMetaRepository.class,
+                org.mockito.AdditionalAnswers.delegatesTo(objectMetaRepository));
+        doThrow(new RuntimeException("simulated transient db error"))
+                .when(delegatingMetaRepo).delete(argThat(m -> m != null && "gc/poison.bin".equals(m.getObjectId())));
+
+        GarbageCollector resilientGc = new GarbageCollector(
+                delegatingMetaRepo, replicaRepository, nodeRepository, nodeRegistryService,
+                new WebClientConfig().internalWebClient(), localStorageService, nodeState,
+                metadataIntegrityService, metrics);
+        ReflectionTestUtils.setField(resilientGc, "dataDirStr", tempDir.toString());
+
+        saveObjectMeta("gc/poison.bin", 1L, 4L, "sha-poison", ObjectStatus.FAILED,
+                OffsetDateTime.now().minusHours(48));
+        saveObjectMeta("gc/healthy-survivor.bin", 1L, 4L, "sha-ok", ObjectStatus.FAILED,
+                OffsetDateTime.now().minusHours(48));
+
+        assertDoesNotThrow(resilientGc::sweep,
+                "Per-candidate failure inside GC sweep must be caught and isolated");
+
+        assertTrue(meterRegistry.counter("vault.gc.failures.total").count() >= 1.0,
+                "GC candidate failure must increment vault_gc_failures_total counter");
+        assertTrue(objectMetaRepository.findById(new ObjectMetaId("gc/poison.bin", 1L)).isPresent(),
+                "Failed candidate row remains for next sweep");
+        assertTrue(objectMetaRepository.findById(new ObjectMetaId("gc/healthy-survivor.bin", 1L)).isEmpty(),
+                "Subsequent healthy candidate must still be purged after earlier candidate threw");
+    }
+
+    @Test
+    void deleteSucceedsWhenPurgePriorVersionsThrowsAfterTombstoneCommit() {
+        MetadataService metaMock = mock(MetadataService.class);
+        ReplicationService repMock = mock(ReplicationService.class);
+        GarbageCollector gcMock = mock(GarbageCollector.class);
+        NodeState nsMock = mock(NodeState.class);
+
+        ObjectMeta existing = new ObjectMeta();
+        existing.setObjectId("best-effort/doc.bin");
+        existing.setVersion(1L);
+        existing.setDurabilityTier(DurabilityTier.STANDARD);
+        existing.setStatus(ObjectStatus.ACTIVE);
+
+        when(metaMock.findLatestActive("best-effort/doc.bin")).thenReturn(existing);
+        when(nsMock.getCurrentTerm()).thenReturn(3L);
+        when(metaMock.claimVersion("best-effort/doc.bin", 0L, "TOMBSTONE", 3L, DurabilityTier.STANDARD))
+                .thenReturn(2L);
+        doThrow(new RuntimeException("purge timed out"))
+                .when(gcMock).purgePriorVersions("best-effort/doc.bin", 2L);
+
+        ObjectService svc = new ObjectService(metaMock, repMock, nsMock, gcMock);
+
+        assertDoesNotThrow(() -> svc.delete("best-effort/doc.bin"),
+                "DELETE must treat purgePriorVersions as best-effort after tombstone commits");
+        verify(metaMock).commitTombstone("best-effort/doc.bin", 2L);
+        verify(metaMock, never()).rollbackVersion(anyString(), anyLong());
+    }
+
     private ObjectMeta saveObjectMeta(String id, long ver, long size, String sha, ObjectStatus st, OffsetDateTime ts) {
         ObjectMeta m = new ObjectMeta();
         m.setObjectId(id);
@@ -261,13 +410,10 @@ class DeleteGcLifecycleRegressionTest {
         m.setTerm(1L);
         m.setStatus(st);
         m.setCreatedAt(ts);
-        ObjectMeta saved = objectMetaRepository.saveAndFlush(m);
-        // Backdate past @PrePersist
-        if (ts != null) {
-            saved.setCreatedAt(ts);
-            objectMetaRepository.saveAndFlush(saved);
-        }
-        return saved;
+        m.normalizeCreatedAt();
+        metadataIntegrityService.sign(m);
+        m.markNew();
+        return objectMetaRepository.saveAndFlush(m);
     }
 
     private Replica saveReplica(String id, long ver, UUID nodeId, String sha) {
