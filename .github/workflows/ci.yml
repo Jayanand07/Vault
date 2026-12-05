@@ -77,6 +77,9 @@ jobs:
     - name: 3-Node Compose Leader-Kill Chaos Test
       run: python3 scripts/chaos_compose_leader_kill.py
 
+    - name: 5-Minute 3-Node Compose Soak and Random-Node Chaos Test
+      run: python3 scripts/soak_compose.py --duration-seconds 300 --kill-interval-seconds 60
+
     - name: Cleanup Ephemeral Compose Secrets
       if: always()
       run: rm -f .env secrets/db_password.txt
