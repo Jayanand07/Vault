@@ -4,8 +4,6 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
-CREATED_ENV=0
-CREATED_SECRET=0
 LOG_DIR="${PROJECT_ROOT}/vault-node/target/smoke-logs"
 
 cleanup() {
@@ -19,63 +17,36 @@ cleanup() {
     tail -n 200 "$LOG_DIR/compose.log" || true
   fi
   docker compose down -v --remove-orphans >/dev/null 2>&1 || true
-  if [ "$CREATED_ENV" -eq 1 ]; then
-    rm -f .env
-  fi
-  if [ "$CREATED_SECRET" -eq 1 ]; then
-    rm -f secrets/db_password.txt
-  fi
 }
 trap cleanup EXIT
 
-rand_token() {
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 16
-  else
-    od -An -tx1 -N16 /dev/urandom | tr -d ' \n'
+resolve_required_secret() {
+  local var_name="$1"
+  local val="${!var_name:-}"
+  if [ -z "$val" ] && [ -f .env ]; then
+    val="$(grep -E "^${var_name}=" .env | head -n1 | cut -d= -f2- | tr -d '\r' || true)"
   fi
+  if [ -z "$val" ]; then
+    echo "ERROR: Missing required secret ${var_name}. Configure via environment or .env (refusing to fall back to defaults)." >&2
+    exit 1
+  fi
+  export "${var_name}=${val}"
 }
 
-rand_hex_32() {
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 32
-  else
-    od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
-  fi
-}
-
-mkdir -p secrets
-if [ ! -f secrets/db_password.txt ]; then
-  printf '%s' "$(rand_token)" > secrets/db_password.txt
-  CREATED_SECRET=1
+if [ ! -f secrets/db_password.txt ] || [ -z "$(tr -d ' \t\r\n' < secrets/db_password.txt 2>/dev/null || true)" ]; then
+  echo "ERROR: Missing or empty secrets/db_password.txt (refusing to generate default password)." >&2
+  exit 1
 fi
 
-SMOKE_API_KEY="$(rand_token)"
-SMOKE_NODE_SECRET="$(rand_token)"
-SMOKE_METADATA_HMAC_KEY="$(rand_hex_32)"
-SMOKE_GRAFANA_VAL="$(rand_token)"
+resolve_required_secret VAULT_NODE_SECRET
+resolve_required_secret VAULT_API_KEYS
+resolve_required_secret VAULT_METADATA_HMAC_KEY
+resolve_required_secret GF_SECURITY_ADMIN_PASSWORD
 
-if [ ! -f .env ]; then
-  cat > .env <<EOF
-VAULT_NODE_SECRET=${SMOKE_NODE_SECRET}
-VAULT_API_KEYS=${SMOKE_API_KEY}
-VAULT_METADATA_HMAC_KEY_ID=v1
-VAULT_METADATA_HMAC_KEY=${SMOKE_METADATA_HMAC_KEY}
-VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED=false
-GF_SECURITY_ADMIN_PASSWORD=${SMOKE_GRAFANA_VAL}
-EOF
-  CREATED_ENV=1
-else
-  # Read first configured key if .env already exists locally, and fill any newly required compose vars via env
-  ENV_API_KEY="$(grep -E '^VAULT_API_KEYS=' .env | head -n1 | cut -d= -f2- | cut -d, -f1 | tr -d '\r' || true)"
-  if [ -n "$ENV_API_KEY" ]; then
-    SMOKE_API_KEY="$ENV_API_KEY"
-  else
-    export VAULT_API_KEYS="${SMOKE_API_KEY}"
-  fi
-  grep -qE '^VAULT_NODE_SECRET=.+' .env || export VAULT_NODE_SECRET="${SMOKE_NODE_SECRET}"
-  grep -qE '^VAULT_METADATA_HMAC_KEY=.+' .env || export VAULT_METADATA_HMAC_KEY="${SMOKE_METADATA_HMAC_KEY}"
-  grep -qE '^GF_SECURITY_ADMIN_PASSWORD=.+' .env || export GF_SECURITY_ADMIN_PASSWORD="${SMOKE_GRAFANA_VAL}"
+SMOKE_API_KEY="${VAULT_API_KEYS%%,*}"
+if [ -z "$SMOKE_API_KEY" ]; then
+  echo "ERROR: VAULT_API_KEYS must contain at least one non-empty API key." >&2
+  exit 1
 fi
 
 echo "[1/6] Starting PostgreSQL + 3 Vault nodes..."

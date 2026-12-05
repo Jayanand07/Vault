@@ -60,11 +60,26 @@ jobs:
     - name: Package Application Artifacts
       run: mvn -B package -DskipTests --file pom.xml
 
+    - name: Verify smoke_compose.sh Fails When Secrets Are Missing
+      run: |
+        ! bash scripts/smoke_compose.sh
+
+    - name: Prepare Ephemeral Secrets for Compose CI
+      run: |
+        mkdir -p secrets
+        openssl rand -hex 16 > secrets/db_password.txt
+        printf 'VAULT_NODE_SECRET=%s\nVAULT_API_KEYS=%s\nVAULT_METADATA_HMAC_KEY_ID=v1\nVAULT_METADATA_HMAC_KEY=%s\nVAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED=false\nGF_SECURITY_ADMIN_PASSWORD=%s\n' \
+          "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" "$(openssl rand -hex 32)" "$(openssl rand -hex 16)" > .env
+
     - name: Docker Build and 3-Node Compose Smoke Test
       run: bash scripts/smoke_compose.sh
 
     - name: 3-Node Compose Leader-Kill Chaos Test
       run: python3 scripts/chaos_compose_leader_kill.py
+
+    - name: Cleanup Ephemeral Compose Secrets
+      if: always()
+      run: rm -f .env secrets/db_password.txt
 
     - name: Publish Surefire and Compose Logs on Failure
       if: failure()
