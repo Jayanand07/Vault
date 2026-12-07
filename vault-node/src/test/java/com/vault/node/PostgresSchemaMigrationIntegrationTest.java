@@ -153,6 +153,8 @@ class PostgresSchemaMigrationIntegrationTest {
             assertEquals("character varying", columnDataType(ds, "s3_credentials", "access_key_id"));
             assertEquals("bytea", columnDataType(ds, "s3_credentials", "secret_encrypted"));
             assertEquals("ARRAY", columnDataType(ds, "s3_credentials", "scopes"));
+            assertEquals("character varying", columnDataType(ds, "objects", "etag"));
+            assertEquals("character varying", columnDataType(ds, "s3_buckets", "name"));
 
             EntityManagerFactory emf = validateHibernateEntities(ds);
             try {
@@ -163,6 +165,7 @@ class PostgresSchemaMigrationIntegrationTest {
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.IdempotencyKey.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ApiKey.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.S3Credential.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.S3Bucket.class));
             } finally {
                 emf.close();
             }

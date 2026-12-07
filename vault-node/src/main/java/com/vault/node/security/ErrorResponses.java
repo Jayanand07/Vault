@@ -163,7 +163,7 @@ public final class ErrorResponses {
                 + "</Error>";
     }
 
-    private static String escapeXml(String input) {
+    public static String escapeXml(String input) {
         if (input == null) {
             return "";
         }

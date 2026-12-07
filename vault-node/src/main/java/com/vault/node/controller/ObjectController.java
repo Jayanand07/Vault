@@ -131,6 +131,19 @@ public class ObjectController {
             String apiKeyId,
             String httpMethod,
             String requestPath) {
+        return putObject(objectId, idempotencyKey, tier, tempFile, apiKeyId, httpMethod, requestPath, null, null);
+    }
+
+    public ResponseEntity<?> putObject(
+            String objectId,
+            String idempotencyKey,
+            DurabilityTier tier,
+            Path tempFile,
+            String apiKeyId,
+            String httpMethod,
+            String requestPath,
+            String contentType,
+            String etag) {
 
         boolean idempotencyClaimed = false;
         String claimedScopedKey = null;
@@ -211,7 +224,10 @@ public class ObjectController {
                         TimeUnit.MILLISECONDS);
             }
             try {
-                result = objectService.put(objectId, tempFile, tier);
+                result = (contentType == null && etag == null)
+                        ? objectService.put(objectId, tempFile, tier)
+                        : ObjectService.withWriteMetadata(contentType, etag,
+                                () -> objectService.put(objectId, tempFile, tier));
             } finally {
                 if (leaseRefresher != null) {
                     leaseRefresher.shutdownNow();
@@ -286,32 +302,37 @@ public class ObjectController {
         return getObject(key, servletResponse);
     }
 
-    public ResponseEntity<?> getObject(String objectId, jakarta.servlet.http.HttpServletResponse servletResponse) {
+    public record VerifiedObjectRead(
+            ObjectMeta meta,
+            InputStream stream,
+            com.vault.common.model.ConsistencyMode consistencyMode) {}
+
+    public ObjectMeta findLatestActiveMeta(String objectId) {
+        objectIdValidator.validateOrThrow(objectId);
+        return metadataService.findLatestActive(objectId);
+    }
+
+    public VerifiedObjectRead resolveVerifiedObject(String objectId) throws Exception {
+        objectIdValidator.validateOrThrow(objectId);
+
+        ObjectMeta meta = metadataService.findLatestActive(objectId);
+        if (meta == null) {
+            return null;
+        }
+
+        long expectedVersion = meta.getVersion();
+        String expectedChecksum = meta.getChecksumSha256();
+        long expectedSize = meta.getSizeBytes() != null ? meta.getSizeBytes() : -1L;
+        UUID selfId = nodeRegistryService.getSelfNodeId();
+
+        com.vault.common.model.ConsistencyMode mode = adaptiveConsistencyEngine.determineConsistency(meta.getDurabilityTier());
+        int readQuorum = mode == com.vault.common.model.ConsistencyMode.STRONG ? (meta.getDurabilityTier().getN() / 2) + 1 : 1;
+        int successfulReads = 0;
+
         InputStream localVerifiedStream = null;
         Path stagedFallbackFile = null;
-        boolean responseOwnsStream = false;
-
+        boolean handedOff = false;
         try {
-            objectIdValidator.validateOrThrow(objectId);
-
-            // 1. Metadata first!
-            ObjectMeta meta = metadataService.findLatestActive(objectId);
-            if (meta == null) {
-                return com.vault.node.security.ErrorResponses.entity(
-                        HttpStatus.NOT_FOUND, "NOT_FOUND", "Object not found");
-            }
-
-            long expectedVersion = meta.getVersion();
-            String expectedChecksum = meta.getChecksumSha256();
-            long expectedSize = meta.getSizeBytes() != null ? meta.getSizeBytes() : -1L;
-            UUID selfId = nodeRegistryService.getSelfNodeId();
-
-            // Compute read quorum for this tier
-            com.vault.common.model.ConsistencyMode mode = adaptiveConsistencyEngine.determineConsistency(meta.getDurabilityTier());
-            int readQuorum = mode == com.vault.common.model.ConsistencyMode.STRONG ? (meta.getDurabilityTier().getN() / 2) + 1 : 1;
-            int successfulReads = 0;
-
-            // 2. Verify local replica BEFORE returning 200 or committing any bytes
             try {
                 localVerifiedStream = localStorageService.openVerifiedStream(
                         objectId, expectedVersion, expectedChecksum, expectedSize);
@@ -325,8 +346,6 @@ public class ObjectController {
                 readRepairService.repair(objectId, expectedVersion, selfId);
             }
 
-            // 3. Peer fallback / read quorum verification:
-            //    Run whenever we lack a verified local payload OR need more quorum confirmations.
             boolean needPayload = (localVerifiedStream == null);
             if (needPayload || successfulReads < readQuorum) {
                 Map<UUID, Node> candidates = new LinkedHashMap<>();
@@ -374,26 +393,50 @@ public class ObjectController {
                 InputStream bodyStream = localVerifiedStream != null
                         ? localVerifiedStream
                         : peerObjectClient.openDeleteOnCloseStream(stagedFallbackFile);
-                responseOwnsStream = true;
-
-                var builder = ResponseEntity.ok()
-                        .header("X-Vault-Version", String.valueOf(expectedVersion))
-                        .header("X-Vault-Checksum", expectedChecksum)
-                        .header("X-Vault-Consistency-Mode", mode.name());
-                if (expectedSize >= 0) {
-                    builder.header("Content-Length", String.valueOf(expectedSize));
-                }
-                return builder.body(new InputStreamResource(bodyStream));
+                handedOff = true;
+                return new VerifiedObjectRead(meta, bodyStream, mode);
             }
 
-            return com.vault.node.security.ErrorResponses.entity(
-                    HttpStatus.INTERNAL_SERVER_ERROR,
-                    "INSUFFICIENT_QUORUM",
+            throw new com.vault.common.exception.InsufficientQuorumException(
                     "Insufficient verified replicas available to meet read quorum (" + successfulReads + "/" + readQuorum + ")");
+        } finally {
+            if (!handedOff) {
+                if (localVerifiedStream != null) {
+                    try {
+                        localVerifiedStream.close();
+                    } catch (Exception ignored) {}
+                }
+                PeerObjectClient.deleteQuietly(stagedFallbackFile);
+            }
+        }
+    }
+
+    public ResponseEntity<?> getObject(String objectId, jakarta.servlet.http.HttpServletResponse servletResponse) {
+        try {
+            VerifiedObjectRead resolved = resolveVerifiedObject(objectId);
+            if (resolved == null) {
+                return com.vault.node.security.ErrorResponses.entity(
+                        HttpStatus.NOT_FOUND, "NOT_FOUND", "Object not found");
+            }
+
+            ObjectMeta meta = resolved.meta();
+            long expectedSize = meta.getSizeBytes() != null ? meta.getSizeBytes() : -1L;
+
+            var builder = ResponseEntity.ok()
+                    .header("X-Vault-Version", String.valueOf(meta.getVersion()))
+                    .header("X-Vault-Checksum", meta.getChecksumSha256())
+                    .header("X-Vault-Consistency-Mode", resolved.consistencyMode().name());
+            if (expectedSize >= 0) {
+                builder.header("Content-Length", String.valueOf(expectedSize));
+            }
+            return builder.body(new InputStreamResource(resolved.stream()));
 
         } catch (IllegalArgumentException e) {
             return com.vault.node.security.ErrorResponses.entity(
                     HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
+        } catch (com.vault.common.exception.InsufficientQuorumException e) {
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INSUFFICIENT_QUORUM", e.getMessage());
         } catch (MetadataIntegrityException e) {
             log.error("Metadata integrity check failed while reading object {}", objectId);
             return com.vault.node.security.ErrorResponses.entity(
@@ -402,15 +445,6 @@ public class ObjectController {
             log.error("Failed to read object {}", objectId, e);
             return com.vault.node.security.ErrorResponses.entity(
                     HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", e.getMessage());
-        } finally {
-            if (!responseOwnsStream) {
-                if (localVerifiedStream != null) {
-                    try {
-                        localVerifiedStream.close();
-                    } catch (Exception ignored) {}
-                }
-                PeerObjectClient.deleteQuietly(stagedFallbackFile);
-            }
         }
     }
 

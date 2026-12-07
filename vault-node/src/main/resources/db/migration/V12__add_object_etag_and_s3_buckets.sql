@@ -1,0 +1,6 @@
+ALTER TABLE objects ADD COLUMN etag VARCHAR(128);
+
+CREATE TABLE s3_buckets (
+    name VARCHAR(63) PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

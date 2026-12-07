@@ -28,7 +28,33 @@ public class ObjectService {
 
     private final com.google.common.util.concurrent.Striped<java.util.concurrent.locks.Lock> objectLocks = com.google.common.util.concurrent.Striped.lock(256);
 
+    public record S3WriteMetadata(String contentType, String etag) {}
+
+    private static final ThreadLocal<S3WriteMetadata> PENDING_WRITE_META = new ThreadLocal<>();
+
+    @FunctionalInterface
+    public interface WriteCallable<T> {
+        T call() throws Exception;
+    }
+
+    public static <T> T withWriteMetadata(String contentType, String etag, WriteCallable<T> action) throws Exception {
+        PENDING_WRITE_META.set(new S3WriteMetadata(contentType, etag));
+        try {
+            return action.call();
+        } finally {
+            PENDING_WRITE_META.remove();
+        }
+    }
+
     public WriteResult put(String objectId, Path tempFile, DurabilityTier tier) throws IOException {
+        S3WriteMetadata metaCtx = PENDING_WRITE_META.get();
+        return put(objectId, tempFile, tier,
+                metaCtx != null ? metaCtx.contentType() : null,
+                metaCtx != null ? metaCtx.etag() : null);
+    }
+
+    public WriteResult put(
+            String objectId, Path tempFile, DurabilityTier tier, String contentType, String etag) throws IOException {
         java.util.concurrent.locks.Lock lock = objectLocks.get(objectId);
         lock.lock();
         try {
@@ -43,8 +69,8 @@ public class ObjectService {
                 // 2. Replicate to target nodes
                 ReplicationResult result = replicationService.replicate(objectId, version, tier, tempFile, checksum, term);
 
-                // 3. Quorum met -> fenced commit
-                metadataService.commitVersion(objectId, version);
+                // 3. Quorum met -> fenced commit with optional contentType and S3 ETag
+                metadataService.commitVersion(objectId, version, contentType, etag);
 
                 return new WriteResult(checksum, fileSize);
             } catch (Exception e) {
