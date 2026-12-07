@@ -34,6 +34,9 @@ public class GarbageCollector {
     private final com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
     private final com.vault.node.metrics.VaultMetrics vaultMetrics;
 
+    @Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<S3MultipartService> s3MultipartServiceProvider;
+
     public GarbageCollector(
             ObjectMetaRepository objectMetaRepository,
             com.vault.node.repository.ReplicaRepository replicaRepository,
@@ -218,6 +221,18 @@ public class GarbageCollector {
                 }
             } catch (IOException e) {
                 log.error("Failed to sweep tombstones directory", e);
+            }
+        }
+
+        S3MultipartService multipartSvc = s3MultipartServiceProvider != null
+                ? s3MultipartServiceProvider.getIfAvailable()
+                : null;
+        if (multipartSvc != null) {
+            try {
+                multipartSvc.cleanupAbandonedUploads();
+            } catch (Exception e) {
+                recordGcFailure();
+                log.error("Failed to sweep abandoned S3 multipart uploads", e);
             }
         }
 

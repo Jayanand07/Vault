@@ -61,6 +61,8 @@ vault:
     master-verification-keys: ${VAULT_S3_MASTER_VERIFICATION_KEYS:}
     region: ${VAULT_S3_REGION:us-east-1}
     legacy-api-key-auth: ${VAULT_S3_LEGACY_API_KEY_AUTH:false}
+    multipart:
+      abort-ttl-hours: ${VAULT_S3_MULTIPART_ABORT_TTL_HOURS:24}
 
   storage:
     max-object-size-bytes: ${VAULT_MAX_OBJECT_SIZE_BYTES:134217728}  # 128 MiB hard raw-body limit

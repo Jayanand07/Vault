@@ -7,6 +7,7 @@ import com.vault.node.security.ErrorResponses;
 import com.vault.node.security.ObjectIdValidator;
 import com.vault.node.service.S3CatalogService;
 import com.vault.node.service.S3LeaderForwarder;
+import com.vault.node.service.S3MultipartService;
 import com.vault.node.service.S3PayloadDecoder;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
@@ -54,6 +55,7 @@ public class S3CompatibleController {
     private final S3PayloadDecoder s3PayloadDecoder;
     private final ObjectProvider<S3CatalogService> s3CatalogServiceProvider;
     private final ObjectProvider<S3LeaderForwarder> s3LeaderForwarderProvider;
+    private final ObjectProvider<S3MultipartService> s3MultipartServiceProvider;
 
     @GetMapping({"", "/"})
     public ResponseEntity<?> listBuckets(HttpServletRequest request) {
@@ -195,6 +197,71 @@ public class S3CompatibleController {
         }
     }
 
+    @PostMapping("/{bucket}/**")
+    public ResponseEntity<?> postObject(
+            @PathVariable String bucket,
+            HttpServletRequest request) {
+        String rawKey = extractRelativeKey(bucket, request);
+        if (rawKey.isEmpty()) {
+            return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidRequest", "Key required");
+        }
+        try {
+            String objectId = buildAndValidateObjectId(bucket, rawKey);
+            if (request.getParameter("uploads") != null) {
+                S3MultipartService mp = requireMultipart();
+                S3LeaderForwarder forwarder = s3LeaderForwarderProvider.getIfAvailable();
+                String uploadId = (forwarder != null && !forwarder.isLeader())
+                        ? forwarder.forwardMultipartCreate(request, bucket, objectId, request.getContentType())
+                        : mp.initiateUpload(bucket, objectId, request.getContentType());
+
+                String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        + "<InitiateMultipartUploadResult xmlns=\"" + S3_XML_NS + "\">"
+                        + "<Bucket>" + ErrorResponses.escapeXml(bucket) + "</Bucket>"
+                        + "<Key>" + ErrorResponses.escapeXml(rawKey) + "</Key>"
+                        + "<UploadId>" + ErrorResponses.escapeXml(uploadId) + "</UploadId>"
+                        + "</InitiateMultipartUploadResult>";
+                return ResponseEntity.ok()
+                        .contentType(MediaType.APPLICATION_XML)
+                        .body(xml);
+            }
+
+            String uploadId = request.getParameter("uploadId");
+            if (uploadId != null && !uploadId.isBlank()) {
+                byte[] bodyBytes = request.getInputStream().readAllBytes();
+                S3MultipartService mp = requireMultipart();
+                S3LeaderForwarder forwarder = s3LeaderForwarderProvider.getIfAvailable();
+                String finalEtag = (forwarder != null && !forwarder.isLeader())
+                        ? forwarder.forwardMultipartComplete(bucket, rawKey, objectId, uploadId, bodyBytes)
+                        : mp.completeUpload(bucket, rawKey, objectId, uploadId, bodyBytes).etag();
+
+                String location = request.getRequestURL().toString();
+                String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        + "<CompleteMultipartUploadResult xmlns=\"" + S3_XML_NS + "\">"
+                        + "<Location>" + ErrorResponses.escapeXml(location) + "</Location>"
+                        + "<Bucket>" + ErrorResponses.escapeXml(bucket) + "</Bucket>"
+                        + "<Key>" + ErrorResponses.escapeXml(rawKey) + "</Key>"
+                        + "<ETag>\"" + ErrorResponses.escapeXml(finalEtag) + "\"</ETag>"
+                        + "</CompleteMultipartUploadResult>";
+                return ResponseEntity.ok()
+                        .header("ETag", "\"" + finalEtag + "\"")
+                        .contentType(MediaType.APPLICATION_XML)
+                        .body(xml);
+            }
+
+            return ErrorResponses.entity(
+                    request, HttpStatus.BAD_REQUEST, "InvalidRequest", "Unsupported S3 POST operation");
+        } catch (S3MultipartService.MultipartException e) {
+            return ErrorResponses.entity(request, e.status(), e.s3Code(), e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
+        } catch (com.vault.node.service.UploadSpooler.PayloadTooLargeException e) {
+            return ErrorResponses.entity(request, HttpStatus.PAYLOAD_TOO_LARGE, "EntityTooLarge", e.getMessage());
+        } catch (Exception e) {
+            log.error("S3 POST failed for {}", rawKey, e);
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+        }
+    }
+
     @PutMapping("/{bucket}/**")
     public ResponseEntity<?> putObject(
             @PathVariable String bucket,
@@ -202,6 +269,12 @@ public class S3CompatibleController {
         String rawKey = extractRelativeKey(bucket, request);
         if (rawKey.isEmpty()) {
             return createBucket(bucket, request);
+        }
+
+        String uploadId = request.getParameter("uploadId");
+        String partNumRaw = request.getParameter("partNumber");
+        if (uploadId != null && partNumRaw != null) {
+            return handleUploadPart(bucket, rawKey, uploadId, partNumRaw, request);
         }
 
         String copySourceHeader = request.getHeader("x-amz-copy-source");
@@ -274,6 +347,11 @@ public class S3CompatibleController {
                     maxKeys,
                     request.getParameter("continuation-token"),
                     request);
+        }
+
+        String uploadId = request.getParameter("uploadId");
+        if (uploadId != null && !uploadId.isBlank()) {
+            return handleListParts(bucket, rawKey, uploadId, request);
         }
 
         ObjectController.VerifiedObjectRead resolved = null;
@@ -378,6 +456,10 @@ public class S3CompatibleController {
         String rawKey = extractRelativeKey(bucket, request);
         if (rawKey.isEmpty()) {
             return deleteBucket(bucket, request);
+        }
+        String uploadId = request.getParameter("uploadId");
+        if (uploadId != null && !uploadId.isBlank()) {
+            return handleAbortMultipart(bucket, rawKey, uploadId, request);
         }
         try {
             String objectId = buildAndValidateObjectId(bucket, rawKey);
@@ -490,6 +572,134 @@ public class S3CompatibleController {
         return vaultController.putObject(
                 objectId, idempotencyKey, DurabilityTier.STANDARD, tempFile,
                 apiKeyId, request.getMethod(), canonicalTarget, contentType, etag);
+    }
+
+    private ResponseEntity<?> handleUploadPart(
+            String bucket, String rawKey, String uploadId, String partNumRaw, HttpServletRequest request) {
+        Path tempFile = null;
+        try {
+            String objectId = buildAndValidateObjectId(bucket, rawKey);
+            int partNumber;
+            try {
+                partNumber = Integer.parseInt(partNumRaw.trim());
+            } catch (NumberFormatException e) {
+                return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", "Invalid partNumber");
+            }
+            S3PayloadDecoder.SpooledS3Payload spooled = s3PayloadDecoder.spoolAndVerify(request, "vault-s3-part-");
+            tempFile = spooled.file();
+
+            S3MultipartService mp = requireMultipart();
+            S3LeaderForwarder forwarder = s3LeaderForwarderProvider.getIfAvailable();
+            String partEtag = (forwarder != null && !forwarder.isLeader())
+                    ? forwarder.forwardMultipartPart(
+                            objectId, uploadId, partNumber, tempFile, spooled.md5Hex(), spooled.sha256Hex())
+                    : mp.stagePart(
+                            objectId, uploadId, partNumber, tempFile,
+                            spooled.decodedSize(), spooled.md5Hex(), spooled.sha256Hex());
+
+            ResponseEntity.BodyBuilder ok = ResponseEntity.ok()
+                    .header("ETag", "\"" + partEtag + "\"");
+            for (Map.Entry<String, String> cs : spooled.verifiedChecksums().entrySet()) {
+                ok.header(cs.getKey(), cs.getValue());
+            }
+            return ok.build();
+        } catch (AwsSigV4Verifier.SigV4Exception e) {
+            return ErrorResponses.entity(request, e.status(), e.s3Code(), e.getMessage());
+        } catch (S3PayloadDecoder.S3PayloadException e) {
+            return ErrorResponses.entity(request, e.status(), e.s3Code(), e.getMessage());
+        } catch (S3MultipartService.MultipartException e) {
+            return ErrorResponses.entity(request, e.status(), e.s3Code(), e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
+        } catch (com.vault.node.service.UploadSpooler.PayloadTooLargeException e) {
+            return ErrorResponses.entity(request, HttpStatus.PAYLOAD_TOO_LARGE, "EntityTooLarge", e.getMessage());
+        } catch (Exception e) {
+            log.error("S3 UploadPart failed", e);
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+        } finally {
+            deleteQuietly(tempFile);
+        }
+    }
+
+    private ResponseEntity<?> handleListParts(
+            String bucket, String rawKey, String uploadId, HttpServletRequest request) {
+        try {
+            String objectId = buildAndValidateObjectId(bucket, rawKey);
+            int marker = 0;
+            String markerRaw = request.getParameter("part-number-marker");
+            if (markerRaw != null && !markerRaw.isBlank()) {
+                marker = Integer.parseInt(markerRaw.trim());
+            }
+            int maxParts = 1000;
+            String maxRaw = request.getParameter("max-parts");
+            if (maxRaw != null && !maxRaw.isBlank()) {
+                maxParts = Integer.parseInt(maxRaw.trim());
+            }
+            S3MultipartService mp = requireMultipart();
+            S3MultipartService.ListPartsResultView view =
+                    mp.listParts(bucket, rawKey, objectId, uploadId, marker, maxParts);
+
+            StringBuilder xml = new StringBuilder();
+            xml.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+                    .append("<ListPartsResult xmlns=\"").append(S3_XML_NS).append("\">")
+                    .append("<Bucket>").append(ErrorResponses.escapeXml(view.bucket())).append("</Bucket>")
+                    .append("<Key>").append(ErrorResponses.escapeXml(view.key())).append("</Key>")
+                    .append("<UploadId>").append(ErrorResponses.escapeXml(view.uploadId())).append("</UploadId>")
+                    .append("<StorageClass>STANDARD</StorageClass>")
+                    .append("<PartNumberMarker>").append(view.partNumberMarker()).append("</PartNumberMarker>")
+                    .append("<NextPartNumberMarker>").append(view.nextPartNumberMarker()).append("</NextPartNumberMarker>")
+                    .append("<MaxParts>").append(view.maxParts()).append("</MaxParts>")
+                    .append("<IsTruncated>").append(view.truncated()).append("</IsTruncated>");
+            for (var p : view.parts()) {
+                xml.append("<Part>")
+                        .append("<PartNumber>").append(p.getPartNumber()).append("</PartNumber>")
+                        .append("<LastModified>").append(formatIsoInstant(p.getCreatedAt())).append("</LastModified>")
+                        .append("<ETag>\"").append(ErrorResponses.escapeXml(p.getEtag())).append("\"</ETag>")
+                        .append("<Size>").append(p.getSizeBytes()).append("</Size>")
+                        .append("</Part>");
+            }
+            xml.append("</ListPartsResult>");
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_XML)
+                    .body(xml.toString());
+        } catch (S3MultipartService.MultipartException e) {
+            return ErrorResponses.entity(request, e.status(), e.s3Code(), e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
+        } catch (Exception e) {
+            log.error("S3 ListParts failed", e);
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+        }
+    }
+
+    private ResponseEntity<?> handleAbortMultipart(
+            String bucket, String rawKey, String uploadId, HttpServletRequest request) {
+        try {
+            String objectId = buildAndValidateObjectId(bucket, rawKey);
+            S3MultipartService mp = requireMultipart();
+            S3LeaderForwarder forwarder = s3LeaderForwarderProvider.getIfAvailable();
+            if (forwarder != null && !forwarder.isLeader()) {
+                forwarder.forwardMultipartAbort(objectId, uploadId);
+            } else {
+                mp.abortUpload(objectId, uploadId);
+            }
+            return ResponseEntity.noContent().build();
+        } catch (S3MultipartService.MultipartException e) {
+            return ErrorResponses.entity(request, e.status(), e.s3Code(), e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
+        } catch (Exception e) {
+            log.error("S3 AbortMultipartUpload failed", e);
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+        }
+    }
+
+    private S3MultipartService requireMultipart() {
+        S3MultipartService mp = s3MultipartServiceProvider.getIfAvailable();
+        if (mp == null) {
+            throw new IllegalStateException("S3MultipartService is unavailable");
+        }
+        return mp;
     }
 
     private S3CatalogService requireCatalog() {
