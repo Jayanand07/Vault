@@ -1,6 +1,7 @@
 package com.vault.node.config;
 
 import com.vault.node.security.MetadataIntegrityService;
+import com.vault.node.service.S3CredentialService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.Value;
@@ -42,6 +43,9 @@ public class ProductionSafetyCheck implements InitializingBean {
     private final String metadataHmacKeyId;
     private final String metadataHmacKey;
     private final String metadataHmacVerificationKeys;
+    private final String s3MasterKey;
+    private final String s3MasterKeyId;
+    private final String s3MasterVerificationKeys;
 
     public ProductionSafetyCheck(
             Environment environment,
@@ -52,7 +56,10 @@ public class ProductionSafetyCheck implements InitializingBean {
             @Value("${vault.security.metadata-hmac.enabled:true}") boolean metadataHmacEnabled,
             @Value("${vault.security.metadata-hmac.key-id:v1}") String metadataHmacKeyId,
             @Value("${vault.security.metadata-hmac.key:}") String metadataHmacKey,
-            @Value("${vault.security.metadata-hmac.verification-keys:}") String metadataHmacVerificationKeys) {
+            @Value("${vault.security.metadata-hmac.verification-keys:}") String metadataHmacVerificationKeys,
+            @Value("${vault.s3.master-key:}") String s3MasterKey,
+            @Value("${vault.s3.master-key-id:s3k1}") String s3MasterKeyId,
+            @Value("${vault.s3.master-verification-keys:}") String s3MasterVerificationKeys) {
         this.environment = environment;
         this.dbPassword = dbPassword;
         this.nodeSecret = nodeSecret;
@@ -62,6 +69,9 @@ public class ProductionSafetyCheck implements InitializingBean {
         this.metadataHmacKeyId = metadataHmacKeyId;
         this.metadataHmacKey = metadataHmacKey;
         this.metadataHmacVerificationKeys = metadataHmacVerificationKeys;
+        this.s3MasterKey = s3MasterKey;
+        this.s3MasterKeyId = s3MasterKeyId;
+        this.s3MasterVerificationKeys = s3MasterVerificationKeys;
     }
 
     @Override
@@ -78,8 +88,13 @@ public class ProductionSafetyCheck implements InitializingBean {
             if (!StringUtils.hasText(dbPassword) || !StringUtils.hasText(nodeSecret) || !StringUtils.hasText(apiKeys)) {
                 throw new IllegalStateException("Credentials must be non-empty even in dev profile.");
             }
+            if (!StringUtils.hasText(s3MasterKey)) {
+                log.warn("VAULT_S3_MASTER_KEY is empty in dev profile; issuing/using S3 credentials requires configuring it.");
+            }
             return;
         }
+
+        S3CredentialService.validateRequiredConfiguration(s3MasterKey, s3MasterKeyId, s3MasterVerificationKeys);
 
         if (!metadataHmacEnabled) {
             log.warn("SECURITY WARNING: Metadata HMAC integrity protection is explicitly disabled outside dev profile.");

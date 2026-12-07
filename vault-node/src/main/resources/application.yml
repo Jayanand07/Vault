@@ -55,6 +55,13 @@ vault:
       verification-keys: ${VAULT_METADATA_HMAC_VERIFICATION_KEYS:} # optional comma-separated keyId=key entries for rotation
       allow-legacy-unsigned: ${VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED:false}
 
+  s3:
+    master-key: ${VAULT_S3_MASTER_KEY:}              # >= 256-bit key for AES-256-GCM encryption of s3_credentials
+    master-key-id: ${VAULT_S3_MASTER_KEY_ID:s3k1}
+    master-verification-keys: ${VAULT_S3_MASTER_VERIFICATION_KEYS:}
+    region: ${VAULT_S3_REGION:us-east-1}
+    legacy-api-key-auth: ${VAULT_S3_LEGACY_API_KEY_AUTH:false}
+
   storage:
     max-object-size-bytes: ${VAULT_MAX_OBJECT_SIZE_BYTES:134217728}  # 128 MiB hard raw-body limit
 

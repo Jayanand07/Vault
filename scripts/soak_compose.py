@@ -75,7 +75,7 @@ def require_compose_secrets(repo_root):
                 k, v = line.split("=", 1)
                 dotenv_vals[k.strip()] = v.strip()
 
-    for var in ("VAULT_NODE_SECRET", "VAULT_API_KEYS", "VAULT_METADATA_HMAC_KEY", "GF_SECURITY_ADMIN_PASSWORD"):
+    for var in ("VAULT_NODE_SECRET", "VAULT_API_KEYS", "VAULT_METADATA_HMAC_KEY", "VAULT_S3_MASTER_KEY", "GF_SECURITY_ADMIN_PASSWORD"):
         val = env.get(var) or dotenv_vals.get(var, "")
         if not val:
             raise RuntimeError(f"Missing required secret {var} in environment or .env")

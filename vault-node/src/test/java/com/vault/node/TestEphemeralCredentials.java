@@ -22,6 +22,7 @@ public final class TestEphemeralCredentials
     private static final String RUNTIME_NODE_CRED = freshToken();
     private static final String RUNTIME_CLIENT_KEY = freshToken();
     private static final String RUNTIME_METADATA_HMAC_KEY = freshHex32();
+    private static final String RUNTIME_S3_MASTER_KEY = freshHex32();
 
     private static String freshToken() {
         byte[] bytes = new byte[18];
@@ -55,6 +56,10 @@ public final class TestEphemeralCredentials
         return RUNTIME_METADATA_HMAC_KEY;
     }
 
+    public static String s3MasterKey() {
+        return RUNTIME_S3_MASTER_KEY;
+    }
+
     @Override
     public void initialize(ConfigurableApplicationContext context) {
         ConfigurableEnvironment env = context.getEnvironment();
@@ -70,6 +75,9 @@ public final class TestEphemeralCredentials
         }
         if (!StringUtils.hasText(env.getProperty("vault.security.metadata-hmac.key"))) {
             props.put("vault.security.metadata-hmac.key", RUNTIME_METADATA_HMAC_KEY);
+        }
+        if (!StringUtils.hasText(env.getProperty("vault.s3.master-key"))) {
+            props.put("vault.s3.master-key", RUNTIME_S3_MASTER_KEY);
         }
         if (!props.isEmpty()) {
             env.getPropertySources().addFirst(new MapPropertySource("ephemeralTestProps", props));

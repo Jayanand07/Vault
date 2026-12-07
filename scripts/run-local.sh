@@ -54,6 +54,19 @@ if [ -z "${VAULT_METADATA_HMAC_KEY:-}" ]; then
 fi
 export VAULT_METADATA_HMAC_ENABLED="${VAULT_METADATA_HMAC_ENABLED:-true}"
 
+if [ -z "${VAULT_S3_MASTER_KEY:-}" ]; then
+    DEV_S3_KEY_FILE="$PROJECT_ROOT/data/dev-s3-master.key"
+    if [ ! -f "$DEV_S3_KEY_FILE" ]; then
+        umask 077
+        if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex 32 > "$DEV_S3_KEY_FILE"
+        else
+            od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$DEV_S3_KEY_FILE"
+        fi
+    fi
+    export VAULT_S3_MASTER_KEY="$(tr -d '\r\n' < "$DEV_S3_KEY_FILE")"
+fi
+
 export VAULT_NODE_ID="11111111-1111-1111-1111-111111111111"
 export VAULT_NODE_ADDRESS="localhost:8080"
 export VAULT_DATA_DIR="$DATA_DIR"
