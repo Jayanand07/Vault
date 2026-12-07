@@ -91,6 +91,7 @@ import static org.mockito.Mockito.*;
         IdempotencyService.class,
         ObjectIdValidator.class,
         UploadSpooler.class,
+        S3PayloadDecoder.class,
         ObjectController.class,
         S3CompatibleController.class,
         MetadataAndIdempotencyRegressionTest.TestJacksonConfig.class

@@ -60,7 +60,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         }
 )
 @ContextConfiguration(initializers = TestEphemeralCredentials.class)
-@Import({ObjectIdValidator.class, UploadSpooler.class, PeerObjectClient.class})
+@Import({ObjectIdValidator.class, UploadSpooler.class, S3PayloadDecoder.class, PeerObjectClient.class})
 class ObjectIdentityUploadContractRegressionTest {
 
     private static final String API_KEY = TestEphemeralCredentials.clientKey();

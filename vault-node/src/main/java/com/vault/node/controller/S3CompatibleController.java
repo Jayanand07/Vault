@@ -1,7 +1,9 @@
 package com.vault.node.controller;
 
 import com.vault.common.model.DurabilityTier;
+import com.vault.node.security.AwsSigV4Verifier;
 import com.vault.node.security.ObjectIdValidator;
+import com.vault.node.service.S3PayloadDecoder;
 import com.vault.node.service.UploadSpooler;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -28,7 +30,7 @@ public class S3CompatibleController {
 
     private final ObjectController vaultController; // Reuse the robust core logic!
     private final ObjectIdValidator validator;
-    private final UploadSpooler uploadSpooler;
+    private final S3PayloadDecoder s3PayloadDecoder;
 
     private String extractObjectId(String bucket, HttpServletRequest request) {
         String path = request.getRequestURI();
@@ -57,7 +59,8 @@ public class S3CompatibleController {
             String idempotencyKey = request.getHeader("X-Idempotency-Key");
             DurabilityTier tier = DurabilityTier.STANDARD;
 
-            tempFile = uploadSpooler.spoolBounded(request, "vault-s3-upload-", false);
+            S3PayloadDecoder.SpooledS3Payload spooled = s3PayloadDecoder.spoolAndVerify(request, "vault-s3-upload-");
+            tempFile = spooled.file();
 
             String apiKeyId = (String) request.getAttribute(com.vault.node.security.ApiKeyFilter.REQUEST_API_KEY_ID_ATTR);
             String canonicalTarget = request.getRequestURI()
@@ -66,12 +69,19 @@ public class S3CompatibleController {
                     objectId, idempotencyKey, tier, tempFile, apiKeyId, request.getMethod(), canonicalTarget);
 
             if (response.getStatusCode().is2xxSuccessful()) {
-                return ResponseEntity.ok()
-                        .header("ETag", "\"vault-s3-proxy\"")
-                        .build();
+                ResponseEntity.BodyBuilder ok = ResponseEntity.ok()
+                        .header("ETag", "\"" + spooled.md5Hex() + "\"");
+                for (Map.Entry<String, String> cs : spooled.verifiedChecksums().entrySet()) {
+                    ok.header(cs.getKey(), cs.getValue());
+                }
+                return ok.build();
             }
 
             return com.vault.node.security.ErrorResponses.adaptS3Response(request, response);
+        } catch (AwsSigV4Verifier.SigV4Exception e) {
+            return com.vault.node.security.ErrorResponses.entity(request, e.status(), e.s3Code(), e.getMessage());
+        } catch (S3PayloadDecoder.S3PayloadException e) {
+            return com.vault.node.security.ErrorResponses.entity(request, e.status(), e.s3Code(), e.getMessage());
         } catch (IllegalArgumentException e) {
             return com.vault.node.security.ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (UploadSpooler.UnsupportedUploadMediaTypeException e) {
