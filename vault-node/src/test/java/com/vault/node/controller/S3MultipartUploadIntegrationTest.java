@@ -70,7 +70,8 @@ import static org.junit.jupiter.api.Assertions.*;
                 "vault.node.address=127.0.0.1:8081",
                 "vault.node.data-dir=${java.io.tmpdir}/vault-s3-multipart-test-data",
                 "vault.security.api-keys=s3-multipart-admin-key-0123456789",
-                "vault.s3.multipart.abort-ttl-hours=1"
+                "vault.s3.multipart.abort-ttl-hours=1",
+                "vault.storage.max-object-size-bytes=1024"
         }
 )
 @ContextConfiguration(initializers = TestEphemeralCredentials.class)
@@ -346,6 +347,38 @@ class S3MultipartUploadIntegrationTest {
         String staleStatus = jdbcTemplate.queryForObject(
                 "SELECT status FROM multipart_uploads WHERE upload_id = ?", String.class, staleId);
         assertEquals("ABORTED", staleStatus);
+
+        // 8. CompleteMultipartUpload exceeding max object size returns 413 EntityTooLarge S3 XML (never 500)
+        String overPath = "/s3/mp-bucket/too-large-assembled.bin";
+        ResponseEntity<String> initOver = restTemplate.exchange(
+                URI.create("http://localhost:" + port + overPath + "?uploads"),
+                HttpMethod.POST,
+                new HttpEntity<>(sign("POST", overPath, "uploads=", host, EMPTY_SHA256,
+                        cred.accessKeyId(), cred.secretAccessKey(), now, null)),
+                String.class);
+        assertEquals(HttpStatus.OK, initOver.getStatusCode());
+        String overUploadId = extractTag(initOver.getBody(), "UploadId");
+
+        byte[] partA = new byte[600];
+        byte[] partB = new byte[600];
+        java.util.Arrays.fill(partA, (byte) 'A');
+        java.util.Arrays.fill(partB, (byte) 'B');
+        String overEtag1 = uploadPart(overPath, host, cred.accessKeyId(), cred.secretAccessKey(), now, 1, overUploadId, partA);
+        String overEtag2 = uploadPart(overPath, host, cred.accessKeyId(), cred.secretAccessKey(), now, 2, overUploadId, partB);
+
+        byte[] overCompleteXml = ("<CompleteMultipartUpload>"
+                + "<Part><PartNumber>1</PartNumber><ETag>" + overEtag1 + "</ETag></Part>"
+                + "<Part><PartNumber>2</PartNumber><ETag>" + overEtag2 + "</ETag></Part>"
+                + "</CompleteMultipartUpload>").getBytes(StandardCharsets.UTF_8);
+        ResponseEntity<String> overResp = restTemplate.exchange(
+                URI.create("http://localhost:" + port + overPath + "?uploadId=" + overUploadId),
+                HttpMethod.POST,
+                new HttpEntity<>(overCompleteXml, sign("POST", overPath, "uploadId=" + overUploadId, host,
+                        ChecksumUtil.sha256(overCompleteXml), cred.accessKeyId(), cred.secretAccessKey(), now, MediaType.APPLICATION_XML_VALUE)),
+                String.class);
+        assertEquals(HttpStatus.PAYLOAD_TOO_LARGE, overResp.getStatusCode(), overResp.getBody());
+        assertNotNull(overResp.getBody());
+        assertTrue(overResp.getBody().contains("<Code>EntityTooLarge</Code>"), overResp.getBody());
     }
 
     private String uploadPart(

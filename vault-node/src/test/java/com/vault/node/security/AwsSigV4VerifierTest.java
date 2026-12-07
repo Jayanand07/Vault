@@ -215,4 +215,70 @@ class AwsSigV4VerifierTest {
         assertEquals(HttpStatus.FORBIDDEN, ex.status());
         assertFalse("s3".getBytes(StandardCharsets.UTF_8).length == 0);
     }
+
+    @Test
+    void verifiesSpecialKeyCharactersAndRepeatedQueryParams() throws Exception {
+        Instant now = Instant.parse("2026-05-01T12:00:00Z");
+        String amzDate = "20260501T120000Z";
+        String dateStamp = "20260501";
+        String accessKey = "VLTEDGEKEY1234567890";
+        String secretKey = "edge-secret-key-0123456789abcdef0123456789abcdef";
+        String host = "vault.local:8081";
+        String emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+        // Key containing space (%20), '+' (%2B), encoded slash (%2F), lowercase hex, and UTF-8 unicode (café = %C3%A9)
+        String rawRequestUri = "/s3/my-bucket/dir/my%20file+plus%2b%2fsub/caf%c3%a9%20%E2%9C%93.txt";
+        String expectedCanonicalUri = "/s3/my-bucket/dir/my%20file%2Bplus%2B%2Fsub/caf%C3%A9%20%E2%9C%93.txt";
+        String rawQuery = "tag=zeta&prefix=a%2Fb%20c+d&tag=alpha";
+        String expectedCanonicalQuery = "prefix=a%2Fb%20c%2Bd&tag=alpha&tag=zeta";
+
+        String scope = dateStamp + "/us-east-1/s3/aws4_request";
+        String canonicalRequest = "GET\n"
+                + expectedCanonicalUri + "\n"
+                + expectedCanonicalQuery + "\n"
+                + "host:" + host + "\n"
+                + "x-amz-content-sha256:" + emptySha + "\n"
+                + "x-amz-date:" + amzDate + "\n\n"
+                + "host;x-amz-content-sha256;x-amz-date\n"
+                + emptySha;
+        String stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + sha256Hex(canonicalRequest);
+        byte[] signingKey = deriveSigningKey(secretKey, dateStamp, "us-east-1", "s3");
+        String signature = java.util.HexFormat.of().formatHex(hmacSha256(signingKey, stringToSign));
+
+        MockHttpServletRequest req = new MockHttpServletRequest("GET", rawRequestUri);
+        req.setRequestURI(rawRequestUri);
+        req.setQueryString(rawQuery);
+        req.addHeader("Host", host);
+        req.addHeader("x-amz-date", amzDate);
+        req.addHeader("x-amz-content-sha256", emptySha);
+        req.addHeader("Authorization", "AWS4-HMAC-SHA256 Credential=" + accessKey + "/" + scope
+                + ", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" + signature);
+
+        AwsSigV4Verifier verifier = new AwsSigV4Verifier(
+                ak -> Optional.of(new S3CredentialService.ResolvedS3Credential(ak, secretKey, Set.of("read"))),
+                "us-east-1",
+                Duration.ofMinutes(15),
+                Clock.fixed(now, java.time.ZoneOffset.UTC)
+        );
+        assertEquals(accessKey, verifier.verify(req).accessKeyId());
+    }
+
+    private static String sha256Hex(String input) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        return java.util.HexFormat.of().formatHex(md.digest(input.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static byte[] deriveSigningKey(String secretKey, String dateStamp, String region, String service) throws Exception {
+        byte[] kSecret = ("AWS4" + secretKey).getBytes(StandardCharsets.UTF_8);
+        byte[] kDate = hmacSha256(kSecret, dateStamp);
+        byte[] kRegion = hmacSha256(kDate, region);
+        byte[] kService = hmacSha256(kRegion, service);
+        return hmacSha256(kService, "aws4_request");
+    }
+
+    private static byte[] hmacSha256(byte[] key, String data) throws Exception {
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
+        return mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
+    }
 }
