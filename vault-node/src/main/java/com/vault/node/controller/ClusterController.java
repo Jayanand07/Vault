@@ -44,7 +44,10 @@ public class ClusterController {
     @GetMapping("/leader")
     public ResponseEntity<?> getLeader() {
         if (nodeState.getLeaderId() == null) {
-            return ResponseEntity.status(503).body(Map.of("error", "No leader currently elected"));
+            return com.vault.node.security.ErrorResponses.entity(
+                    org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
+                    "SERVICE_UNAVAILABLE",
+                    "No leader currently elected");
         }
         
         return ResponseEntity.ok(Map.of(

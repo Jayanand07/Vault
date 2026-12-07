@@ -48,15 +48,31 @@ public class InternalController {
     @Value("${vault.cluster.node-secret}")
     private String nodeSecret;
 
+    @Value("${vault.cluster.previous-node-secrets:}")
+    private String previousNodeSecretsString = "";
+
     @Value("${vault.storage.max-object-size-bytes:134217728}")
     private long maxObjectSizeBytes = 134217728L;
 
     private boolean isAuthorized(String secret) {
-        if (secret == null || nodeSecret == null) return false;
-        return MessageDigest.isEqual(
+        if (secret == null || secret.isEmpty()) return false;
+        byte[] incomingBytes = secret.getBytes(StandardCharsets.UTF_8);
+        if (nodeSecret != null && !nodeSecret.isEmpty() && MessageDigest.isEqual(
                 nodeSecret.getBytes(StandardCharsets.UTF_8),
-                secret.getBytes(StandardCharsets.UTF_8)
-        );
+                incomingBytes)) {
+            return true;
+        }
+        if (previousNodeSecretsString != null && !previousNodeSecretsString.isBlank()) {
+            for (String candidate : previousNodeSecretsString.split(",")) {
+                String trimmed = candidate.trim();
+                if (!trimmed.isEmpty() && MessageDigest.isEqual(
+                        trimmed.getBytes(StandardCharsets.UTF_8),
+                        incomingBytes)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     @PostMapping("/heartbeat")

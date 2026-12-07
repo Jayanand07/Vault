@@ -49,8 +49,12 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
         if (count.incrementAndGet() > limit) {
             log.warn("Rate limit exceeded for IP {} ({}): limit={}/s", request.getRemoteAddr(), isRead ? "READ" : "WRITE", limit);
-            response.setStatus(429); // Too Many Requests
-            response.getWriter().write("Rate limit exceeded");
+            ErrorResponses.writeFilterError(
+                    request,
+                    response,
+                    org.springframework.http.HttpStatus.TOO_MANY_REQUESTS,
+                    "RATE_LIMITED",
+                    "Rate limit exceeded");
             return;
         }
 

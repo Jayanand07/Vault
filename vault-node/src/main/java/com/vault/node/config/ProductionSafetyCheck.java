@@ -36,6 +36,7 @@ public class ProductionSafetyCheck implements InitializingBean {
     private final Environment environment;
     private final String dbPassword;
     private final String nodeSecret;
+    private final String previousNodeSecrets;
     private final String apiKeys;
     private final boolean metadataHmacEnabled;
     private final String metadataHmacKeyId;
@@ -46,6 +47,7 @@ public class ProductionSafetyCheck implements InitializingBean {
             Environment environment,
             @Value("${spring.datasource.password:}") String dbPassword,
             @Value("${vault.cluster.node-secret:}") String nodeSecret,
+            @Value("${vault.cluster.previous-node-secrets:}") String previousNodeSecrets,
             @Value("${vault.security.api-keys:}") String apiKeys,
             @Value("${vault.security.metadata-hmac.enabled:true}") boolean metadataHmacEnabled,
             @Value("${vault.security.metadata-hmac.key-id:v1}") String metadataHmacKeyId,
@@ -54,6 +56,7 @@ public class ProductionSafetyCheck implements InitializingBean {
         this.environment = environment;
         this.dbPassword = dbPassword;
         this.nodeSecret = nodeSecret;
+        this.previousNodeSecrets = previousNodeSecrets;
         this.apiKeys = apiKeys;
         this.metadataHmacEnabled = metadataHmacEnabled;
         this.metadataHmacKeyId = metadataHmacKeyId;
@@ -98,6 +101,15 @@ public class ProductionSafetyCheck implements InitializingBean {
         if (EXPOSED_DEFAULT_NODE_SECRETS.contains(nodeSecret.trim())) {
             throw new IllegalStateException(
                     "Refusing to start outside dev profile: vault.cluster.node-secret uses a known exposed default.");
+        }
+        if (StringUtils.hasText(previousNodeSecrets)) {
+            for (String prev : previousNodeSecrets.split(",")) {
+                String trimmedPrev = prev.trim();
+                if (!trimmedPrev.isEmpty() && EXPOSED_DEFAULT_NODE_SECRETS.contains(trimmedPrev)) {
+                    throw new IllegalStateException(
+                            "Refusing to start outside dev profile: vault.cluster.previous-node-secrets contains a known exposed default.");
+                }
+            }
         }
 
         List<String> configuredKeys = Arrays.stream((apiKeys == null ? "" : apiKeys).split(","))
