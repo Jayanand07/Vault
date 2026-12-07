@@ -31,7 +31,7 @@ public class WebClientConfig {
                 .build();
 
         HttpClient httpClient = HttpClient.create(provider)
-                .responseTimeout(Duration.ofSeconds(30));
+                .responseTimeout(Duration.ofSeconds(120));
 
         // Bounded 1 MiB strategy for control metadata; large object streams use Flux<DataBuffer>/FileSystemResource
         ExchangeStrategies strategies = ExchangeStrategies.builder()

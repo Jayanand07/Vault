@@ -70,7 +70,11 @@ public class ObjectService {
                 ReplicationResult result = replicationService.replicate(objectId, version, tier, tempFile, checksum, term);
 
                 // 3. Quorum met -> fenced commit with optional contentType and S3 ETag
-                metadataService.commitVersion(objectId, version, contentType, etag);
+                if (contentType == null && etag == null) {
+                    metadataService.commitVersion(objectId, version);
+                } else {
+                    metadataService.commitVersion(objectId, version, contentType, etag);
+                }
 
                 return new WriteResult(checksum, fileSize);
             } catch (Exception e) {

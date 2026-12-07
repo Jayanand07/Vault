@@ -59,7 +59,7 @@ public class S3LeaderForwarder {
             if (etag != null && !etag.isBlank()) {
                 reqSpec = reqSpec.header("X-Vault-S3-Etag", etag);
             }
-            reqSpec.body(BodyInserters.fromResource(new FileSystemResource(tempFile)))
+            reqSpec.body(BodyInserters.fromResource(PeerObjectClient.resourceForFile(tempFile)))
                     .retrieve()
                     .toBodilessEntity()
                     .block();
@@ -121,7 +121,7 @@ public class S3LeaderForwarder {
                     .header("X-Vault-S3-Part-Number", String.valueOf(partNumber))
                     .header("X-Vault-S3-Etag", md5Hex)
                     .header("X-Vault-S3-Sha256", sha256Hex)
-                    .body(BodyInserters.fromResource(new FileSystemResource(tempFile)))
+                    .body(BodyInserters.fromResource(PeerObjectClient.resourceForFile(tempFile)))
                     .retrieve()
                     .bodyToMono(MAP_TYPE)
                     .block();

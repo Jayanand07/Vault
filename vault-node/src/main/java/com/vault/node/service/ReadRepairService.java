@@ -147,7 +147,7 @@ public class ReadRepairService {
                             .header("X-Vault-Version", String.valueOf(expectedVersion))
                             .header("X-Vault-Term", String.valueOf(currentTerm))
                             .header("X-Vault-Object-Id", objectId)
-                            .bodyValue(new FileSystemResource(stagedFile))
+                            .bodyValue(PeerObjectClient.resourceForFile(stagedFile))
                             .retrieve()
                             .toBodilessEntity()
                             .block();

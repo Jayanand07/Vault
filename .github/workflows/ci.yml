@@ -80,6 +80,11 @@ jobs:
     - name: 5-Minute 3-Node Compose Soak and Random-Node Chaos Test
       run: python3 scripts/soak_compose.py --duration-seconds 300 --kill-interval-seconds 60
 
+    - name: Verify S3 Compatibility with Unmodified boto3 and aws-cli
+      run: |
+        python3 -m pip install --upgrade pip boto3 awscli
+        python3 scripts/verify_s3_compat.py
+
     - name: Cleanup Ephemeral Compose Secrets
       if: always()
       run: rm -f .env secrets/db_password.txt
