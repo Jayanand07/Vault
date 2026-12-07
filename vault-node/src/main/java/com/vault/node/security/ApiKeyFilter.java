@@ -42,11 +42,25 @@ public class ApiKeyFilter extends OncePerRequestFilter {
 
         String path = request.getRequestURI();
 
-        // Protect external API paths and S3 adapter
-        if (!path.startsWith("/api/") && !path.startsWith("/s3/")) {
+        // Protect external API paths (/s3 is guarded by S3AuthenticationFilter)
+        if (!path.startsWith("/api/")) {
             filterChain.doFilter(request, response);
             return;
         }
+
+        authenticateAndContinue(request, response, filterChain);
+    }
+
+    /**
+     * Validates {@code X-API-Key} credentials and required scopes against {@code api_keys} and bootstrap keys,
+     * used for {@code /api/**} and optionally delegated by {@link S3AuthenticationFilter} when legacy S3 API-key
+     * auth is explicitly enabled.
+     */
+    public void authenticateAndContinue(
+            HttpServletRequest request,
+            HttpServletResponse response,
+            FilterChain filterChain) throws ServletException, IOException {
+        String path = request.getRequestURI();
 
         if (bootstrapAdminKeys.isEmpty() && apiKeyService == null) {
             log.warn("API Key validation rejected - no API keys configured (fail-closed)");

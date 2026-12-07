@@ -55,7 +55,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @WebMvcTest(
         controllers = {ObjectController.class, InternalController.class, S3CompatibleController.class},
         properties = {
-                "vault.storage.max-object-size-bytes=128"
+                "vault.storage.max-object-size-bytes=128",
+                "vault.s3.legacy-api-key-auth=true"
         }
 )
 @ContextConfiguration(initializers = TestEphemeralCredentials.class)

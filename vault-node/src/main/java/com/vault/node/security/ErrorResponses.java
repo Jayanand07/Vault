@@ -28,7 +28,11 @@ public final class ErrorResponses {
     private ErrorResponses() {}
 
     public static boolean isS3Path(HttpServletRequest request) {
-        return request != null && request.getRequestURI() != null && request.getRequestURI().startsWith("/s3/");
+        if (request == null || request.getRequestURI() == null) {
+            return false;
+        }
+        String uri = request.getRequestURI();
+        return "/s3".equals(uri) || uri.startsWith("/s3/");
     }
 
     public static HttpServletRequest currentRequest() {
@@ -70,6 +74,9 @@ public final class ErrorResponses {
             return entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Internal Server Error");
         }
         if (delegate.getStatusCode().is2xxSuccessful() || delegate.getStatusCode().is3xxRedirection()) {
+            return delegate;
+        }
+        if (MediaType.APPLICATION_XML.isCompatibleWith(delegate.getHeaders().getContentType())) {
             return delegate;
         }
         HttpStatus status = HttpStatus.resolve(delegate.getStatusCode().value());
@@ -127,6 +134,10 @@ public final class ErrorResponses {
     }
 
     public static String s3CodeFor(HttpStatus status, String nativeCode) {
+        if (nativeCode != null && !nativeCode.isBlank()
+                && nativeCode.chars().anyMatch(Character::isLowerCase)) {
+            return nativeCode;
+        }
         return switch (status) {
             case NOT_FOUND -> "NoSuchKey";
             case UNAUTHORIZED -> "InvalidAccessKeyId";

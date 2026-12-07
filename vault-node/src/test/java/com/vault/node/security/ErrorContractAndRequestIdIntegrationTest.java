@@ -36,7 +36,8 @@ import static org.junit.jupiter.api.Assertions.*;
                 "vault.node.id=11111111-1111-1111-1111-111111111111",
                 "vault.node.address=127.0.0.1:8081",
                 "vault.node.data-dir=${java.io.tmpdir}/vault-err-contract-data",
-                "vault.security.api-keys=err-contract-admin-key-0123456789"
+                "vault.security.api-keys=err-contract-admin-key-0123456789",
+                "vault.s3.legacy-api-key-auth=true"
         }
 )
 @ContextConfiguration(initializers = TestEphemeralCredentials.class)
