@@ -206,7 +206,9 @@ def do_delete(api_key, object_id):
     return False, 0.0, 0
 
 
-def do_get_and_verify(api_key, object_id, expected_sha):
+def do_get_and_verify(api_key, object_id, expected_shas):
+    if isinstance(expected_shas, str):
+        expected_shas = {expected_shas}
     encoded = urllib.parse.quote(object_id, safe="")
     ports = list(ALL_PORTS)
     random.shuffle(ports)
@@ -221,9 +223,9 @@ def do_get_and_verify(api_key, object_id, expected_sha):
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if status == 200:
             actual_sha = hashlib.sha256(body).hexdigest()
-            if actual_sha != expected_sha:
+            if actual_sha not in expected_shas:
                 raise AssertionError(
-                    f"CHECKSUM MISMATCH on GET {object_id} (port {port}): expected {expected_sha}, got {actual_sha}"
+                    f"CHECKSUM MISMATCH on GET {object_id} (port {port}): expected one of {sorted(expected_shas)}, got {actual_sha}"
                 )
             return True, elapsed_ms, status
         if status in (0, 502, 503):
@@ -278,14 +280,19 @@ def main():
                             if ok:
                                 latencies["PUT"].append(ms)
                                 counts["PUT_OK"] += 1
-                                acked_objects[obj_id] = sha
-                                local_acked[obj_id] = sha
+                                acked_objects[obj_id] = {sha}
+                                local_acked[obj_id] = {sha}
                             else:
                                 counts["ERRORS"] += 1
+                                # An overwrite interrupted by SIGKILL may have committed server-side
+                                # before the HTTP response reached the client; either prior or new SHA is linearizable.
+                                if obj_id in local_acked:
+                                    local_acked[obj_id].add(sha)
+                                    acked_objects[obj_id] = set(local_acked[obj_id])
                     elif choice < 0.85 and local_acked:
                         obj_id = rng.choice(list(local_acked.keys()))
-                        expected_sha = local_acked[obj_id]
-                        ok, ms, status = do_get_and_verify(api_key, obj_id, expected_sha)
+                        expected_shas = set(local_acked[obj_id])
+                        ok, ms, status = do_get_and_verify(api_key, obj_id, expected_shas)
                         with stats_lock:
                             if ok:
                                 latencies["GET"].append(ms)
@@ -303,6 +310,9 @@ def main():
                                 local_acked.pop(obj_id, None)
                             else:
                                 counts["ERRORS"] += 1
+                                # An ambiguous DELETE interrupted by SIGKILL may have tombstoned the key.
+                                acked_objects.pop(obj_id, None)
+                                local_acked.pop(obj_id, None)
                 except Exception as exc:
                     with stats_lock:
                         worker_errors.append(f"worker-{worker_id}: {exc}")
@@ -374,8 +384,8 @@ def main():
         assert len(acked_objects) > 0, "Expected live acknowledged writes at end of soak"
 
         verified = 0
-        for obj_id, expected_sha in sorted(acked_objects.items()):
-            ok, ms, status = do_get_and_verify(api_key, obj_id, expected_sha)
+        for obj_id, expected_shas in sorted(acked_objects.items()):
+            ok, ms, status = do_get_and_verify(api_key, obj_id, expected_shas)
             assert ok, f"Acknowledged write {obj_id} failed final verification read (status={status})"
             latencies["GET"].append(ms)
             verified += 1
