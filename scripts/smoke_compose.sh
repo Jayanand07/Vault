@@ -41,6 +41,7 @@ fi
 resolve_required_secret VAULT_NODE_SECRET
 resolve_required_secret VAULT_API_KEYS
 resolve_required_secret VAULT_METADATA_HMAC_KEY
+resolve_required_secret VAULT_S3_MASTER_KEY
 resolve_required_secret GF_SECURITY_ADMIN_PASSWORD
 
 SMOKE_API_KEY="${VAULT_API_KEYS%%,*}"

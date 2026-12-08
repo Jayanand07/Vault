@@ -86,6 +86,16 @@ if (-not $env:VAULT_METADATA_HMAC_KEY) {
 if (-not $env:VAULT_METADATA_HMAC_ENABLED) {
     $env:VAULT_METADATA_HMAC_ENABLED = "true"
 }
+if (-not $env:VAULT_S3_MASTER_KEY) {
+    $devS3KeyFile = "$ProjectRoot\data\dev-s3-master.key"
+    if (-not (Test-Path $devS3KeyFile)) {
+        $s3Bytes = New-Object byte[] 32
+        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($s3Bytes)
+        $s3HexKey = ($s3Bytes | ForEach-Object { $_.ToString("x2") }) -join ""
+        Set-Content -Path $devS3KeyFile -Value $s3HexKey -NoNewline
+    }
+    $env:VAULT_S3_MASTER_KEY = (Get-Content -Path $devS3KeyFile -Raw).Trim()
+}
 
 Write-Host "`n==================================================" -ForegroundColor Green
 Write-Host " Vault Node Ready to Launch (DEV PROFILE ONLY)!" -ForegroundColor Green

@@ -5,6 +5,7 @@ on:
     branches: [ "main", "develop" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
   build-and-test:
@@ -68,8 +69,8 @@ jobs:
       run: |
         mkdir -p secrets
         openssl rand -hex 16 > secrets/db_password.txt
-        printf 'VAULT_NODE_SECRET=%s\nVAULT_API_KEYS=%s\nVAULT_METADATA_HMAC_KEY_ID=v1\nVAULT_METADATA_HMAC_KEY=%s\nVAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED=false\nGF_SECURITY_ADMIN_PASSWORD=%s\n' \
-          "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" "$(openssl rand -hex 32)" "$(openssl rand -hex 16)" > .env
+        printf 'VAULT_NODE_SECRET=%s\nVAULT_API_KEYS=%s\nVAULT_METADATA_HMAC_KEY_ID=v1\nVAULT_METADATA_HMAC_KEY=%s\nVAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED=false\nVAULT_S3_MASTER_KEY_ID=s3k1\nVAULT_S3_MASTER_KEY=%s\nGF_SECURITY_ADMIN_PASSWORD=%s\n' \
+          "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 16)" > .env
 
     - name: Docker Build and 3-Node Compose Smoke Test
       run: bash scripts/smoke_compose.sh
@@ -79,6 +80,11 @@ jobs:
 
     - name: 5-Minute 3-Node Compose Soak and Random-Node Chaos Test
       run: python3 scripts/soak_compose.py --duration-seconds 300 --kill-interval-seconds 60
+
+    - name: Verify S3 Compatibility with Unmodified boto3 and aws-cli
+      run: |
+        python3 -m pip install --upgrade pip boto3 awscli
+        python3 scripts/verify_s3_compat.py
 
     - name: Cleanup Ephemeral Compose Secrets
       if: always()

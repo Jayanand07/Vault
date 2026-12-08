@@ -200,4 +200,20 @@ public class PeerObjectClient {
             } catch (IOException ignored) {}
         }
     }
+
+    /**
+     * Wraps a staged file as a Spring {@link org.springframework.core.io.Resource}, falling back
+     * to an empty {@link org.springframework.core.io.ByteArrayResource} when the file is 0 bytes
+     * so Reactor Netty does not emit a zero-length {@code DefaultFileRegion}.
+     */
+    public static org.springframework.core.io.Resource resourceForFile(Path path) {
+        try {
+            if (Files.size(path) == 0L) {
+                return new org.springframework.core.io.ByteArrayResource(new byte[0]);
+            }
+        } catch (IOException ignored) {
+            // Fall through to FileSystemResource so downstream transfer surfaces any I/O failure.
+        }
+        return new org.springframework.core.io.FileSystemResource(path);
+    }
 }

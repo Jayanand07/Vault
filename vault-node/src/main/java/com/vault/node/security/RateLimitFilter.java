@@ -37,7 +37,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
             throws ServletException, IOException {
 
         String path = request.getRequestURI();
-        if (!path.startsWith("/api/") && !path.startsWith("/s3/")) {
+        if (!path.startsWith("/api/") && !"/s3".equals(path) && !path.startsWith("/s3/")) {
             filterChain.doFilter(request, response);
             return;
         }

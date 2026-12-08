@@ -57,6 +57,15 @@ public class ReplicationService {
         log.info("Replicating {} v{} to nodes: {}", objectId, version,
                 targets.stream().map(Node::getAddress).collect(Collectors.toList()));
 
+        long effectiveTimeoutMs = replicationTimeoutMs;
+        try {
+            long fileSize = Files.size(tempFile);
+            if (fileSize > 1024L * 1024L) {
+                effectiveTimeoutMs = Math.max(replicationTimeoutMs, 60_000L);
+            }
+        } catch (Exception ignored) {}
+
+        final long perTargetTimeoutMs = effectiveTimeoutMs;
         List<CompletableFuture<Boolean>> futures = targets.stream()
                 .map(node -> {
                     if (node.getNodeId().equals(nodeRegistryService.getSelfNodeId())) {
@@ -82,7 +91,7 @@ public class ReplicationService {
                         });
                     } else {
                         return replicateToNodeAsync(node, objectId, version, tempFile, checksum, term)
-                                .orTimeout(replicationTimeoutMs, TimeUnit.MILLISECONDS)
+                                .orTimeout(perTargetTimeoutMs, TimeUnit.MILLISECONDS)
                                 .exceptionally(ex -> {
                                     log.warn("Failed to replicate to {}", node.getAddress(), ex);
                                     return false;
@@ -91,7 +100,7 @@ public class ReplicationService {
                 })
                 .toList();
 
-        long acks = awaitQuorum(futures, w, replicationTimeoutMs);
+        long acks = awaitQuorum(futures, w, perTargetTimeoutMs);
         if (acks >= w) {
             return new ReplicationResult(objectId, version, checksum, acks);
         }
@@ -107,7 +116,7 @@ public class ReplicationService {
                 .header("X-Vault-Version", String.valueOf(version))
                 .header("X-Vault-Term", String.valueOf(term))
                 .header("X-Vault-Object-Id", objectId)
-                .bodyValue(new FileSystemResource(tempFile))
+                .bodyValue(PeerObjectClient.resourceForFile(tempFile))
                 .retrieve()
                 .toBodilessEntity()
                 .map(response -> response.getStatusCode().is2xxSuccessful())

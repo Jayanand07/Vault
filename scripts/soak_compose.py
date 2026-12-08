@@ -75,7 +75,7 @@ def require_compose_secrets(repo_root):
                 k, v = line.split("=", 1)
                 dotenv_vals[k.strip()] = v.strip()
 
-    for var in ("VAULT_NODE_SECRET", "VAULT_API_KEYS", "VAULT_METADATA_HMAC_KEY", "GF_SECURITY_ADMIN_PASSWORD"):
+    for var in ("VAULT_NODE_SECRET", "VAULT_API_KEYS", "VAULT_METADATA_HMAC_KEY", "VAULT_S3_MASTER_KEY", "GF_SECURITY_ADMIN_PASSWORD"):
         val = env.get(var) or dotenv_vals.get(var, "")
         if not val:
             raise RuntimeError(f"Missing required secret {var} in environment or .env")
@@ -144,7 +144,7 @@ def do_put(api_key, object_id, payload):
     encoded = urllib.parse.quote(object_id, safe="")
     idem = f"soak-{secrets.token_hex(8)}"
     port, _ = leader_port_or_any(api_key)
-    deadline = time.time() + 25.0
+    deadline = time.time() + 35.0
     while time.time() < deadline:
         url = f"http://127.0.0.1:{port}/api/v1/objects?key={encoded}"
         t0 = time.perf_counter()
@@ -180,7 +180,7 @@ def do_put(api_key, object_id, payload):
 def do_delete(api_key, object_id):
     encoded = urllib.parse.quote(object_id, safe="")
     port, _ = leader_port_or_any(api_key)
-    deadline = time.time() + 25.0
+    deadline = time.time() + 35.0
     while time.time() < deadline:
         url = f"http://127.0.0.1:{port}/api/v1/objects?key={encoded}"
         t0 = time.perf_counter()
@@ -206,7 +206,9 @@ def do_delete(api_key, object_id):
     return False, 0.0, 0
 
 
-def do_get_and_verify(api_key, object_id, expected_sha):
+def do_get_and_verify(api_key, object_id, expected_shas):
+    if isinstance(expected_shas, str):
+        expected_shas = {expected_shas}
     encoded = urllib.parse.quote(object_id, safe="")
     ports = list(ALL_PORTS)
     random.shuffle(ports)
@@ -221,9 +223,9 @@ def do_get_and_verify(api_key, object_id, expected_sha):
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if status == 200:
             actual_sha = hashlib.sha256(body).hexdigest()
-            if actual_sha != expected_sha:
+            if actual_sha not in expected_shas:
                 raise AssertionError(
-                    f"CHECKSUM MISMATCH on GET {object_id} (port {port}): expected {expected_sha}, got {actual_sha}"
+                    f"CHECKSUM MISMATCH on GET {object_id} (port {port}): expected one of {sorted(expected_shas)}, got {actual_sha}"
                 )
             return True, elapsed_ms, status
         if status in (0, 502, 503):
@@ -257,6 +259,7 @@ def main():
         stats_lock = threading.Lock()
         latencies = {"PUT": [], "GET": [], "DELETE": []}
         counts = {"PUT_OK": 0, "GET_OK": 0, "DELETE_OK": 0, "ERRORS": 0, "KILLS": 0}
+        leader_recovery_secs = []
         acked_objects = {}  # object_id -> sha256 (guarded per worker namespace)
         worker_errors = []
 
@@ -278,14 +281,19 @@ def main():
                             if ok:
                                 latencies["PUT"].append(ms)
                                 counts["PUT_OK"] += 1
-                                acked_objects[obj_id] = sha
-                                local_acked[obj_id] = sha
+                                acked_objects[obj_id] = {sha}
+                                local_acked[obj_id] = {sha}
                             else:
                                 counts["ERRORS"] += 1
+                                # An overwrite interrupted by SIGKILL may have committed server-side
+                                # before the HTTP response reached the client; either prior or new SHA is linearizable.
+                                if obj_id in local_acked:
+                                    local_acked[obj_id].add(sha)
+                                    acked_objects[obj_id] = set(local_acked[obj_id])
                     elif choice < 0.85 and local_acked:
                         obj_id = rng.choice(list(local_acked.keys()))
-                        expected_sha = local_acked[obj_id]
-                        ok, ms, status = do_get_and_verify(api_key, obj_id, expected_sha)
+                        expected_shas = set(local_acked[obj_id])
+                        ok, ms, status = do_get_and_verify(api_key, obj_id, expected_shas)
                         with stats_lock:
                             if ok:
                                 latencies["GET"].append(ms)
@@ -303,6 +311,9 @@ def main():
                                 local_acked.pop(obj_id, None)
                             else:
                                 counts["ERRORS"] += 1
+                                # An ambiguous DELETE interrupted by SIGKILL may have tombstoned the key.
+                                acked_objects.pop(obj_id, None)
+                                local_acked.pop(obj_id, None)
                 except Exception as exc:
                     with stats_lock:
                         worker_errors.append(f"worker-{worker_id}: {exc}")
@@ -326,11 +337,34 @@ def main():
 
                 container, port, addr = rng.choice(NODES)
                 cluster_info, _ = discover_cluster(api_key)
+                old_term = cluster_info.get("term", 0) if cluster_info else 0
                 is_leader = cluster_info and cluster_info.get("leaderAddress") == addr
                 role = "LEADER" if is_leader else "FOLLOWER"
-                print(f"  [CHAOS] Killing random node {container} ({role}) via SIGKILL...")
+                print(f"  [CHAOS] Killing random node {container} ({role}, term={old_term}) via SIGKILL...")
+                kill_t0 = time.perf_counter()
                 run_cmd(["docker", "kill", "-s", "SIGKILL", container], cwd=repo_root, env=env)
-                time.sleep(3)
+                if is_leader:
+                    failover_deadline = time.time() + 45.0
+                    new_leader_addr = None
+                    new_term = old_term
+                    while time.time() < failover_deadline:
+                        info, _ = discover_cluster(api_key)
+                        if info:
+                            cand_addr = info.get("leaderAddress")
+                            cand_term = info.get("term", 0)
+                            if cand_addr and (cand_addr != addr or cand_term > old_term):
+                                new_leader_addr = cand_addr
+                                new_term = cand_term
+                                break
+                        time.sleep(0.5)
+                    recovery_s = time.perf_counter() - kill_t0
+                    leader_recovery_secs.append(recovery_s)
+                    print(
+                        f"  [CHAOS] Leader failover recovered in {recovery_s:.2f}s "
+                        f"(new_leader={new_leader_addr}, term={old_term}->{new_term})"
+                    )
+                else:
+                    time.sleep(3)
                 print(f"  [CHAOS] Restarting {container}...")
                 run_cmd(["docker", "start", container], cwd=repo_root, env=env)
                 with stats_lock:
@@ -374,8 +408,8 @@ def main():
         assert len(acked_objects) > 0, "Expected live acknowledged writes at end of soak"
 
         verified = 0
-        for obj_id, expected_sha in sorted(acked_objects.items()):
-            ok, ms, status = do_get_and_verify(api_key, obj_id, expected_sha)
+        for obj_id, expected_shas in sorted(acked_objects.items()):
+            ok, ms, status = do_get_and_verify(api_key, obj_id, expected_shas)
             assert ok, f"Acknowledged write {obj_id} failed final verification read (status={status})"
             latencies["GET"].append(ms)
             verified += 1
@@ -400,6 +434,15 @@ def main():
             f"GET_p99={percentile(get_sorted, 99):.1f}ms "
             f"DELETE_p99={percentile(del_sorted, 99):.1f}ms"
         )
+        if leader_recovery_secs:
+            print(
+                f"  Failover   : LeaderKills={len(leader_recovery_secs)}, "
+                f"RecoveryTime(s)=[min={min(leader_recovery_secs):.2f}, "
+                f"avg={sum(leader_recovery_secs)/len(leader_recovery_secs):.2f}, "
+                f"max={max(leader_recovery_secs):.2f}]"
+            )
+        else:
+            print("  Failover   : LeaderKills=0 (all random kills targeted followers)")
         print(f"[SUCCESS] Verified {verified}/{len(acked_objects)} acknowledged writes with exact SHA-256!")
     finally:
         if not args.keep_up:

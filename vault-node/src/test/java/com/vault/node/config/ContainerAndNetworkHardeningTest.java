@@ -180,6 +180,14 @@ class ContainerAndNetworkHardeningTest {
         assertEquals(HttpStatus.NOT_FOUND, publicAttempt.getStatusCode(),
                 "/internal/* must not be exposed on the published client port");
 
+        ResponseEntity<String> publicS3ForwardAttempt = restTemplate.exchange(
+                "http://127.0.0.1:" + publicPort + "/internal/s3-put",
+                HttpMethod.POST,
+                new HttpEntity<>(nodeHeaders),
+                String.class);
+        assertEquals(HttpStatus.NOT_FOUND, publicS3ForwardAttempt.getStatusCode(),
+                "/internal/s3-put must not be exposed on the published client port");
+
         // Internal WebClient automatically targets INTERNAL_PORT for /internal/* calls
         ResponseEntity<Void> internalResp = internalWebClient.post()
                 .uri("http://127.0.0.1:" + publicPort + "/internal/heartbeat?term=1&leaderId=" + UUID.randomUUID())

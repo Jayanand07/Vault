@@ -150,6 +150,13 @@ class PostgresSchemaMigrationIntegrationTest {
             assertEquals("character varying", columnDataType(ds, "idempotency_keys", "owner_token"));
             assertEquals("uuid", columnDataType(ds, "api_keys", "id"));
             assertEquals("ARRAY", columnDataType(ds, "api_keys", "scopes"));
+            assertEquals("character varying", columnDataType(ds, "s3_credentials", "access_key_id"));
+            assertEquals("bytea", columnDataType(ds, "s3_credentials", "secret_encrypted"));
+            assertEquals("ARRAY", columnDataType(ds, "s3_credentials", "scopes"));
+            assertEquals("character varying", columnDataType(ds, "objects", "etag"));
+            assertEquals("character varying", columnDataType(ds, "s3_buckets", "name"));
+            assertEquals("character varying", columnDataType(ds, "multipart_uploads", "upload_id"));
+            assertEquals("integer", columnDataType(ds, "multipart_parts", "part_number"));
 
             EntityManagerFactory emf = validateHibernateEntities(ds);
             try {
@@ -159,6 +166,10 @@ class PostgresSchemaMigrationIntegrationTest {
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ElectionState.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.IdempotencyKey.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ApiKey.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.S3Credential.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.S3Bucket.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.MultipartUpload.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.MultipartPart.class));
             } finally {
                 emf.close();
             }

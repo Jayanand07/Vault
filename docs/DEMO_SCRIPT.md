@@ -36,18 +36,20 @@
 
 ---
 
-### Part 3: Experimental S3 Adapter & Native REST API (1 Minute)
-1. Switch to the **Code Generator & Playground** tab.
-2. Explain that Vault exposes an **experimental S3-style adapter** at `/s3/{bucket}/{key}` alongside the canonical `/api/v1/objects` REST API (both authenticated via `X-API-Key`; AWS Signature V4 and multipart uploads are deferred):
-   - **Native REST / Experimental S3 via cURL**:
+### Part 3: AWS CLI S3 Compatibility & Native REST API (1 Minute)
+1. Switch to the **Code Generator & Playground** tab (or run commands in a terminal).
+2. Explain that Vault exposes an **AWS Signature V4 S3-compatible endpoint** at `/s3/{bucket}/{key}` alongside `/api/v1/objects`:
+   - **Unmodified AWS CLI (`aws s3 cp`, `ls`, `rm`) with SigV4**:
      ```bash
-     curl -X PUT -L "http://localhost:8081/api/v1/objects?key=users/avatar.png" \
-       -H "X-API-Key: $VAULT_API_KEY" \
-       -H "X-Vault-Durability: STANDARD" \
-       -H "Content-Type: application/octet-stream" \
-       --data-binary @avatar.png
+     export AWS_ACCESS_KEY_ID="<issued-access-key>"
+     export AWS_SECRET_ACCESS_KEY="<issued-secret-key>"
+     export AWS_DEFAULT_REGION="us-east-1"
+
+     aws --endpoint-url http://localhost:8081/s3 s3 mb s3://demo-bucket
+     aws --endpoint-url http://localhost:8081/s3 s3 cp ./avatar.png s3://demo-bucket/users/avatar.png
+     aws --endpoint-url http://localhost:8081/s3 s3 ls s3://demo-bucket/
      ```
-   - **Python Verifier (`scripts/verify_s3_boto3.py`)**: Exercises `PUT`, `GET`, and `DELETE` against `/s3/{bucket}/{key}` using `X-API-Key`.
+   - **End-to-End Verifier (`scripts/verify_s3_compat.py`)**: Exercises unmodified `boto3` (header auth, presigned URLs, `aws-chunked` checksums, `Range` GET, `ListObjectsV2`, multipart uploads) and `aws` CLI against a 3-node cluster.
 
 ---
 

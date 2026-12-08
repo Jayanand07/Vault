@@ -60,15 +60,21 @@ public class MetadataService {
 
     @Transactional
     public void commitVersion(String objectId, long version) {
-        commitWithFencing(objectId, version, ObjectStatus.ACTIVE);
+        commitWithFencing(objectId, version, ObjectStatus.ACTIVE, null, null);
+    }
+
+    @Transactional
+    public void commitVersion(String objectId, long version, String contentType, String etag) {
+        commitWithFencing(objectId, version, ObjectStatus.ACTIVE, contentType, etag);
     }
 
     @Transactional
     public void commitTombstone(String objectId, long version) {
-        commitWithFencing(objectId, version, ObjectStatus.TOMBSTONED);
+        commitWithFencing(objectId, version, ObjectStatus.TOMBSTONED, null, null);
     }
 
-    private void commitWithFencing(String objectId, long version, ObjectStatus targetStatus) {
+    private void commitWithFencing(
+            String objectId, long version, ObjectStatus targetStatus, String contentType, String etag) {
         ObjectMetaId id = new ObjectMetaId(objectId, version);
         ObjectMeta meta = objectMetaRepository.findById(id)
                 .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
@@ -82,6 +88,12 @@ public class MetadataService {
             throw new StaleLeaderException(
                     "Stale leader or expired lease when committing " + objectId + " v" + version
                             + " for term " + meta.getTerm());
+        }
+        if (contentType != null && !contentType.isBlank()) {
+            meta.setContentType(contentType);
+        }
+        if (etag != null && !etag.isBlank()) {
+            meta.setEtag(etag);
         }
         meta.setStatus(targetStatus);
         metadataIntegrityService.sign(meta);

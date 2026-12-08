@@ -94,6 +94,8 @@ def ensure_compose_env(repo_root):
             f"VAULT_METADATA_HMAC_KEY_ID=v1\n"
             f"VAULT_METADATA_HMAC_KEY={secrets.token_hex(32)}\n"
             f"VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED=false\n"
+            f"VAULT_S3_MASTER_KEY_ID=s3k1\n"
+            f"VAULT_S3_MASTER_KEY={secrets.token_hex(32)}\n"
             f"GF_SECURITY_ADMIN_PASSWORD={secrets.token_hex(16)}\n",
             encoding="utf-8",
         )
@@ -116,6 +118,8 @@ def ensure_compose_env(repo_root):
             env.setdefault("VAULT_NODE_SECRET", secrets.token_hex(16))
         if "VAULT_METADATA_HMAC_KEY" not in existing_keys:
             env.setdefault("VAULT_METADATA_HMAC_KEY", secrets.token_hex(32))
+        if "VAULT_S3_MASTER_KEY" not in existing_keys:
+            env.setdefault("VAULT_S3_MASTER_KEY", secrets.token_hex(32))
         if "GF_SECURITY_ADMIN_PASSWORD" not in existing_keys:
             env.setdefault("GF_SECURITY_ADMIN_PASSWORD", secrets.token_hex(16))
 

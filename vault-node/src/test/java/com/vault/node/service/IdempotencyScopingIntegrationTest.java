@@ -109,13 +109,15 @@ class IdempotencyScopingIntegrationTest {
         saveNode(PEER_2_ID, "127.0.0.1:" + peer2.getAddress().getPort());
         nodeRegistryService.refreshRing();
 
+        long baseTerm = Math.max(1L, nodeState.getCurrentTerm());
         jdbcTemplate.update(
                 "INSERT INTO election_state (id, current_term, leader_id, lease_expires, updated_at) " +
-                        "VALUES (1, 1, :leader, :expires, CURRENT_TIMESTAMP)",
+                        "VALUES (1, :term, :leader, :expires, CURRENT_TIMESTAMP)",
                 new MapSqlParameterSource()
+                        .addValue("term", baseTerm)
                         .addValue("leader", SELF_ID)
                         .addValue("expires", Timestamp.from(Instant.now().plusSeconds(60))));
-        nodeState.setLeaderId(SELF_ID, 1L);
+        nodeState.setLeaderId(SELF_ID, baseTerm);
     }
 
     @AfterEach
@@ -267,6 +269,67 @@ class IdempotencyScopingIntegrationTest {
                 new MapSqlParameterSource("key", scopedKey),
                 String.class);
         assertEquals(expectedFp, storedFp, "Stored fingerprint in idempotency_keys must match scoped request hash");
+    }
+
+    @Test
+    void newLeaderTermImmediatelyReclaimsUnexpiredClaimHeldBySupersededTerm() {
+        byte[] body = "failover-payload-bytes".getBytes(StandardCharsets.UTF_8);
+        byte[] otherBody = "different-failover-bytes".getBytes(StandardCharsets.UTF_8);
+        String apiKeyId = ChecksumUtil.sha256(KEY_ALPHA.getBytes(StandardCharsets.UTF_8));
+        String rawKey = "failover-idem-key-1";
+        String scopedKey = ChecksumUtil.sha256((apiKeyId + "|" + rawKey).getBytes(StandardCharsets.UTF_8));
+        String expectedFp = ChecksumUtil.sha256((apiKeyId + "|PUT|/api/v1/objects?key=lease/failover.bin|"
+                + ChecksumUtil.sha256(body)).getBytes(StandardCharsets.UTF_8));
+
+        long oldTerm = Math.max(1L, nodeState.getCurrentTerm());
+        long newTerm = oldTerm + 1L;
+
+        // Dead prior-term leader holds an unexpired IN_PROGRESS lease (+50s)
+        jdbcTemplate.update(
+                """
+                INSERT INTO idempotency_keys (key, status, fingerprint, owner_token, lease_expires_at, created_at, expires_at)
+                VALUES (:key, 'IN_PROGRESS', :fp, :ownerToken, :leaseExp, :created, :exp)
+                """,
+                new MapSqlParameterSource()
+                        .addValue("key", scopedKey)
+                        .addValue("fp", expectedFp)
+                        .addValue("ownerToken", "t" + oldTerm + ":dead-leader-token")
+                        .addValue("leaseExp", Timestamp.from(Instant.now().plusSeconds(50)))
+                        .addValue("created", Timestamp.from(Instant.now()))
+                        .addValue("exp", Timestamp.from(Instant.now().plusSeconds(3600))));
+
+        // Failover advances cluster election to newTerm
+        jdbcTemplate.update("UPDATE election_state SET current_term = :term, leader_id = :leader WHERE id = 1",
+                new MapSqlParameterSource()
+                        .addValue("term", newTerm)
+                        .addValue("leader", SELF_ID));
+        nodeState.setLeaderId(SELF_ID, newTerm);
+
+        // Retry with same X-Idempotency-Key and same body must be reclaimed immediately in Term 2
+        ResponseEntity<Map> reclaimed = restTemplate.exchange(
+                "/api/v1/objects?key=lease/failover.bin",
+                HttpMethod.PUT,
+                new HttpEntity<>(body, headers(KEY_ALPHA, rawKey)),
+                Map.class);
+        assertEquals(HttpStatus.CREATED, reclaimed.getStatusCode(),
+                "New leader term must immediately reclaim superseded term's IN_PROGRESS claim instead of returning 409");
+
+        // Same key with different body still returns 422
+        ResponseEntity<Map> mismatch = restTemplate.exchange(
+                "/api/v1/objects?key=lease/failover.bin",
+                HttpMethod.PUT,
+                new HttpEntity<>(otherBody, headers(KEY_ALPHA, rawKey)),
+                Map.class);
+        assertEquals(422, mismatch.getStatusCode().value());
+
+        // Exact retry now replays cached 201
+        ResponseEntity<Map> replay = restTemplate.exchange(
+                "/api/v1/objects?key=lease/failover.bin",
+                HttpMethod.PUT,
+                new HttpEntity<>(body, headers(KEY_ALPHA, rawKey)),
+                Map.class);
+        assertEquals(HttpStatus.CREATED, replay.getStatusCode());
+        assertEquals("true", replay.getHeaders().getFirst("X-Idempotency-Replayed"));
     }
 
     private static HttpHeaders headers(String apiKey, String idemKey) {

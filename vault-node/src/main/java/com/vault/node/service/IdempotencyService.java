@@ -75,8 +75,8 @@ public class IdempotencyService {
     private final PlatformTransactionManager transactionManager;
 
     @Getter
-    @Value("${vault.idempotency.lease-ms:60000}")
-    private long leaseMs = 60000L;
+    @Value("${vault.idempotency.lease-ms:15000}")
+    private long leaseMs = 15000L;
 
     public String scopeKey(String apiKeyId, String rawKey) {
         if (rawKey == null || rawKey.isBlank()) {
@@ -116,13 +116,30 @@ public class IdempotencyService {
             String method,
             String path,
             String bodySha256) {
+        return claimOrReplay(rawKey, apiKeyId, method, path, bodySha256, 0L);
+    }
+
+    /**
+     * Atomically claims a caller-scoped idempotency key with request fingerprint binding and a
+     * lease-based lock, returns cached DONE replay for matching fingerprints, returns
+     * FINGERPRINT_MISMATCH (422) when reused for a different request, or reclaims expired/superseded-term leases.
+     */
+    public ClaimResult claimOrReplay(
+            String rawKey,
+            String apiKeyId,
+            String method,
+            String path,
+            String bodySha256,
+            long currentLeaderTerm) {
         String scopedKey = scopeKey(apiKeyId, rawKey);
         if (scopedKey == null) {
             return ClaimResult.claimed();
         }
 
         String fingerprint = computeFingerprint(apiKeyId, method, path, bodySha256);
-        String ownerToken = UUID.randomUUID().toString();
+        String ownerToken = currentLeaderTerm > 0
+                ? "t" + currentLeaderTerm + ":" + UUID.randomUUID()
+                : UUID.randomUUID().toString();
         long effectiveLeaseMs = Math.max(50L, leaseMs);
 
         for (int attempt = 0; attempt < 2; attempt++) {
@@ -135,7 +152,8 @@ public class IdempotencyService {
                 return ClaimResult.claimed(scopedKey, ownerToken);
             }
 
-            Optional<IdempotencyKey> existing = repository.findById(scopedKey);
+            String expectedSupersededToken = "";
+            Optional<IdempotencyKey> existing = findRowBypassingCache(scopedKey);
             if (existing.isPresent()) {
                 IdempotencyKey ik = existing.get();
                 boolean retained = ik.getExpiresAt() == null || !ik.getExpiresAt().toInstant().isBefore(nowInstant);
@@ -150,18 +168,38 @@ public class IdempotencyService {
                         if (ik.getStatus() == IdempotencyStatus.DONE) {
                             return ClaimResult.replay(ik.getResponseCode(), ik.getResponsePayload());
                         }
-                        return ClaimResult.inProgress();
+                        if (isClaimFromSupersededTerm(ik.getOwnerToken(), currentLeaderTerm)) {
+                            expectedSupersededToken = ik.getOwnerToken();
+                        } else {
+                            return ClaimResult.inProgress();
+                        }
                     }
                 }
             }
 
             if (tryAtomicReclaimExpiredOrStale(
-                    scopedKey, fingerprint, ownerToken, nowTs, expiresTs, leaseExpiresTs)) {
+                    scopedKey, fingerprint, ownerToken, nowTs, expiresTs, leaseExpiresTs, expectedSupersededToken)) {
                 return ClaimResult.claimed(scopedKey, ownerToken);
             }
         }
 
         return ClaimResult.inProgress();
+    }
+
+    private static boolean isClaimFromSupersededTerm(String ownerToken, long currentLeaderTerm) {
+        if (currentLeaderTerm <= 0 || ownerToken == null || !ownerToken.startsWith("t")) {
+            return false;
+        }
+        int colon = ownerToken.indexOf(':');
+        if (colon <= 1) {
+            return false;
+        }
+        try {
+            long claimTerm = Long.parseLong(ownerToken.substring(1, colon));
+            return claimTerm < currentLeaderTerm;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     private boolean isLeaseActive(IdempotencyKey ik, Instant nowInstant) {
@@ -206,8 +244,10 @@ public class IdempotencyService {
             String ownerToken,
             Timestamp nowTs,
             Timestamp expiresTs,
-            Timestamp leaseExpiresTs) {
+            Timestamp leaseExpiresTs,
+            String expectedSupersededToken) {
         Timestamp legacyStaleBefore = Timestamp.from(nowTs.toInstant().minusMillis(Math.max(50L, leaseMs)));
+        String supersededTokenParam = expectedSupersededToken != null ? expectedSupersededToken : "";
         TransactionTemplate requiresNew = new TransactionTemplate(transactionManager);
         requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         Integer updated = requiresNew.execute(status -> jdbcTemplate.update(
@@ -229,6 +269,7 @@ public class IdempotencyService {
                      AND (
                           (lease_expires_at IS NOT NULL AND lease_expires_at < :now)
                        OR (lease_expires_at IS NULL AND created_at < :legacyStaleBefore)
+                       OR (:expectedSupersededToken <> '' AND owner_token = :expectedSupersededToken)
                      )
                     )
                   )
@@ -240,7 +281,8 @@ public class IdempotencyService {
                         .addValue("leaseExpiresAt", leaseExpiresTs)
                         .addValue("now", nowTs)
                         .addValue("expiresAt", expiresTs)
-                        .addValue("legacyStaleBefore", legacyStaleBefore)));
+                        .addValue("legacyStaleBefore", legacyStaleBefore)
+                        .addValue("expectedSupersededToken", supersededTokenParam)));
         return updated != null && updated == 1;
     }
 
@@ -264,6 +306,39 @@ public class IdempotencyService {
                         .addValue("ownerToken", ownerToken)
                         .addValue("leaseExpiresAt", Timestamp.from(newLeaseExpiry))));
         return updated != null && updated == 1;
+    }
+
+    private Optional<IdempotencyKey> findRowBypassingCache(String scopedKey) {
+        java.util.List<IdempotencyKey> rows = jdbcTemplate.query(
+                """
+                SELECT key, status, response_code, response_payload, fingerprint, owner_token,
+                       lease_expires_at, created_at, expires_at
+                FROM idempotency_keys
+                WHERE key = :key
+                """,
+                new MapSqlParameterSource("key", scopedKey),
+                (rs, rowNum) -> {
+                    IdempotencyKey ik = new IdempotencyKey();
+                    ik.setKey(rs.getString("key"));
+                    String statusStr = rs.getString("status");
+                    if (statusStr != null) {
+                        ik.setStatus(IdempotencyStatus.valueOf(statusStr));
+                    }
+                    int rc = rs.getInt("response_code");
+                    ik.setResponseCode(rs.wasNull() ? null : rc);
+                    ik.setResponsePayload(rs.getString("response_payload"));
+                    ik.setFingerprint(rs.getString("fingerprint"));
+                    ik.setOwnerToken(rs.getString("owner_token"));
+                    ik.setLeaseExpiresAt(toOffsetDateTime(rs.getTimestamp("lease_expires_at")));
+                    ik.setCreatedAt(toOffsetDateTime(rs.getTimestamp("created_at")));
+                    ik.setExpiresAt(toOffsetDateTime(rs.getTimestamp("expires_at")));
+                    return ik;
+                });
+        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+    }
+
+    private static OffsetDateTime toOffsetDateTime(Timestamp ts) {
+        return ts == null ? null : OffsetDateTime.ofInstant(ts.toInstant(), java.time.ZoneOffset.UTC);
     }
 
     @Transactional

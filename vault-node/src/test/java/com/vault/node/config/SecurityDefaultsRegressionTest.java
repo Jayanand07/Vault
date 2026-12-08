@@ -38,12 +38,14 @@ class SecurityDefaultsRegressionTest {
         String nodeSecret = env.resolvePlaceholders(props.getProperty("vault.cluster.node-secret", ""));
         String prevNodeSecrets = env.resolvePlaceholders(props.getProperty("vault.cluster.previous-node-secrets", ""));
         String apiKeys = env.resolvePlaceholders(props.getProperty("vault.security.api-keys", ""));
+        String s3MasterKey = env.resolvePlaceholders(props.getProperty("vault.s3.master-key", ""));
         String dbPassword = env.resolvePlaceholders(props.getProperty("spring.datasource.password", ""));
         String showDetails = env.resolvePlaceholders(props.getProperty("management.endpoint.health.show-details", ""));
 
         assertTrue(nodeSecret.isBlank(), "vault.cluster.node-secret must have no default outside dev profile");
         assertTrue(prevNodeSecrets.isBlank(), "vault.cluster.previous-node-secrets must have no plaintext default");
         assertTrue(apiKeys.isBlank(), "vault.security.api-keys must have no default outside dev profile");
+        assertTrue(s3MasterKey.isBlank(), "vault.s3.master-key must have no default outside dev profile");
         assertTrue(dbPassword.isBlank(), "spring.datasource.password must have no default outside dev profile");
         assertNotEquals("always", showDetails.toLowerCase(),
                 "management.endpoint.health.show-details must not default to always");
@@ -104,13 +106,49 @@ class SecurityDefaultsRegressionTest {
     }
 
     @Test
-    void productionSafetyCheckStartsWithExplicitNonDefaultSecrets() {
+    void productionSafetyCheckRejectsMissingOrWeakS3MasterKeyOutsideDevProfile() {
         contextRunner
                 .withPropertyValues(
                         "spring.datasource.password=" + TestEphemeralCredentials.dbCredential(),
                         "vault.cluster.node-secret=" + TestEphemeralCredentials.nodeCredential(),
                         "vault.security.api-keys=" + TestEphemeralCredentials.clientKey(),
                         "vault.security.metadata-hmac.key=" + TestEphemeralCredentials.metadataHmacKey()
+                )
+                .run(context -> assertNotNull(context.getStartupFailure(),
+                        "Node must reject empty VAULT_S3_MASTER_KEY outside dev profile"));
+
+        contextRunner
+                .withPropertyValues(
+                        "spring.datasource.password=" + TestEphemeralCredentials.dbCredential(),
+                        "vault.cluster.node-secret=" + TestEphemeralCredentials.nodeCredential(),
+                        "vault.security.api-keys=" + TestEphemeralCredentials.clientKey(),
+                        "vault.security.metadata-hmac.key=" + TestEphemeralCredentials.metadataHmacKey(),
+                        "vault.s3.master-key=changeme"
+                )
+                .run(context -> assertNotNull(context.getStartupFailure(),
+                        "Node must reject exposed default VAULT_S3_MASTER_KEY outside dev profile"));
+
+        contextRunner
+                .withPropertyValues(
+                        "spring.datasource.password=" + TestEphemeralCredentials.dbCredential(),
+                        "vault.cluster.node-secret=" + TestEphemeralCredentials.nodeCredential(),
+                        "vault.security.api-keys=" + TestEphemeralCredentials.clientKey(),
+                        "vault.security.metadata-hmac.key=" + TestEphemeralCredentials.metadataHmacKey(),
+                        "vault.s3.master-key=hex:0123456789abcdef"
+                )
+                .run(context -> assertNotNull(context.getStartupFailure(),
+                        "Node must reject short <256-bit VAULT_S3_MASTER_KEY outside dev profile"));
+    }
+
+    @Test
+    void productionSafetyCheckStartsWithExplicitNonDefaultSecrets() {
+        contextRunner
+                .withPropertyValues(
+                        "spring.datasource.password=" + TestEphemeralCredentials.dbCredential(),
+                        "vault.cluster.node-secret=" + TestEphemeralCredentials.nodeCredential(),
+                        "vault.security.api-keys=" + TestEphemeralCredentials.clientKey(),
+                        "vault.security.metadata-hmac.key=" + TestEphemeralCredentials.metadataHmacKey(),
+                        "vault.s3.master-key=" + TestEphemeralCredentials.metadataHmacKey()
                 )
                 .run(context -> assertNull(context.getStartupFailure(),
                         "Node should start cleanly when strong non-default credentials are provided"));

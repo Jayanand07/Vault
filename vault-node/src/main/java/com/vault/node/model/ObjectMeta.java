@@ -43,6 +43,9 @@ public class ObjectMeta implements Persistable<ObjectMetaId> {
 
     private OffsetDateTime createdAt;
 
+    @Column(name = "etag", length = 128)
+    private String etag;
+
     @Column(name = "metadata_hmac", length = 64)
     private String metadataHmac;
 

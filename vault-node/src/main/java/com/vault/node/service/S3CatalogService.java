@@ -1,0 +1,250 @@
+package com.vault.node.service;
+
+import com.vault.common.model.ObjectStatus;
+import com.vault.common.util.ObjectKey;
+import com.vault.node.model.ObjectMeta;
+import com.vault.node.model.S3Bucket;
+import com.vault.node.repository.S3BucketRepository;
+import com.vault.node.security.MetadataIntegrityService;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.charset.StandardCharsets;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.regex.Pattern;
+
+/**
+ * Provides S3 bucket registry and deterministic lexicographic ListObjectsV2 queries
+ * across Vault object namespaces ({bucket}/{key}), verifying object metadata HMACs.
+ */
+@Service
+@RequiredArgsConstructor
+public class S3CatalogService {
+
+    private static final Pattern VALID_BUCKET = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$");
+
+    public record BucketEntry(String name, OffsetDateTime createdAt) {}
+
+    public record ListV2Page(
+            String bucket,
+            String prefix,
+            String delimiter,
+            int maxKeys,
+            String continuationToken,
+            String nextContinuationToken,
+            boolean truncated,
+            List<ObjectMeta> contents,
+            List<String> commonPrefixes) {}
+
+    private final S3BucketRepository bucketRepository;
+    private final MetadataIntegrityService metadataIntegrityService;
+
+    @PersistenceContext
+    private EntityManager entityManager;
+
+    public static void validateBucketName(String bucket) {
+        if (bucket == null || bucket.isBlank() || bucket.contains("..") || !VALID_BUCKET.matcher(bucket).matches()) {
+            throw new IllegalArgumentException("Invalid S3 bucket name: " + bucket);
+        }
+    }
+
+    @Transactional
+    public BucketEntry createBucket(String bucket) {
+        validateBucketName(bucket);
+        S3Bucket existing = bucketRepository.findById(bucket).orElse(null);
+        if (existing != null) {
+            return new BucketEntry(existing.getName(), existing.getCreatedAt());
+        }
+        S3Bucket entity = new S3Bucket();
+        entity.setName(bucket);
+        entity.setCreatedAt(OffsetDateTime.now());
+        S3Bucket saved = bucketRepository.saveAndFlush(entity);
+        return new BucketEntry(saved.getName(), saved.getCreatedAt());
+    }
+
+    @Transactional
+    public void ensureBucketNamespace(String bucket) {
+        if (bucket != null && VALID_BUCKET.matcher(bucket).matches() && !bucketRepository.existsById(bucket)) {
+            S3Bucket entity = new S3Bucket();
+            entity.setName(bucket);
+            entity.setCreatedAt(OffsetDateTime.now());
+            try {
+                bucketRepository.saveAndFlush(entity);
+            } catch (Exception ignored) {
+                // Concurrent PutObject auto-registering the same bucket is benign
+            }
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public boolean bucketExists(String bucket) {
+        validateBucketName(bucket);
+        if (bucketRepository.existsById(bucket)) {
+            return true;
+        }
+        return !queryActiveByPrefix(bucket + "/", 1).isEmpty();
+    }
+
+    @Transactional
+    public DeleteBucketOutcome deleteBucket(String bucket) {
+        validateBucketName(bucket);
+        boolean registered = bucketRepository.existsById(bucket);
+        boolean hasObjects = !queryActiveByPrefix(bucket + "/", 1).isEmpty();
+        if (!registered && !hasObjects) {
+            return DeleteBucketOutcome.NOT_FOUND;
+        }
+        if (hasObjects) {
+            return DeleteBucketOutcome.NOT_EMPTY;
+        }
+        bucketRepository.deleteById(bucket);
+        return DeleteBucketOutcome.DELETED;
+    }
+
+    public enum DeleteBucketOutcome {
+        DELETED,
+        NOT_FOUND,
+        NOT_EMPTY
+    }
+
+    @Transactional(readOnly = true)
+    public List<BucketEntry> listBuckets() {
+        Map<String, OffsetDateTime> buckets = new TreeMap<>();
+        for (S3Bucket b : bucketRepository.findAllByOrderByNameAsc()) {
+            buckets.put(b.getName(), b.getCreatedAt());
+        }
+        List<ObjectMeta> allLatest = entityManager.createQuery(
+                "SELECT m FROM ObjectMeta m WHERE m.status = :active "
+                        + "AND m.version = (SELECT MAX(m2.version) FROM ObjectMeta m2 "
+                        + "WHERE m2.objectId = m.objectId AND m2.status IN (:active, :tomb)) "
+                        + "ORDER BY m.objectId ASC",
+                ObjectMeta.class)
+                .setParameter("active", ObjectStatus.ACTIVE)
+                .setParameter("tomb", ObjectStatus.TOMBSTONED)
+                .getResultList();
+        for (ObjectMeta meta : allLatest) {
+            metadataIntegrityService.verifyOrThrow(meta);
+            int slash = meta.getObjectId().indexOf('/');
+            if (slash > 0) {
+                String ns = meta.getObjectId().substring(0, slash);
+                OffsetDateTime ts = meta.getCreatedAt() != null ? meta.getCreatedAt() : OffsetDateTime.now();
+                buckets.merge(ns, ts, (oldTs, newTs) -> newTs.isBefore(oldTs) ? newTs : oldTs);
+            }
+        }
+        List<BucketEntry> result = new ArrayList<>(buckets.size());
+        buckets.forEach((name, ts) -> result.add(new BucketEntry(name, ts)));
+        return result;
+    }
+
+    @Transactional(readOnly = true)
+    public ListV2Page listObjectsV2(
+            String bucket,
+            String prefix,
+            String delimiter,
+            int maxKeys,
+            String continuationToken) {
+        validateBucketName(bucket);
+        String safePrefix = prefix != null ? prefix : "";
+        String safeDelim = (delimiter != null && !delimiter.isEmpty()) ? delimiter : null;
+        int clampedMax = Math.max(0, Math.min(maxKeys, 1000));
+
+        String marker = null;
+        if (continuationToken != null && !continuationToken.isBlank()) {
+            try {
+                marker = new String(Base64.getUrlDecoder().decode(continuationToken.trim()), StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("Invalid continuation-token");
+            }
+        }
+
+        List<ObjectMeta> rows = queryActiveByPrefix(bucket + "/" + safePrefix, 0);
+        int bucketPrefixLen = bucket.length() + 1;
+
+        // Fold objects and delimited common prefixes in sorted lexicographical order
+        LinkedHashMap<String, ObjectMeta> sortedObjectsAndNullForPrefixes = new LinkedHashMap<>();
+        Set<String> seenPrefixes = new LinkedHashSet<>();
+
+        for (ObjectMeta meta : rows) {
+            metadataIntegrityService.verifyOrThrow(meta);
+            String relKey = meta.getObjectId().substring(bucketPrefixLen);
+            if (safeDelim != null) {
+                int idx = relKey.indexOf(safeDelim, safePrefix.length());
+                if (idx >= 0) {
+                    String commonPrefix = relKey.substring(0, idx + safeDelim.length());
+                    if (seenPrefixes.add(commonPrefix)) {
+                        sortedObjectsAndNullForPrefixes.put(commonPrefix, null);
+                    }
+                    continue;
+                }
+            }
+            sortedObjectsAndNullForPrefixes.put(relKey, meta);
+        }
+
+        // Apply continuation marker and paginate in combined entry order
+        List<Map.Entry<String, ObjectMeta>> remaining = new ArrayList<>();
+        for (Map.Entry<String, ObjectMeta> entry : sortedObjectsAndNullForPrefixes.entrySet()) {
+            if (marker == null || entry.getKey().compareTo(marker) > 0) {
+                remaining.add(entry);
+            }
+        }
+
+        boolean truncated = remaining.size() > clampedMax;
+        int take = Math.min(remaining.size(), clampedMax);
+        List<ObjectMeta> contents = new ArrayList<>();
+        List<String> commonPrefixes = new ArrayList<>();
+        String lastEmitted = null;
+
+        for (int i = 0; i < take; i++) {
+            Map.Entry<String, ObjectMeta> e = remaining.get(i);
+            lastEmitted = e.getKey();
+            if (e.getValue() == null) {
+                commonPrefixes.add(e.getKey());
+            } else {
+                contents.add(e.getValue());
+            }
+        }
+
+        String nextToken = (truncated && lastEmitted != null)
+                ? Base64.getUrlEncoder().withoutPadding().encodeToString(lastEmitted.getBytes(StandardCharsets.UTF_8))
+                : null;
+
+        return new ListV2Page(
+                bucket,
+                safePrefix,
+                safeDelim,
+                clampedMax,
+                continuationToken,
+                nextToken,
+                truncated,
+                contents,
+                commonPrefixes);
+    }
+
+    private List<ObjectMeta> queryActiveByPrefix(String rawPrefix, int limit) {
+        String escaped = ObjectKey.escapeLikePrefix(rawPrefix) + "%";
+        var query = entityManager.createQuery(
+                "SELECT m FROM ObjectMeta m WHERE m.status = :active "
+                        + "AND m.version = (SELECT MAX(m2.version) FROM ObjectMeta m2 "
+                        + "WHERE m2.objectId = m.objectId AND m2.status IN (:active, :tomb)) "
+                        + "AND m.objectId LIKE :prefix ESCAPE '\\' "
+                        + "ORDER BY m.objectId ASC",
+                ObjectMeta.class)
+                .setParameter("active", ObjectStatus.ACTIVE)
+                .setParameter("tomb", ObjectStatus.TOMBSTONED)
+                .setParameter("prefix", escaped);
+        if (limit > 0) {
+            query.setMaxResults(limit);
+        }
+        return query.getResultList();
+    }
+}
