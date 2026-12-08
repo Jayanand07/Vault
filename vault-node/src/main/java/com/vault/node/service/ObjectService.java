@@ -69,6 +69,10 @@ public class ObjectService {
                 // 2. Replicate to target nodes
                 ReplicationResult result = replicationService.replicate(objectId, version, tier, tempFile, checksum, term);
 
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IllegalStateException("Upload aborted before commit due to lost lease or interruption");
+                }
+
                 // 3. Quorum met -> fenced commit with optional contentType and S3 ETag
                 if (contentType == null && etag == null) {
                     metadataService.commitVersion(objectId, version);
@@ -79,10 +83,15 @@ public class ObjectService {
                 return new WriteResult(checksum, fileSize);
             } catch (Exception e) {
                 // 3b. Quorum NOT met, lease lost, or replication failed -> rollback PENDING row
+                boolean wasInterrupted = Thread.interrupted();
                 try {
                     metadataService.rollbackVersion(objectId, version);
                 } catch (Exception rollbackEx) {
                     log.warn("Failed to rollback version {} v{}", objectId, version, rollbackEx);
+                } finally {
+                    if (wasInterrupted) {
+                        Thread.currentThread().interrupt();
+                    }
                 }
                 if (e instanceof InsufficientQuorumException iq) {
                     throw iq;

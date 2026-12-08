@@ -81,19 +81,30 @@ class IdempotencyScopingIntegrationTest {
     @Autowired private NodeRegistryService nodeRegistryService;
     @Autowired private NodeState nodeState;
     @SpyBean private ObjectService objectService;
+    @SpyBean private IdempotencyService idempotencyService;
 
     @MockBean private HeartbeatService heartbeatService;
 
     private HttpServer peer2;
+    private volatile java.util.concurrent.CountDownLatch peerHoldLatch;
 
     @BeforeEach
     void setUp() throws Exception {
         ReflectionTestUtils.setField(localStorageService, "dataDirStr", tempDir.toString());
         localStorageService.init();
 
+        peerHoldLatch = null;
         peer2 = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         peer2.createContext("/internal/replicate", ex -> {
             ex.getRequestBody().readAllBytes();
+            java.util.concurrent.CountDownLatch hold = peerHoldLatch;
+            if (hold != null) {
+                try {
+                    hold.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             ex.sendResponseHeaders(200, -1);
             ex.close();
         });
@@ -122,7 +133,11 @@ class IdempotencyScopingIntegrationTest {
 
     @AfterEach
     void tearDown() {
-        Mockito.reset(objectService);
+        if (peerHoldLatch != null) {
+            peerHoldLatch.countDown();
+            peerHoldLatch = null;
+        }
+        Mockito.reset(objectService, idempotencyService);
         if (peer2 != null) {
             peer2.stop(0);
         }
@@ -330,6 +345,122 @@ class IdempotencyScopingIntegrationTest {
                 Map.class);
         assertEquals(HttpStatus.CREATED, replay.getStatusCode());
         assertEquals("true", replay.getHeaders().getFirst("X-Idempotency-Replayed"));
+    }
+
+    @Test
+    void killLeaderBetweenCommitAndCompleteKeyReplaysCommitted201WithoutDuplicateVersion() {
+        byte[] v1Body = "initial-v1-content".getBytes(StandardCharsets.UTF_8);
+        byte[] v2Body = "committed-v2-before-kill".getBytes(StandardCharsets.UTF_8);
+        String apiKeyId = ChecksumUtil.sha256(KEY_ALPHA.getBytes(StandardCharsets.UTF_8));
+        String killKey = "kill-between-commit-and-complete";
+        String scopedKillKey = ChecksumUtil.sha256((apiKeyId + "|" + killKey).getBytes(StandardCharsets.UTF_8));
+
+        // 1. Seed existing v1 ACTIVE version
+        ResponseEntity<Map> v1Resp = restTemplate.exchange(
+                "/api/v1/objects?key=lease/commit-kill.bin",
+                HttpMethod.PUT,
+                new HttpEntity<>(v1Body, headers(KEY_ALPHA, "seed-v1-key")),
+                Map.class);
+        assertEquals(HttpStatus.CREATED, v1Resp.getStatusCode());
+
+        // 2. Simulate SIGKILL after commitVersion(v2) commits ACTIVE, right before completeKey() persists DONE
+        Mockito.doNothing().when(idempotencyService)
+                .completeKey(Mockito.eq(scopedKillKey), any(), Mockito.anyInt(), any());
+
+        ResponseEntity<Map> interruptedWrite = restTemplate.exchange(
+                "/api/v1/objects?key=lease/commit-kill.bin",
+                HttpMethod.PUT,
+                new HttpEntity<>(v2Body, headers(KEY_ALPHA, killKey)),
+                Map.class);
+        assertEquals(HttpStatus.CREATED, interruptedWrite.getStatusCode());
+
+        // Restore real completeKey behavior for the new leader after failover
+        Mockito.reset(idempotencyService);
+
+        String preRetryStatus = jdbcTemplate.queryForObject(
+                "SELECT status FROM idempotency_keys WHERE key = :key",
+                new MapSqlParameterSource("key", scopedKillKey),
+                String.class);
+        assertEquals("IN_PROGRESS", preRetryStatus);
+
+        // 3. Advance cluster election to next term (simulating new leader after old leader died)
+        long newTerm = Math.max(1L, nodeState.getCurrentTerm()) + 1L;
+        jdbcTemplate.update("UPDATE election_state SET current_term = :term, leader_id = :leader WHERE id = 1",
+                new MapSqlParameterSource()
+                        .addValue("term", newTerm)
+                        .addValue("leader", SELF_ID));
+        nodeState.setLeaderId(SELF_ID, newTerm);
+
+        // 4. Retry with same X-Idempotency-Key -> must detect existing v2 ACTIVE and replay 201 without creating v3
+        ResponseEntity<Map> retryResp = restTemplate.exchange(
+                "/api/v1/objects?key=lease/commit-kill.bin",
+                HttpMethod.PUT,
+                new HttpEntity<>(v2Body, headers(KEY_ALPHA, killKey)),
+                Map.class);
+        assertEquals(HttpStatus.CREATED, retryResp.getStatusCode());
+        assertEquals("true", retryResp.getHeaders().getFirst("X-Idempotency-Replayed"));
+        assertEquals(interruptedWrite.getBody(), retryResp.getBody(),
+                "Reclaimed replay must return identical JSON body without creating a duplicate version");
+
+        Integer totalVersions = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM objects WHERE object_id = 'lease/commit-kill.bin'",
+                new MapSqlParameterSource(),
+                Integer.class);
+        assertEquals(2, totalVersions, "Must have strictly 1 new version (v1 + v2), never a duplicate v3");
+
+        String postRetryStatus = jdbcTemplate.queryForObject(
+                "SELECT status FROM idempotency_keys WHERE key = :key",
+                new MapSqlParameterSource("key", scopedKillKey),
+                String.class);
+        assertEquals("DONE", postRetryStatus);
+    }
+
+    @Test
+    void failedLeaseRefreshAbortsUploadAndReleasesClaim() {
+        byte[] body = "aborted-refresh-payload".getBytes(StandardCharsets.UTF_8);
+        String apiKeyId = ChecksumUtil.sha256(KEY_ALPHA.getBytes(StandardCharsets.UTF_8));
+        String rawKey = "refresh-fail-key-1";
+        String scopedKey = ChecksumUtil.sha256((apiKeyId + "|" + rawKey).getBytes(StandardCharsets.UTF_8));
+
+        // Hold peer replication open until test releases or timeout expires, and force refreshLease() to fail
+        peerHoldLatch = new java.util.concurrent.CountDownLatch(1);
+        Mockito.doReturn(false).when(idempotencyService).refreshLease(Mockito.eq(scopedKey), any());
+
+        try {
+            ResponseEntity<Map> aborted = restTemplate.exchange(
+                    "/api/v1/objects?key=lease/refresh-fail.bin",
+                    HttpMethod.PUT,
+                    new HttpEntity<>(body, headers(KEY_ALPHA, rawKey)),
+                    Map.class);
+            assertEquals(HttpStatus.CONFLICT, aborted.getStatusCode(),
+                    "Failed lease refresh must abort the in-flight upload with 409 CONFLICT");
+        } finally {
+            if (peerHoldLatch != null) {
+                peerHoldLatch.countDown();
+                peerHoldLatch = null;
+            }
+            Mockito.reset(idempotencyService);
+        }
+
+        Integer activeCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM objects WHERE object_id = 'lease/refresh-fail.bin' AND status = 'ACTIVE'",
+                new MapSqlParameterSource(),
+                Integer.class);
+        assertEquals(0, activeCount, "Aborted upload must not leave an ACTIVE object version");
+
+        Integer remainingClaims = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM idempotency_keys WHERE key = :key",
+                new MapSqlParameterSource("key", scopedKey),
+                Integer.class);
+        assertEquals(0, remainingClaims, "Aborted upload must release its IN_PROGRESS idempotency claim");
+
+        // Subsequent clean retry with the same key must succeed
+        ResponseEntity<Map> retryOk = restTemplate.exchange(
+                "/api/v1/objects?key=lease/refresh-fail.bin",
+                HttpMethod.PUT,
+                new HttpEntity<>(body, headers(KEY_ALPHA, rawKey)),
+                Map.class);
+        assertEquals(HttpStatus.CREATED, retryOk.getStatusCode());
     }
 
     private static HttpHeaders headers(String apiKey, String idemKey) {
