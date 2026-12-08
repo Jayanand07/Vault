@@ -68,7 +68,7 @@ vault:
     max-object-size-bytes: ${VAULT_MAX_OBJECT_SIZE_BYTES:134217728}  # 128 MiB hard raw-body limit
 
   idempotency:
-    lease-ms: ${VAULT_IDEMPOTENCY_LEASE_MS:60000}
+    lease-ms: ${VAULT_IDEMPOTENCY_LEASE_MS:15000}
 
   internal:
     port: ${VAULT_INTERNAL_PORT:0}

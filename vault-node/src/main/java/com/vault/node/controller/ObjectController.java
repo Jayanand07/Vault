@@ -172,7 +172,7 @@ public class ObjectController {
             boolean hasIdempotencyKey = (idempotencyKey != null && !idempotencyKey.isBlank());
             String bodySha256 = hasIdempotencyKey ? ChecksumUtil.sha256File(tempFile) : "";
             IdempotencyService.ClaimResult claim = idempotencyService.claimOrReplay(
-                    idempotencyKey, apiKeyId, httpMethod, requestPath, bodySha256);
+                    idempotencyKey, apiKeyId, httpMethod, requestPath, bodySha256, nodeState.getCurrentTerm());
             if (claim == null) {
                 claim = IdempotencyService.ClaimResult.claimed();
             }

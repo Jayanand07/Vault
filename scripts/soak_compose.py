@@ -144,7 +144,7 @@ def do_put(api_key, object_id, payload):
     encoded = urllib.parse.quote(object_id, safe="")
     idem = f"soak-{secrets.token_hex(8)}"
     port, _ = leader_port_or_any(api_key)
-    deadline = time.time() + 25.0
+    deadline = time.time() + 35.0
     while time.time() < deadline:
         url = f"http://127.0.0.1:{port}/api/v1/objects?key={encoded}"
         t0 = time.perf_counter()
@@ -180,7 +180,7 @@ def do_put(api_key, object_id, payload):
 def do_delete(api_key, object_id):
     encoded = urllib.parse.quote(object_id, safe="")
     port, _ = leader_port_or_any(api_key)
-    deadline = time.time() + 25.0
+    deadline = time.time() + 35.0
     while time.time() < deadline:
         url = f"http://127.0.0.1:{port}/api/v1/objects?key={encoded}"
         t0 = time.perf_counter()
@@ -259,6 +259,7 @@ def main():
         stats_lock = threading.Lock()
         latencies = {"PUT": [], "GET": [], "DELETE": []}
         counts = {"PUT_OK": 0, "GET_OK": 0, "DELETE_OK": 0, "ERRORS": 0, "KILLS": 0}
+        leader_recovery_secs = []
         acked_objects = {}  # object_id -> sha256 (guarded per worker namespace)
         worker_errors = []
 
@@ -336,11 +337,34 @@ def main():
 
                 container, port, addr = rng.choice(NODES)
                 cluster_info, _ = discover_cluster(api_key)
+                old_term = cluster_info.get("term", 0) if cluster_info else 0
                 is_leader = cluster_info and cluster_info.get("leaderAddress") == addr
                 role = "LEADER" if is_leader else "FOLLOWER"
-                print(f"  [CHAOS] Killing random node {container} ({role}) via SIGKILL...")
+                print(f"  [CHAOS] Killing random node {container} ({role}, term={old_term}) via SIGKILL...")
+                kill_t0 = time.perf_counter()
                 run_cmd(["docker", "kill", "-s", "SIGKILL", container], cwd=repo_root, env=env)
-                time.sleep(3)
+                if is_leader:
+                    failover_deadline = time.time() + 45.0
+                    new_leader_addr = None
+                    new_term = old_term
+                    while time.time() < failover_deadline:
+                        info, _ = discover_cluster(api_key)
+                        if info:
+                            cand_addr = info.get("leaderAddress")
+                            cand_term = info.get("term", 0)
+                            if cand_addr and (cand_addr != addr or cand_term > old_term):
+                                new_leader_addr = cand_addr
+                                new_term = cand_term
+                                break
+                        time.sleep(0.5)
+                    recovery_s = time.perf_counter() - kill_t0
+                    leader_recovery_secs.append(recovery_s)
+                    print(
+                        f"  [CHAOS] Leader failover recovered in {recovery_s:.2f}s "
+                        f"(new_leader={new_leader_addr}, term={old_term}->{new_term})"
+                    )
+                else:
+                    time.sleep(3)
                 print(f"  [CHAOS] Restarting {container}...")
                 run_cmd(["docker", "start", container], cwd=repo_root, env=env)
                 with stats_lock:
@@ -410,6 +434,15 @@ def main():
             f"GET_p99={percentile(get_sorted, 99):.1f}ms "
             f"DELETE_p99={percentile(del_sorted, 99):.1f}ms"
         )
+        if leader_recovery_secs:
+            print(
+                f"  Failover   : LeaderKills={len(leader_recovery_secs)}, "
+                f"RecoveryTime(s)=[min={min(leader_recovery_secs):.2f}, "
+                f"avg={sum(leader_recovery_secs)/len(leader_recovery_secs):.2f}, "
+                f"max={max(leader_recovery_secs):.2f}]"
+            )
+        else:
+            print("  Failover   : LeaderKills=0 (all random kills targeted followers)")
         print(f"[SUCCESS] Verified {verified}/{len(acked_objects)} acknowledged writes with exact SHA-256!")
     finally:
         if not args.keep_up:
