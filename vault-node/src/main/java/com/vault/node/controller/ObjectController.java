@@ -196,11 +196,40 @@ public class ObjectController {
             claimedScopedKey = claim.scopedKey();
             claimedOwnerToken = claim.ownerToken();
 
+            // If a new leader reclaimed a prior term's IN_PROGRESS claim whose version ALREADY committed
+            // ACTIVE before the old leader crashed, complete the key and replay 201 without duplicating versions.
+            if (claim.supersededReclaim() && hasIdempotencyKey) {
+                long bodySize = Files.size(tempFile);
+                ObjectMeta existingActive = metadataService.findLatestActive(objectId);
+                if (existingActive != null
+                        && existingActive.getChecksumSha256() != null
+                        && existingActive.getChecksumSha256().equalsIgnoreCase(bodySha256)
+                        && existingActive.getSizeBytes() != null
+                        && existingActive.getSizeBytes() == bodySize
+                        && (claim.priorTerm() <= 0 || existingActive.getTerm() >= claim.priorTerm())) {
+                    var replayPayload = Map.of(
+                            "objectId", objectId,
+                            "checksum", existingActive.getChecksumSha256(),
+                            "size", existingActive.getSizeBytes()
+                    );
+                    if (idempotencyClaimed) {
+                        idempotencyService.completeKey(
+                                claimedScopedKey, claimedOwnerToken, HttpStatus.CREATED.value(), replayPayload);
+                    }
+                    return ResponseEntity.status(HttpStatus.CREATED)
+                            .header("X-Idempotency-Replayed", "true")
+                            .body(replayPayload);
+                }
+            }
+
             // Phase 7: Compute consistency mode
             com.vault.common.model.ConsistencyMode mode = adaptiveConsistencyEngine.determineConsistency(tier);
 
             // Process write via ObjectService while keeping the idempotency lease refreshed
             WriteResult result;
+            final Thread uploadThread = Thread.currentThread();
+            final java.util.concurrent.atomic.AtomicBoolean leaseRefreshFailed =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
             ScheduledExecutorService leaseRefresher = null;
             if (idempotencyClaimed && claimedOwnerToken != null) {
                 long intervalMs = Math.max(50L, idempotencyService.getLeaseMs() / 3);
@@ -214,9 +243,16 @@ public class ObjectController {
                 leaseRefresher.scheduleAtFixedRate(
                         () -> {
                             try {
-                                idempotencyService.refreshLease(scoped, token);
+                                boolean refreshed = idempotencyService.refreshLease(scoped, token);
+                                if (!refreshed && leaseRefreshFailed.compareAndSet(false, true)) {
+                                    log.warn("Idempotency lease refresh returned false for {}; aborting upload", scoped);
+                                    uploadThread.interrupt();
+                                }
                             } catch (Exception ex) {
-                                log.warn("Failed to refresh idempotency lease", ex);
+                                if (leaseRefreshFailed.compareAndSet(false, true)) {
+                                    log.warn("Failed to refresh idempotency lease for {}; aborting upload", scoped, ex);
+                                    uploadThread.interrupt();
+                                }
                             }
                         },
                         intervalMs,
@@ -228,10 +264,26 @@ public class ObjectController {
                         ? objectService.put(objectId, tempFile, tier)
                         : ObjectService.withWriteMetadata(contentType, etag,
                                 () -> objectService.put(objectId, tempFile, tier));
+                if (leaseRefreshFailed.get()) {
+                    throw new IllegalStateException("Upload aborted because idempotency lease refresh failed");
+                }
+            } catch (Exception putEx) {
+                if (leaseRefreshFailed.get()) {
+                    Thread.interrupted();
+                    if (idempotencyClaimed) {
+                        idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
+                    }
+                    return com.vault.node.security.ErrorResponses.entity(
+                            HttpStatus.CONFLICT,
+                            "IDEMPOTENCY_LEASE_LOST",
+                            "Idempotency lease refresh failed; upload aborted");
+                }
+                throw putEx;
             } finally {
                 if (leaseRefresher != null) {
                     leaseRefresher.shutdownNow();
                 }
+                Thread.interrupted();
             }
 
             var responsePayload = Map.of(

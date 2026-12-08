@@ -39,7 +39,8 @@ public class ReplicationService {
     @Value("${vault.replication.timeout-ms:5000}")
     private long replicationTimeoutMs = 5000L;
 
-    public ReplicationResult replicate(String objectId, long version, DurabilityTier tier, Path tempFile, String checksum, long term) {
+    public ReplicationResult replicate(String objectId, long version, DurabilityTier tier, Path tempFile,
+            String checksum, long term) {
         int n = getReplicaCount(tier);
         int w = getWriteQuorum(tier);
         List<Node> targets = ring.getTargetNodes(objectId, n, tier);
@@ -47,7 +48,8 @@ public class ReplicationService {
         if (targets.size() < w) {
             vaultMetrics.incrementReplicationFailures();
             throw new InsufficientQuorumException(
-                    "Need " + w + " confirmations for tier " + tier + ", but only " + targets.size() + " eligible nodes available");
+                    "Need " + w + " confirmations for tier " + tier + ", but only " + targets.size()
+                            + " eligible nodes available");
         }
         if (targets.size() < n) {
             log.warn("Placement degraded for {} v{} ({}): only {} eligible targets available for N={} (W={})",
@@ -63,7 +65,8 @@ public class ReplicationService {
             if (fileSize > 1024L * 1024L) {
                 effectiveTimeoutMs = Math.max(replicationTimeoutMs, 60_000L);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        }
 
         final long perTargetTimeoutMs = effectiveTimeoutMs;
         List<CompletableFuture<Boolean>> futures = targets.stream()
@@ -71,7 +74,8 @@ public class ReplicationService {
                     if (node.getNodeId().equals(nodeRegistryService.getSelfNodeId())) {
                         return CompletableFuture.supplyAsync(() -> {
                             try (InputStream is = Files.newInputStream(tempFile)) {
-                                com.vault.common.dto.WriteResult localWrite = localStorageService.store(objectId, version, is);
+                                com.vault.common.dto.WriteResult localWrite = localStorageService.store(objectId,
+                                        version, is);
                                 if (!localWrite.getChecksumSha256().equals(checksum)) {
                                     log.error("Local store checksum mismatch for {}. Expected: {}, Actual: {}",
                                             objectId, checksum, localWrite.getChecksumSha256());
@@ -108,7 +112,8 @@ public class ReplicationService {
         throw new InsufficientQuorumException("Need " + w + " confirmations, got " + acks);
     }
 
-    private CompletableFuture<Boolean> replicateToNodeAsync(Node target, String objectId, long version, Path tempFile, String checksum, long term) {
+    private CompletableFuture<Boolean> replicateToNodeAsync(Node target, String objectId, long version, Path tempFile,
+            String checksum, long term) {
         return internalWebClient.post()
                 .uri("http://" + target.getAddress() + "/internal/replicate")
                 .header("X-Vault-Node-Secret", nodeSecret)
@@ -131,7 +136,8 @@ public class ReplicationService {
         if (targets.size() < w) {
             vaultMetrics.incrementReplicationFailures();
             throw new InsufficientQuorumException(
-                    "Need " + w + " tombstone confirmations for tier " + tier + ", but only " + targets.size() + " eligible nodes available");
+                    "Need " + w + " tombstone confirmations for tier " + tier + ", but only " + targets.size()
+                            + " eligible nodes available");
         }
         if (targets.size() < n) {
             log.warn("Tombstone placement degraded for {} v{} ({}): {} eligible targets for N={} (W={})",
@@ -193,7 +199,8 @@ public class ReplicationService {
     }
 
     /**
-     * Resolves as soon as {@code w} peers acknowledge OR quorum becomes mathematically unreachable,
+     * Resolves as soon as {@code w} peers acknowledge OR quorum becomes
+     * mathematically unreachable,
      * rather than blocking for slow/hung peers beyond quorum.
      */
     private long awaitQuorum(List<CompletableFuture<Boolean>> futures, int w, long timeoutMs) {
@@ -222,10 +229,14 @@ public class ReplicationService {
             });
         }
 
-        return quorumOutcome
-                .orTimeout(timeoutMs + 1000L, TimeUnit.MILLISECONDS)
-                .exceptionally(ex -> (long) acks.get())
-                .join();
+        try {
+            return quorumOutcome.get(timeoutMs + 1000L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Replication wait interrupted", ie);
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException e) {
+            return (long) acks.get();
+        }
     }
 
     private int getReplicaCount(DurabilityTier tier) {

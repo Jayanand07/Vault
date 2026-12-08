@@ -46,26 +46,32 @@ public class IdempotencyService {
             Integer responseCode,
             String responsePayload,
             String scopedKey,
-            String ownerToken) {
+            String ownerToken,
+            boolean supersededReclaim,
+            long priorTerm) {
 
         public static ClaimResult claimed() {
-            return new ClaimResult(ClaimStatus.CLAIMED, null, null, null, null);
+            return new ClaimResult(ClaimStatus.CLAIMED, null, null, null, null, false, 0L);
         }
 
         public static ClaimResult claimed(String scopedKey, String ownerToken) {
-            return new ClaimResult(ClaimStatus.CLAIMED, null, null, scopedKey, ownerToken);
+            return new ClaimResult(ClaimStatus.CLAIMED, null, null, scopedKey, ownerToken, false, 0L);
+        }
+
+        public static ClaimResult claimedSuperseded(String scopedKey, String ownerToken, long priorTerm) {
+            return new ClaimResult(ClaimStatus.CLAIMED, null, null, scopedKey, ownerToken, true, priorTerm);
         }
 
         public static ClaimResult inProgress() {
-            return new ClaimResult(ClaimStatus.IN_PROGRESS, null, null, null, null);
+            return new ClaimResult(ClaimStatus.IN_PROGRESS, null, null, null, null, false, 0L);
         }
 
         public static ClaimResult replay(Integer code, String payload) {
-            return new ClaimResult(ClaimStatus.REPLAY, code, payload, null, null);
+            return new ClaimResult(ClaimStatus.REPLAY, code, payload, null, null, false, 0L);
         }
 
         public static ClaimResult fingerprintMismatch() {
-            return new ClaimResult(ClaimStatus.FINGERPRINT_MISMATCH, null, null, null, null);
+            return new ClaimResult(ClaimStatus.FINGERPRINT_MISMATCH, null, null, null, null, false, 0L);
         }
     }
 
@@ -153,6 +159,7 @@ public class IdempotencyService {
             }
 
             String expectedSupersededToken = "";
+            long supersededPriorTerm = 0L;
             Optional<IdempotencyKey> existing = findRowBypassingCache(scopedKey);
             if (existing.isPresent()) {
                 IdempotencyKey ik = existing.get();
@@ -168,8 +175,11 @@ public class IdempotencyService {
                         if (ik.getStatus() == IdempotencyStatus.DONE) {
                             return ClaimResult.replay(ik.getResponseCode(), ik.getResponsePayload());
                         }
-                        if (isClaimFromSupersededTerm(ik.getOwnerToken(), currentLeaderTerm)) {
+                        java.util.OptionalLong claimTerm = parseClaimTerm(ik.getOwnerToken());
+                        if (currentLeaderTerm > 0 && claimTerm.isPresent()
+                                && claimTerm.getAsLong() < currentLeaderTerm) {
                             expectedSupersededToken = ik.getOwnerToken();
+                            supersededPriorTerm = claimTerm.getAsLong();
                         } else {
                             return ClaimResult.inProgress();
                         }
@@ -179,26 +189,27 @@ public class IdempotencyService {
 
             if (tryAtomicReclaimExpiredOrStale(
                     scopedKey, fingerprint, ownerToken, nowTs, expiresTs, leaseExpiresTs, expectedSupersededToken)) {
-                return ClaimResult.claimed(scopedKey, ownerToken);
+                return !expectedSupersededToken.isEmpty()
+                        ? ClaimResult.claimedSuperseded(scopedKey, ownerToken, supersededPriorTerm)
+                        : ClaimResult.claimed(scopedKey, ownerToken);
             }
         }
 
         return ClaimResult.inProgress();
     }
 
-    private static boolean isClaimFromSupersededTerm(String ownerToken, long currentLeaderTerm) {
-        if (currentLeaderTerm <= 0 || ownerToken == null || !ownerToken.startsWith("t")) {
-            return false;
+    private static java.util.OptionalLong parseClaimTerm(String ownerToken) {
+        if (ownerToken == null || !ownerToken.startsWith("t")) {
+            return java.util.OptionalLong.empty();
         }
         int colon = ownerToken.indexOf(':');
         if (colon <= 1) {
-            return false;
+            return java.util.OptionalLong.empty();
         }
         try {
-            long claimTerm = Long.parseLong(ownerToken.substring(1, colon));
-            return claimTerm < currentLeaderTerm;
+            return java.util.OptionalLong.of(Long.parseLong(ownerToken.substring(1, colon)));
         } catch (NumberFormatException e) {
-            return false;
+            return java.util.OptionalLong.empty();
         }
     }
 
