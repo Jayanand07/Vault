@@ -45,7 +45,7 @@ public class PeerObjectClient {
     public PeerObjectClient(
             WebClient internalWebClient,
             @Value("${vault.cluster.node-secret}") String nodeSecret,
-            @Value("${vault.storage.max-object-size-bytes:134217728}") long maxObjectSizeBytes) {
+            @Value("${vault.storage.max-object-size-bytes:5368709120}") long maxObjectSizeBytes) {
         this.internalWebClient = internalWebClient;
         this.nodeSecret = nodeSecret;
         this.maxObjectSizeBytes = maxObjectSizeBytes;
@@ -62,7 +62,17 @@ public class PeerObjectClient {
             long version,
             String expectedChecksum,
             long expectedSizeBytes) {
-        return fetchAndVerify(sourceNode, objectId, version, expectedChecksum, expectedSizeBytes, true);
+        return fetchAndVerify(sourceNode, objectId, version, null, expectedChecksum, expectedSizeBytes, true);
+    }
+
+    public FetchResult fetchVerifiedChunkToTempFile(
+            Node sourceNode,
+            String objectId,
+            long version,
+            int chunkIndex,
+            String expectedChecksum,
+            long expectedSizeBytes) {
+        return fetchAndVerify(sourceNode, objectId, version, chunkIndex, expectedChecksum, expectedSizeBytes, true);
     }
 
     /**
@@ -74,13 +84,25 @@ public class PeerObjectClient {
             long version,
             String expectedChecksum,
             long expectedSizeBytes) {
-        return fetchAndVerify(sourceNode, objectId, version, expectedChecksum, expectedSizeBytes, false).status();
+        return fetchAndVerify(sourceNode, objectId, version, null, expectedChecksum, expectedSizeBytes, false).status();
+    }
+
+    public FetchStatus verifyRemoteChunkChecksum(
+            Node sourceNode,
+            String objectId,
+            long version,
+            int chunkIndex,
+            String expectedChecksum,
+            long expectedSizeBytes) {
+        return fetchAndVerify(
+                sourceNode, objectId, version, chunkIndex, expectedChecksum, expectedSizeBytes, false).status();
     }
 
     private FetchResult fetchAndVerify(
             Node sourceNode,
             String objectId,
             long version,
+            Integer chunkIndex,
             String expectedChecksum,
             long expectedSizeBytes,
             boolean keepTempFile) {
@@ -88,12 +110,14 @@ public class PeerObjectClient {
             return new FetchResult(FetchStatus.UNREACHABLE_OR_ERROR, null, -1L);
         }
 
-        URI uri = UriComponentsBuilder.fromHttpUrl("http://" + sourceNode.getAddress() + "/internal/objects")
+        UriComponentsBuilder uriBuilder = UriComponentsBuilder
+                .fromHttpUrl("http://" + sourceNode.getAddress() + "/internal/objects")
                 .queryParam("key", objectId)
-                .queryParam("version", version)
-                .build()
-                .encode()
-                .toUri();
+                .queryParam("version", version);
+        if (chunkIndex != null) {
+            uriBuilder.queryParam("chunkIndex", chunkIndex);
+        }
+        URI uri = uriBuilder.build().encode().toUri();
 
         Path stagedFile = null;
         try {

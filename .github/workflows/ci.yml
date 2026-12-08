@@ -86,6 +86,9 @@ jobs:
         python3 -m pip install --upgrade pip boto3 awscli
         python3 scripts/verify_s3_compat.py
 
+    - name: Verify 1 GiB Multi-Chunk Streaming, Bounded Heap, Range, and Bit-Rot Repair
+      run: python3 scripts/verify_chunking_compose.py
+
     - name: Cleanup Ephemeral Compose Secrets
       if: always()
       run: rm -f .env secrets/db_password.txt

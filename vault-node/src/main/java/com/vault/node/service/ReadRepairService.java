@@ -1,16 +1,24 @@
 package com.vault.node.service;
 
+import com.vault.common.model.ObjectStatus;
 import com.vault.common.model.ReplicaStatus;
 import com.vault.node.election.NodeState;
 import com.vault.node.model.Node;
+import com.vault.node.model.ObjectChunk;
+import com.vault.node.model.ObjectChunkReplica;
+import com.vault.node.model.ObjectChunkReplicaId;
+import com.vault.node.model.ObjectMeta;
+import com.vault.node.model.ObjectMetaId;
 import com.vault.node.model.Replica;
 import com.vault.node.model.ReplicaId;
 import com.vault.node.repository.NodeRepository;
+import com.vault.node.repository.ObjectChunkReplicaRepository;
+import com.vault.node.repository.ObjectChunkRepository;
+import com.vault.node.repository.ObjectMetaRepository;
 import com.vault.node.repository.ReplicaRepository;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.core.io.FileSystemResource;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -26,7 +34,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class ReadRepairService {
 
@@ -38,12 +45,55 @@ public class ReadRepairService {
     private final PeerObjectClient peerObjectClient;
     private final NodeState nodeState;
     private final com.vault.node.metrics.VaultMetrics vaultMetrics;
+    private final ObjectChunkRepository objectChunkRepository;
+    private final ObjectChunkReplicaRepository objectChunkReplicaRepository;
+    private final ObjectMetaRepository objectMetaRepository;
 
     @Value("${vault.cluster.node-secret}")
     private String nodeSecret;
 
     @Value("${vault.repair.max-concurrent-repairs:5}")
     private int maxConcurrentRepairs = 5;
+
+    public ReadRepairService(
+            ReplicaRepository replicaRepository,
+            NodeRepository nodeRepository,
+            LocalStorageService localStorageService,
+            NodeRegistryService nodeRegistryService,
+            WebClient internalWebClient,
+            PeerObjectClient peerObjectClient,
+            NodeState nodeState,
+            com.vault.node.metrics.VaultMetrics vaultMetrics) {
+        this(replicaRepository, nodeRepository, localStorageService, nodeRegistryService,
+                internalWebClient, peerObjectClient, nodeState, vaultMetrics,
+                null, null, null);
+    }
+
+    @Autowired
+    public ReadRepairService(
+            ReplicaRepository replicaRepository,
+            NodeRepository nodeRepository,
+            LocalStorageService localStorageService,
+            NodeRegistryService nodeRegistryService,
+            WebClient internalWebClient,
+            PeerObjectClient peerObjectClient,
+            NodeState nodeState,
+            com.vault.node.metrics.VaultMetrics vaultMetrics,
+            ObjectChunkRepository objectChunkRepository,
+            ObjectChunkReplicaRepository objectChunkReplicaRepository,
+            ObjectMetaRepository objectMetaRepository) {
+        this.replicaRepository = replicaRepository;
+        this.nodeRepository = nodeRepository;
+        this.localStorageService = localStorageService;
+        this.nodeRegistryService = nodeRegistryService;
+        this.internalWebClient = internalWebClient;
+        this.peerObjectClient = peerObjectClient;
+        this.nodeState = nodeState;
+        this.vaultMetrics = vaultMetrics;
+        this.objectChunkRepository = objectChunkRepository;
+        this.objectChunkReplicaRepository = objectChunkReplicaRepository;
+        this.objectMetaRepository = objectMetaRepository;
+    }
 
     private final Set<String> inFlightRepairs = ConcurrentHashMap.newKeySet();
     private volatile Semaphore repairSemaphore;
@@ -64,7 +114,27 @@ public class ReadRepairService {
 
     @Async
     public void repair(String objectId, long expectedVersion, UUID brokenNodeId) {
-        String inFlightKey = objectId + "|v" + expectedVersion + "|" + brokenNodeId;
+        if (objectChunkRepository != null) {
+            List<ObjectChunk> chunks = objectChunkRepository.findOrderedChunks(objectId, expectedVersion);
+            if (!chunks.isEmpty()) {
+                for (ObjectChunk chunk : chunks) {
+                    scheduleRepair(objectId, expectedVersion, chunk.getChunkIndex(), brokenNodeId);
+                }
+                return;
+            }
+        }
+        scheduleRepair(objectId, expectedVersion, null, brokenNodeId);
+    }
+
+    @Async
+    public void repairChunk(String objectId, long expectedVersion, int chunkIndex, UUID brokenNodeId) {
+        scheduleRepair(objectId, expectedVersion, chunkIndex, brokenNodeId);
+    }
+
+    private void scheduleRepair(String objectId, long expectedVersion, Integer chunkIndex, UUID brokenNodeId) {
+        String inFlightKey = chunkIndex == null
+                ? (objectId + "|v" + expectedVersion + "|" + brokenNodeId)
+                : (objectId + "|v" + expectedVersion + "|c" + chunkIndex + "|" + brokenNodeId);
         if (!inFlightRepairs.add(inFlightKey)) {
             log.debug("Skipping duplicate in-flight repair for {} v{} on node {}", objectId, expectedVersion, brokenNodeId);
             return;
@@ -77,88 +147,155 @@ public class ReadRepairService {
             return;
         }
         try {
-            executeRepair(objectId, expectedVersion, brokenNodeId);
+            executeRepair(objectId, expectedVersion, chunkIndex, brokenNodeId);
         } finally {
             sem.release();
             inFlightRepairs.remove(inFlightKey);
         }
     }
 
-    private void executeRepair(String objectId, long expectedVersion, UUID brokenNodeId) {
-        log.info("Starting background read-repair for object {}, version {} on node {}", objectId, expectedVersion, brokenNodeId);
+    private void executeRepair(String objectId, long expectedVersion, Integer chunkIndex, UUID brokenNodeId) {
+        String label = chunkIndex == null
+                ? (objectId + " v" + expectedVersion)
+                : (objectId + " v" + expectedVersion + " c" + chunkIndex);
+        log.info("Starting background read-repair for {} on node {}", label, brokenNodeId);
         vaultMetrics.incrementRepairs();
 
-        List<Replica> replicas = replicaRepository.findByObjectIdAndVersion(objectId, expectedVersion);
-        Replica healthyReplica = replicas.stream()
-                .filter(r -> r.getStatus() == ReplicaStatus.HEALTHY && !r.getNodeId().equals(brokenNodeId))
-                .findFirst()
-                .orElse(null);
+        UUID healthySourceNodeId = null;
+        String expectedChecksum = null;
+        if (chunkIndex != null && objectChunkReplicaRepository != null) {
+            ObjectChunkReplica healthyChunk = objectChunkReplicaRepository
+                    .findByObjectIdAndVersionAndChunkIndex(objectId, expectedVersion, chunkIndex)
+                    .stream()
+                    .filter(r -> r.getStatus() == ReplicaStatus.HEALTHY && !r.getNodeId().equals(brokenNodeId))
+                    .findFirst()
+                    .orElse(null);
+            if (healthyChunk != null) {
+                healthySourceNodeId = healthyChunk.getNodeId();
+                expectedChecksum = healthyChunk.getChecksumSha256();
+            }
+        } else {
+            List<Replica> replicas = replicaRepository.findByObjectIdAndVersion(objectId, expectedVersion);
+            Replica healthyReplica = replicas.stream()
+                    .filter(r -> r.getStatus() == ReplicaStatus.HEALTHY && !r.getNodeId().equals(brokenNodeId))
+                    .findFirst()
+                    .orElse(null);
+            if (healthyReplica != null) {
+                healthySourceNodeId = healthyReplica.getNodeId();
+                expectedChecksum = healthyReplica.getChecksumSha256();
+            }
+        }
 
-        if (healthyReplica == null) {
-            log.error("Read repair failed for {}: no healthy replicas found!", objectId);
+        if (healthySourceNodeId == null || expectedChecksum == null) {
+            log.error("Read repair failed for {}: no healthy replicas found!", label);
             return;
         }
 
-        Node sourceNode = nodeRepository.findById(healthyReplica.getNodeId()).orElse(null);
+        Node sourceNode = nodeRepository.findById(healthySourceNodeId).orElse(null);
         if (sourceNode == null) {
-            log.error("Read repair failed for {}: source node {} not found in DB", objectId, healthyReplica.getNodeId());
+            log.error("Read repair failed for {}: source node {} not found in DB", label, healthySourceNodeId);
             return;
         }
 
         Path stagedFile = null;
         try {
-            // Stage from healthy peer to temp and verify SHA-256 BEFORE installing or forwarding
-            PeerObjectClient.FetchResult fetch = peerObjectClient.fetchVerifiedToTempFile(
-                    sourceNode, objectId, expectedVersion, healthyReplica.getChecksumSha256(), -1L);
+            PeerObjectClient.FetchResult fetch = chunkIndex == null
+                    ? peerObjectClient.fetchVerifiedToTempFile(
+                            sourceNode, objectId, expectedVersion, expectedChecksum, -1L)
+                    : peerObjectClient.fetchVerifiedChunkToTempFile(
+                            sourceNode, objectId, expectedVersion, chunkIndex, expectedChecksum, -1L);
             if (fetch.status() != PeerObjectClient.FetchStatus.VERIFIED || fetch.tempFile() == null) {
-                log.error("Read repair aborted for {} v{}: source {} failed verification ({})",
-                        objectId, expectedVersion, sourceNode.getAddress(), fetch.status());
+                log.error("Read repair aborted for {}: source {} failed verification ({})",
+                        label, sourceNode.getAddress(), fetch.status());
                 return;
             }
             stagedFile = fetch.tempFile();
 
             if (brokenNodeId.equals(nodeRegistryService.getSelfNodeId())) {
                 try (InputStream stagedStream = Files.newInputStream(stagedFile)) {
-                    localStorageService.replaceCorrupt(
-                            objectId, expectedVersion, healthyReplica.getChecksumSha256(), stagedStream);
+                    if (chunkIndex == null) {
+                        localStorageService.replaceCorrupt(objectId, expectedVersion, expectedChecksum, stagedStream);
+                    } else {
+                        localStorageService.replaceCorruptChunk(
+                                objectId, expectedVersion, chunkIndex, expectedChecksum, stagedStream);
+                    }
                 }
 
-                Replica r = replicaRepository.findById(new ReplicaId(objectId, expectedVersion, brokenNodeId))
-                        .orElseGet(() -> {
-                            Replica newRep = new Replica();
-                            newRep.setObjectId(objectId);
-                            newRep.setVersion(expectedVersion);
-                            newRep.setNodeId(brokenNodeId);
-                            newRep.setChecksumSha256(healthyReplica.getChecksumSha256());
-                            return newRep;
-                        });
-                r.setStatus(ReplicaStatus.HEALTHY);
-                r.setVerifiedAt(OffsetDateTime.now());
-                replicaRepository.save(r);
-                log.info("Successfully repaired {} v{} locally after temp staging and SHA-256 verification.", objectId, expectedVersion);
+                if (chunkIndex == null) {
+                    saveWholeReplicaHealthy(objectId, expectedVersion, brokenNodeId, expectedChecksum);
+                } else if (objectChunkReplicaRepository != null) {
+                    ObjectChunkReplica cr = objectChunkReplicaRepository
+                            .findById(new ObjectChunkReplicaId(objectId, expectedVersion, chunkIndex, brokenNodeId))
+                            .orElseGet(() -> {
+                                ObjectChunkReplica nr = new ObjectChunkReplica();
+                                nr.setObjectId(objectId);
+                                nr.setVersion(expectedVersion);
+                                nr.setChunkIndex(chunkIndex);
+                                nr.setNodeId(brokenNodeId);
+                                return nr;
+                            });
+                    cr.setChecksumSha256(expectedChecksum);
+                    cr.setStatus(ReplicaStatus.HEALTHY);
+                    cr.setVerifiedAt(OffsetDateTime.now());
+                    objectChunkReplicaRepository.save(cr);
+
+                    if (objectChunkRepository != null && objectMetaRepository != null) {
+                        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, expectedVersion)).orElse(null);
+                        if (meta != null && meta.getStatus() == ObjectStatus.ACTIVE) {
+                            int needed = objectChunkRepository.findOrderedChunks(objectId, expectedVersion).size();
+                            long healthyChunks = objectChunkReplicaRepository
+                                    .findByObjectIdAndVersionAndNodeId(objectId, expectedVersion, brokenNodeId)
+                                    .stream()
+                                    .filter(c -> c.getStatus() == ReplicaStatus.HEALTHY)
+                                    .count();
+                            if (needed > 0 && healthyChunks >= needed) {
+                                saveWholeReplicaHealthy(objectId, expectedVersion, brokenNodeId, meta.getChecksumSha256());
+                            }
+                        }
+                    }
+                }
+                log.info("Successfully repaired {} locally after temp staging and SHA-256 verification.", label);
             } else {
                 Node targetNode = nodeRepository.findById(brokenNodeId).orElse(null);
                 if (targetNode != null) {
                     long currentTerm = nodeState.getCurrentTerm();
-                    internalWebClient.post()
+                    var req = internalWebClient.post()
                             .uri("http://" + targetNode.getAddress() + "/internal/repair-push")
                             .header("X-Vault-Node-Secret", nodeSecret)
-                            .header("X-Vault-Checksum", healthyReplica.getChecksumSha256())
+                            .header("X-Vault-Checksum", expectedChecksum)
                             .header("X-Vault-Version", String.valueOf(expectedVersion))
                             .header("X-Vault-Term", String.valueOf(currentTerm))
-                            .header("X-Vault-Object-Id", objectId)
-                            .bodyValue(PeerObjectClient.resourceForFile(stagedFile))
+                            .header("X-Vault-Object-Id", objectId);
+                    if (chunkIndex != null) {
+                        req = req.header("X-Vault-Chunk-Index", String.valueOf(chunkIndex));
+                    }
+                    req.bodyValue(PeerObjectClient.resourceForFile(stagedFile))
                             .retrieve()
                             .toBodilessEntity()
                             .block();
-                    log.info("Successfully pushed verified replica of {} v{} (term {}) to {} via /internal/repair-push",
-                            objectId, expectedVersion, currentTerm, targetNode.getAddress());
+                    log.info("Successfully pushed verified replica of {} (term {}) to {} via /internal/repair-push",
+                            label, currentTerm, targetNode.getAddress());
                 }
             }
         } catch (Exception e) {
-            log.error("Read repair failed for {} from node {}", objectId, sourceNode.getAddress(), e);
+            log.error("Read repair failed for {} from node {}", label, sourceNode.getAddress(), e);
         } finally {
             PeerObjectClient.deleteQuietly(stagedFile);
         }
+    }
+
+    private void saveWholeReplicaHealthy(String objectId, long version, UUID nodeId, String checksum) {
+        Replica r = replicaRepository.findById(new ReplicaId(objectId, version, nodeId))
+                .orElseGet(() -> {
+                    Replica newRep = new Replica();
+                    newRep.setObjectId(objectId);
+                    newRep.setVersion(version);
+                    newRep.setNodeId(nodeId);
+                    return newRep;
+                });
+        r.setChecksumSha256(checksum);
+        r.setStatus(ReplicaStatus.HEALTHY);
+        r.setVerifiedAt(OffsetDateTime.now());
+        replicaRepository.save(r);
     }
 }

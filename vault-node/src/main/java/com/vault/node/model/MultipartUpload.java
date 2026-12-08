@@ -32,6 +32,15 @@ public class MultipartUpload {
     @Column(name = "status", nullable = false, length = 20)
     private String status = "IN_PROGRESS";
 
+    @Column(name = "version")
+    private Long version;
+
+    @Column(name = "term")
+    private Long term;
+
+    @Column(name = "next_chunk_index", nullable = false)
+    private Integer nextChunkIndex = 0;
+
     @Column(name = "created_at", nullable = false)
     private OffsetDateTime createdAt;
 

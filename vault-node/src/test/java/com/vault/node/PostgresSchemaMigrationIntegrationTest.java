@@ -239,6 +239,55 @@ class PostgresSchemaMigrationIntegrationTest {
         });
     }
 
+    @Test
+    void upgradeFromV13ToV14AddsChunkTablesPreservesLegacyObjectsAndPassesHibernateValidation() throws Exception {
+        String digest = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        UUID nodeId = UUID.fromString("33333333-3333-3333-3333-333333333333");
+
+        postgres.withFreshDatabase("upgrade_v14", ds -> {
+            Flyway.configure()
+                    .dataSource(ds)
+                    .locations("classpath:db/migration")
+                    .target("13")
+                    .load()
+                    .migrate();
+
+            try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+                stmt.execute("INSERT INTO nodes (node_id, address, status) VALUES ('" + nodeId + "', '127.0.0.1:8081', 'UP')");
+                stmt.execute("INSERT INTO objects (object_id, version, size_bytes, checksum_sha256, durability_tier, term, status) " +
+                        "VALUES ('legacy/pre-v14.bin', 1, 512, '" + digest + "', 'STANDARD', 1, 'ACTIVE')");
+                stmt.execute("INSERT INTO replicas (object_id, version, node_id, checksum_sha256, status) " +
+                        "VALUES ('legacy/pre-v14.bin', 1, '" + nodeId + "', '" + digest + "', 'HEALTHY')");
+            }
+
+            Flyway.configure()
+                    .dataSource(ds)
+                    .locations("classpath:db/migration")
+                    .load()
+                    .migrate();
+
+            try (Connection conn = ds.getConnection();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "SELECT size_bytes, chunk_size, chunk_count FROM objects WHERE object_id = 'legacy/pre-v14.bin' AND version = 1");
+                 ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                assertEquals(512L, rs.getLong("size_bytes"));
+                assertNull(rs.getObject("chunk_size"));
+                assertNull(rs.getObject("chunk_count"));
+            }
+
+            EntityManagerFactory emf = validateHibernateEntities(ds);
+            try {
+                EntityManager em = emf.createEntityManager();
+                assertEquals(1L, em.createQuery("SELECT COUNT(m) FROM ObjectMeta m WHERE m.objectId = 'legacy/pre-v14.bin'", Long.class).getSingleResult());
+                assertEquals(0L, em.createQuery("SELECT COUNT(c) FROM ObjectChunk c", Long.class).getSingleResult());
+                em.close();
+            } finally {
+                emf.close();
+            }
+        });
+    }
+
     private static EntityManagerFactory validateHibernateEntities(DataSource ds, Class<?>... explicitEntities) {
         LocalContainerEntityManagerFactoryBean factoryBean = new LocalContainerEntityManagerFactoryBean();
         factoryBean.setDataSource(ds);

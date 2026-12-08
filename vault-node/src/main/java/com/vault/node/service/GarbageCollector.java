@@ -2,8 +2,12 @@ package com.vault.node.service;
 
 import com.vault.common.model.ObjectStatus;
 import com.vault.node.election.NodeState;
+import com.vault.node.model.ObjectChunk;
+import com.vault.node.model.ObjectChunkReplica;
 import com.vault.node.model.ObjectMeta;
 import com.vault.node.model.Replica;
+import com.vault.node.repository.ObjectChunkReplicaRepository;
+import com.vault.node.repository.ObjectChunkRepository;
 import com.vault.node.repository.ObjectMetaRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -36,6 +40,12 @@ public class GarbageCollector {
 
     @Autowired(required = false)
     private org.springframework.beans.factory.ObjectProvider<S3MultipartService> s3MultipartServiceProvider;
+
+    @Autowired(required = false)
+    private ObjectChunkReplicaRepository objectChunkReplicaRepository;
+
+    @Autowired(required = false)
+    private ObjectChunkRepository objectChunkRepository;
 
     public GarbageCollector(
             ObjectMetaRepository objectMetaRepository,
@@ -96,6 +106,12 @@ public class GarbageCollector {
         deleteReplicaAndFile(replica);
     }
 
+    public void queueChunkRemoval(ObjectChunkReplica chunkReplica) {
+        log.info("Queueing removal for extra chunk replica on node {}: {} v{} c{}",
+                chunkReplica.getNodeId(), chunkReplica.getObjectId(), chunkReplica.getVersion(), chunkReplica.getChunkIndex());
+        deleteChunkReplicaAndFile(chunkReplica);
+    }
+
     /**
      * Best-effort cleanup of older versions strictly below {@code beforeExclusiveVersion} after a tombstone commits.
      */
@@ -107,7 +123,7 @@ public class GarbageCollector {
                     continue;
                 }
                 if (purgeReplicasForVersion(oldVer)) {
-                    objectMetaRepository.delete(oldVer);
+                    deleteVersionMetadata(oldVer);
                 }
             }
         }
@@ -147,7 +163,7 @@ public class GarbageCollector {
                                 continue;
                             }
                             if (purgeReplicasForVersion(oldVer)) {
-                                objectMetaRepository.delete(oldVer);
+                                deleteVersionMetadata(oldVer);
                             } else {
                                 priorAllCleared = false;
                             }
@@ -161,7 +177,7 @@ public class GarbageCollector {
                 }
 
                 if (purgeReplicasForVersion(meta)) {
-                    objectMetaRepository.delete(meta);
+                    deleteVersionMetadata(meta);
                     log.info("GC: Deleted metadata for {} v{} completely.", meta.getObjectId(), meta.getVersion());
                 } else {
                     log.warn("GC: Cannot delete metadata for {} v{} yet; replicas still remain.",
@@ -183,7 +199,7 @@ public class GarbageCollector {
                     continue;
                 }
                 if (purgeReplicasForVersion(oldVer)) {
-                    objectMetaRepository.delete(oldVer);
+                    deleteVersionMetadata(oldVer);
                     log.info("GC: Purged superseded version {} v{}.", oldVer.getObjectId(), oldVer.getVersion());
                 }
             } catch (Exception e) {
@@ -250,9 +266,33 @@ public class GarbageCollector {
         }
     }
 
+    private void deleteVersionMetadata(ObjectMeta meta) {
+        if (objectChunkRepository != null) {
+            List<ObjectChunk> chunks = objectChunkRepository.findOrderedChunks(meta.getObjectId(), meta.getVersion());
+            if (!chunks.isEmpty()) {
+                objectChunkRepository.deleteAll(chunks);
+            }
+        }
+        objectMetaRepository.delete(meta);
+    }
+
     private boolean purgeReplicasForVersion(ObjectMeta meta) {
-        List<Replica> replicas = replicaRepository.findByObjectIdAndVersion(meta.getObjectId(), meta.getVersion());
         boolean allCleaned = true;
+        if (objectChunkReplicaRepository != null) {
+            List<ObjectChunkReplica> chunkReplicas =
+                    objectChunkReplicaRepository.findByObjectIdAndVersion(meta.getObjectId(), meta.getVersion());
+            for (ObjectChunkReplica cr : chunkReplicas) {
+                try {
+                    deleteChunkReplicaAndFile(cr);
+                } catch (Exception e) {
+                    allCleaned = false;
+                    recordGcFailure();
+                    log.error("GC: Chunk replica cleanup failed for {} v{} c{} on node {}: {}",
+                            cr.getObjectId(), cr.getVersion(), cr.getChunkIndex(), cr.getNodeId(), e.getMessage());
+                }
+            }
+        }
+        List<Replica> replicas = replicaRepository.findByObjectIdAndVersion(meta.getObjectId(), meta.getVersion());
         for (Replica r : replicas) {
             try {
                 deleteReplicaAndFile(r);
@@ -263,13 +303,50 @@ public class GarbageCollector {
                         r.getObjectId(), r.getVersion(), r.getNodeId(), e.getMessage());
             }
         }
+        boolean chunksEmpty = objectChunkReplicaRepository == null
+                || objectChunkReplicaRepository.findByObjectIdAndVersion(meta.getObjectId(), meta.getVersion()).isEmpty();
         return allCleaned
+                && chunksEmpty
                 && replicaRepository.findByObjectIdAndVersion(meta.getObjectId(), meta.getVersion()).isEmpty();
     }
 
     private void recordGcFailure() {
         if (vaultMetrics != null) {
             vaultMetrics.incrementGcFailures();
+        }
+    }
+
+    private void deleteChunkReplicaAndFile(ObjectChunkReplica cr) {
+        if (cr.getNodeId().equals(nodeRegistryService.getSelfNodeId())) {
+            localStorageService.deleteChunkFile(cr.getObjectId(), cr.getVersion(), cr.getChunkIndex());
+            objectChunkReplicaRepository.delete(cr);
+            return;
+        }
+        com.vault.node.model.Node targetNode = nodeRepository.findById(cr.getNodeId())
+                .orElseThrow(() -> new IllegalStateException(
+                        "GC cannot clean physical chunk replica for " + cr.getObjectId() + " v" + cr.getVersion()
+                                + " c" + cr.getChunkIndex() + ": node " + cr.getNodeId() + " missing from registry"));
+        java.net.URI gcUri = org.springframework.web.util.UriComponentsBuilder
+                .fromHttpUrl("http://" + targetNode.getAddress() + "/internal/gc")
+                .queryParam("key", cr.getObjectId())
+                .queryParam("version", cr.getVersion())
+                .queryParam("chunkIndex", cr.getChunkIndex())
+                .build()
+                .encode()
+                .toUri();
+        try {
+            internalWebClient.delete()
+                    .uri(gcUri)
+                    .header("X-Vault-Node-Secret", nodeSecret)
+                    .retrieve()
+                    .toBodilessEntity()
+                    .block();
+        } catch (Exception e) {
+            log.error("GC: Failed to clean remote physical chunk replica for {} v{} c{} on node {}",
+                    cr.getObjectId(), cr.getVersion(), cr.getChunkIndex(), cr.getNodeId(), e);
+            throw new IllegalStateException(
+                    "GC failed to clean physical chunk replica for " + cr.getObjectId() + " v" + cr.getVersion()
+                            + " c" + cr.getChunkIndex() + " on node " + cr.getNodeId(), e);
         }
     }
 

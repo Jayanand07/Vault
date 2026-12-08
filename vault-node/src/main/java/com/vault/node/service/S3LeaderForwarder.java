@@ -16,6 +16,13 @@ import org.springframework.web.reactive.function.BodyInserters;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 
@@ -44,31 +51,70 @@ public class S3LeaderForwarder {
 
     public ResponseEntity<?> forwardPut(
             HttpServletRequest request, String objectId, Path tempFile, String contentType, String etag) {
+        try (InputStream is = Files.newInputStream(tempFile)) {
+            return forwardStreamingPut(request, objectId, is, contentType, etag);
+        } catch (IOException e) {
+            log.error("Failed opening spooled file for S3 PUT forwarding for {}", objectId, e);
+            return forwardFailureResponse(request);
+        }
+    }
+
+    public ResponseEntity<?> forwardStreamingPut(
+            HttpServletRequest request, String objectId, InputStream decodedStream, String contentType, String etag) {
         String leaderAddr = nodeState.getLeaderAddress();
         if (leaderAddr == null || leaderAddr.isBlank()) {
             return noLeaderResponse(request);
         }
+        HttpURLConnection conn = null;
         try {
-            var reqSpec = internalWebClient.post()
-                    .uri("http://" + leaderAddr + "/internal/s3-put")
-                    .header("X-Vault-Node-Secret", nodeSecret)
-                    .header("X-Vault-Object-Id", objectId);
+            URL url = new URL("http://" + leaderAddr + "/internal/s3-put");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setChunkedStreamingMode(UploadSpooler.STREAM_BUFFER_BYTES);
+            conn.setConnectTimeout(5000);
+            conn.setRequestProperty("X-Vault-Node-Secret", nodeSecret);
+            conn.setRequestProperty("X-Vault-Object-Id", objectId);
             if (contentType != null && !contentType.isBlank()) {
-                reqSpec = reqSpec.header("X-Vault-S3-Content-Type", contentType);
+                conn.setRequestProperty("X-Vault-S3-Content-Type", contentType);
             }
             if (etag != null && !etag.isBlank()) {
-                reqSpec = reqSpec.header("X-Vault-S3-Etag", etag);
+                conn.setRequestProperty("X-Vault-S3-Etag", etag);
             }
-            reqSpec.body(BodyInserters.fromResource(PeerObjectClient.resourceForFile(tempFile)))
-                    .retrieve()
-                    .toBodilessEntity()
-                    .block();
-            return ResponseEntity.ok().build();
-        } catch (WebClientResponseException e) {
-            return mapForwardedError(request, e);
+
+            byte[] buf = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
+            try (OutputStream out = conn.getOutputStream()) {
+                int read;
+                while ((read = decodedStream.read(buf)) != -1) {
+                    out.write(buf, 0, read);
+                }
+                out.flush();
+            }
+
+            int status = conn.getResponseCode();
+            if (status >= 200 && status < 300) {
+                return ResponseEntity.ok().build();
+            }
+            String errBody = readResponseStream(conn.getErrorStream());
+            HttpStatus httpStatus = HttpStatus.resolve(status);
+            if (httpStatus == null) {
+                httpStatus = HttpStatus.INTERNAL_SERVER_ERROR;
+            }
+            return ErrorResponses.entity(request, httpStatus, httpStatus.name(),
+                    errBody != null && !errBody.isBlank() ? errBody : httpStatus.getReasonPhrase());
+        } catch (S3PayloadDecoder.S3PayloadException | com.vault.node.security.AwsSigV4Verifier.SigV4Exception e) {
+            if (conn != null) conn.disconnect();
+            throw e;
+        } catch (UploadSpooler.PayloadTooLargeException | UploadSpooler.UnsupportedUploadMediaTypeException e) {
+            if (conn != null) conn.disconnect();
+            throw e;
         } catch (Exception e) {
-            log.error("Failed forwarding S3 PUT for {} to leader {}", objectId, leaderAddr, e);
+            log.error("Failed forwarding streaming S3 PUT for {} to leader {}", objectId, leaderAddr, e);
             return forwardFailureResponse(request);
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
         }
     }
 
@@ -111,24 +157,85 @@ public class S3LeaderForwarder {
 
     public String forwardMultipartPart(
             String objectId, String uploadId, int partNumber, Path tempFile, String md5Hex, String sha256Hex) {
-        String leaderAddr = requireLeaderAddress();
-        try {
-            Map<String, Object> resp = internalWebClient.post()
-                    .uri("http://" + leaderAddr + "/internal/s3-multipart/part")
-                    .header("X-Vault-Node-Secret", nodeSecret)
-                    .header("X-Vault-Object-Id", objectId)
-                    .header("X-Vault-S3-Upload-Id", uploadId)
-                    .header("X-Vault-S3-Part-Number", String.valueOf(partNumber))
-                    .header("X-Vault-S3-Etag", md5Hex)
-                    .header("X-Vault-S3-Sha256", sha256Hex)
-                    .body(BodyInserters.fromResource(PeerObjectClient.resourceForFile(tempFile)))
-                    .retrieve()
-                    .bodyToMono(MAP_TYPE)
-                    .block();
-            return resp != null ? String.valueOf(resp.get("etag")) : md5Hex;
-        } catch (WebClientResponseException e) {
-            throw translateMultipartWebClientError(e);
+        try (InputStream is = Files.newInputStream(tempFile)) {
+            return forwardStreamingMultipartPart(objectId, uploadId, partNumber, is);
+        } catch (IOException e) {
+            throw new S3MultipartService.MultipartException(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Failed reading staged part for forwarding");
         }
+    }
+
+    public String forwardStreamingMultipartPart(
+            String objectId, String uploadId, int partNumber, InputStream decodedStream) {
+        String leaderAddr = requireLeaderAddress();
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("http://" + leaderAddr + "/internal/s3-multipart/part");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setChunkedStreamingMode(UploadSpooler.STREAM_BUFFER_BYTES);
+            conn.setConnectTimeout(5000);
+            conn.setRequestProperty("X-Vault-Node-Secret", nodeSecret);
+            conn.setRequestProperty("X-Vault-Object-Id", objectId);
+            conn.setRequestProperty("X-Vault-S3-Upload-Id", uploadId);
+            conn.setRequestProperty("X-Vault-S3-Part-Number", String.valueOf(partNumber));
+
+            byte[] buf = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
+            try (OutputStream out = conn.getOutputStream()) {
+                int read;
+                while ((read = decodedStream.read(buf)) != -1) {
+                    out.write(buf, 0, read);
+                }
+                out.flush();
+            }
+
+            int status = conn.getResponseCode();
+            if (status >= 200 && status < 300) {
+                String okBody = readResponseStream(conn.getInputStream());
+                Map<String, Object> resp = new com.fasterxml.jackson.databind.ObjectMapper().readValue(
+                        okBody, new com.fasterxml.jackson.core.type.TypeReference<>() {});
+                return resp != null ? String.valueOf(resp.get("etag")) : null;
+            }
+            String errBody = readResponseStream(conn.getErrorStream());
+            HttpStatus httpStatus = HttpStatus.resolve(status);
+            if (httpStatus == null) httpStatus = HttpStatus.INTERNAL_SERVER_ERROR;
+            throw translateMultipartErrorPayload(httpStatus, errBody);
+        } catch (S3MultipartService.MultipartException | S3PayloadDecoder.S3PayloadException
+                 | com.vault.node.security.AwsSigV4Verifier.SigV4Exception e) {
+            if (conn != null) conn.disconnect();
+            throw e;
+        } catch (UploadSpooler.PayloadTooLargeException e) {
+            if (conn != null) conn.disconnect();
+            throw e;
+        } catch (Exception e) {
+            log.error("Failed forwarding streaming multipart part {} for {} to leader {}", partNumber, uploadId, leaderAddr, e);
+            throw new S3MultipartService.MultipartException(
+                    HttpStatus.SERVICE_UNAVAILABLE, "ServiceUnavailable", "Leader forwarding failed");
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private static String readResponseStream(InputStream is) throws IOException {
+        if (is == null) return "";
+        try (InputStream in = is) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static RuntimeException translateMultipartErrorPayload(HttpStatus status, String msg) {
+        String code = status.is4xxClientError() ? "InvalidRequest" : "InternalError";
+        String outMsg = msg;
+        try {
+            Map<String, Object> body = new com.fasterxml.jackson.databind.ObjectMapper().readValue(
+                    msg, new com.fasterxml.jackson.core.type.TypeReference<>() {});
+            if (body.get("code") != null) code = String.valueOf(body.get("code"));
+            if (body.get("error") != null) outMsg = String.valueOf(body.get("error"));
+        } catch (Exception ignored) {}
+        return new S3MultipartService.MultipartException(status, code, outMsg);
     }
 
     public String forwardMultipartComplete(

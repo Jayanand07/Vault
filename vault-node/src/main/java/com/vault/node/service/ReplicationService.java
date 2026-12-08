@@ -4,11 +4,12 @@ import com.vault.common.dto.ReplicationResult;
 import com.vault.common.exception.InsufficientQuorumException;
 import com.vault.common.model.DurabilityTier;
 import com.vault.node.model.Node;
+import com.vault.node.model.ObjectChunkReplica;
 import com.vault.node.placement.ConsistentHashRing;
-import lombok.RequiredArgsConstructor;
+import com.vault.node.repository.ObjectChunkReplicaRepository;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.core.io.FileSystemResource;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 
@@ -22,7 +23,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class ReplicationService {
 
@@ -32,6 +32,7 @@ public class ReplicationService {
     private final WebClient internalWebClient;
     private final com.vault.node.metrics.VaultMetrics vaultMetrics;
     private final com.vault.node.repository.ReplicaRepository replicaRepository;
+    private final ObjectChunkReplicaRepository objectChunkReplicaRepository;
 
     @Value("${vault.cluster.node-secret}")
     private String nodeSecret;
@@ -39,8 +40,46 @@ public class ReplicationService {
     @Value("${vault.replication.timeout-ms:5000}")
     private long replicationTimeoutMs = 5000L;
 
+    public ReplicationService(
+            ConsistentHashRing ring,
+            NodeRegistryService nodeRegistryService,
+            LocalStorageService localStorageService,
+            WebClient internalWebClient,
+            com.vault.node.metrics.VaultMetrics vaultMetrics,
+            com.vault.node.repository.ReplicaRepository replicaRepository) {
+        this(ring, nodeRegistryService, localStorageService, internalWebClient, vaultMetrics, replicaRepository, null);
+    }
+
+    @Autowired
+    public ReplicationService(
+            ConsistentHashRing ring,
+            NodeRegistryService nodeRegistryService,
+            LocalStorageService localStorageService,
+            WebClient internalWebClient,
+            com.vault.node.metrics.VaultMetrics vaultMetrics,
+            com.vault.node.repository.ReplicaRepository replicaRepository,
+            ObjectChunkReplicaRepository objectChunkReplicaRepository) {
+        this.ring = ring;
+        this.nodeRegistryService = nodeRegistryService;
+        this.localStorageService = localStorageService;
+        this.internalWebClient = internalWebClient;
+        this.vaultMetrics = vaultMetrics;
+        this.replicaRepository = replicaRepository;
+        this.objectChunkReplicaRepository = objectChunkReplicaRepository;
+    }
+
     public ReplicationResult replicate(String objectId, long version, DurabilityTier tier, Path tempFile,
             String checksum, long term) {
+        return replicatePayload(objectId, version, null, tier, tempFile, checksum, term);
+    }
+
+    public ReplicationResult replicateChunk(String objectId, long version, int chunkIndex, DurabilityTier tier,
+            Path chunkTempFile, String chunkChecksum, long term) {
+        return replicatePayload(objectId, version, chunkIndex, tier, chunkTempFile, chunkChecksum, term);
+    }
+
+    private ReplicationResult replicatePayload(String objectId, long version, Integer chunkIndex, DurabilityTier tier,
+            Path tempFile, String checksum, long term) {
         int n = getReplicaCount(tier);
         int w = getWriteQuorum(tier);
         List<Node> targets = ring.getTargetNodes(objectId, n, tier);
@@ -56,7 +95,8 @@ public class ReplicationService {
                     objectId, version, tier, targets.size(), n, w);
         }
 
-        log.info("Replicating {} v{} to nodes: {}", objectId, version,
+        String label = chunkIndex == null ? (objectId + " v" + version) : (objectId + " v" + version + " c" + chunkIndex);
+        log.info("Replicating {} to nodes: {}", label,
                 targets.stream().map(Node::getAddress).collect(Collectors.toList()));
 
         long effectiveTimeoutMs = replicationTimeoutMs;
@@ -74,30 +114,41 @@ public class ReplicationService {
                     if (node.getNodeId().equals(nodeRegistryService.getSelfNodeId())) {
                         return CompletableFuture.supplyAsync(() -> {
                             try (InputStream is = Files.newInputStream(tempFile)) {
-                                com.vault.common.dto.WriteResult localWrite = localStorageService.store(objectId,
-                                        version, is);
+                                com.vault.common.dto.WriteResult localWrite = chunkIndex == null
+                                        ? localStorageService.store(objectId, version, is)
+                                        : localStorageService.storeChunk(objectId, version, chunkIndex, is);
                                 if (!localWrite.getChecksumSha256().equals(checksum)) {
                                     log.error("Local store checksum mismatch for {}. Expected: {}, Actual: {}",
-                                            objectId, checksum, localWrite.getChecksumSha256());
+                                            label, checksum, localWrite.getChecksumSha256());
                                     return false;
                                 }
-                                com.vault.node.model.Replica localReplica = new com.vault.node.model.Replica();
-                                localReplica.setObjectId(objectId);
-                                localReplica.setVersion(version);
-                                localReplica.setNodeId(nodeRegistryService.getSelfNodeId());
-                                localReplica.setChecksumSha256(checksum);
-                                replicaRepository.save(localReplica);
+                                if (chunkIndex == null) {
+                                    com.vault.node.model.Replica localReplica = new com.vault.node.model.Replica();
+                                    localReplica.setObjectId(objectId);
+                                    localReplica.setVersion(version);
+                                    localReplica.setNodeId(nodeRegistryService.getSelfNodeId());
+                                    localReplica.setChecksumSha256(checksum);
+                                    replicaRepository.save(localReplica);
+                                } else if (objectChunkReplicaRepository != null) {
+                                    ObjectChunkReplica chunkReplica = new ObjectChunkReplica();
+                                    chunkReplica.setObjectId(objectId);
+                                    chunkReplica.setVersion(version);
+                                    chunkReplica.setChunkIndex(chunkIndex);
+                                    chunkReplica.setNodeId(nodeRegistryService.getSelfNodeId());
+                                    chunkReplica.setChecksumSha256(checksum);
+                                    objectChunkReplicaRepository.save(chunkReplica);
+                                }
                                 return true;
                             } catch (Exception e) {
-                                log.error("Failed to store locally", e);
+                                log.error("Failed to store locally for {}", label, e);
                                 return false;
                             }
                         });
                     } else {
-                        return replicateToNodeAsync(node, objectId, version, tempFile, checksum, term)
+                        return replicateToNodeAsync(node, objectId, version, chunkIndex, tempFile, checksum, term)
                                 .orTimeout(perTargetTimeoutMs, TimeUnit.MILLISECONDS)
                                 .exceptionally(ex -> {
-                                    log.warn("Failed to replicate to {}", node.getAddress(), ex);
+                                    log.warn("Failed to replicate {} to {}", label, node.getAddress(), ex);
                                     return false;
                                 });
                     }
@@ -112,16 +163,19 @@ public class ReplicationService {
         throw new InsufficientQuorumException("Need " + w + " confirmations, got " + acks);
     }
 
-    private CompletableFuture<Boolean> replicateToNodeAsync(Node target, String objectId, long version, Path tempFile,
-            String checksum, long term) {
-        return internalWebClient.post()
+    private CompletableFuture<Boolean> replicateToNodeAsync(Node target, String objectId, long version,
+            Integer chunkIndex, Path tempFile, String checksum, long term) {
+        var req = internalWebClient.post()
                 .uri("http://" + target.getAddress() + "/internal/replicate")
                 .header("X-Vault-Node-Secret", nodeSecret)
                 .header("X-Vault-Checksum", checksum)
                 .header("X-Vault-Version", String.valueOf(version))
                 .header("X-Vault-Term", String.valueOf(term))
-                .header("X-Vault-Object-Id", objectId)
-                .bodyValue(PeerObjectClient.resourceForFile(tempFile))
+                .header("X-Vault-Object-Id", objectId);
+        if (chunkIndex != null) {
+            req = req.header("X-Vault-Chunk-Index", String.valueOf(chunkIndex));
+        }
+        return req.bodyValue(PeerObjectClient.resourceForFile(tempFile))
                 .retrieve()
                 .toBodilessEntity()
                 .map(response -> response.getStatusCode().is2xxSuccessful())

@@ -65,7 +65,8 @@ vault:
       abort-ttl-hours: ${VAULT_S3_MULTIPART_ABORT_TTL_HOURS:24}
 
   storage:
-    max-object-size-bytes: ${VAULT_MAX_OBJECT_SIZE_BYTES:134217728}  # 128 MiB hard raw-body limit
+    max-object-size-bytes: ${VAULT_MAX_OBJECT_SIZE_BYTES:5368709120}  # 5 GiB hard object limit
+    chunk-size-bytes: ${VAULT_CHUNK_SIZE_BYTES:67108864}               # 64 MiB fixed chunk size
 
   idempotency:
     lease-ms: ${VAULT_IDEMPOTENCY_LEASE_MS:15000}
@@ -79,8 +80,8 @@ vault:
 spring:
   servlet:
     multipart:
-      max-file-size: 128MB              # Safety net: reject uploads > 128MB
-      max-request-size: 130MB           # Slightly larger to allow headers
+      max-file-size: 5GB
+      max-request-size: 5GB
   task:
     scheduling:
       enabled: ${SPRING_TASK_SCHEDULING_ENABLED:true}

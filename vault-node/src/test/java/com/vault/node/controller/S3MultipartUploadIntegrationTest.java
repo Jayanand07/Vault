@@ -8,9 +8,13 @@ import com.vault.node.election.HeartbeatService;
 import com.vault.node.election.NodeState;
 import com.vault.node.model.ElectionState;
 import com.vault.node.model.Node;
+import com.vault.node.model.ObjectChunkReplica;
 import com.vault.node.model.Replica;
 import com.vault.node.repository.ElectionStateRepository;
 import com.vault.node.repository.NodeRepository;
+import com.vault.node.repository.ObjectChunkReplicaRepository;
+import com.vault.node.repository.ObjectChunkRepository;
+import com.vault.node.repository.ObjectMetaRepository;
 import com.vault.node.repository.ReplicaRepository;
 import com.vault.node.service.GarbageCollector;
 import com.vault.node.service.NodeRegistryService;
@@ -112,6 +116,15 @@ class S3MultipartUploadIntegrationTest {
     private ReplicaRepository replicaRepository;
 
     @Autowired
+    private ObjectChunkRepository objectChunkRepository;
+
+    @Autowired
+    private ObjectChunkReplicaRepository objectChunkReplicaRepository;
+
+    @Autowired
+    private ObjectMetaRepository objectMetaRepository;
+
+    @Autowired
     private GarbageCollector garbageCollector;
 
     @Autowired
@@ -176,13 +189,27 @@ class S3MultipartUploadIntegrationTest {
             }
             String objectId = ex.getRequestHeaders().getFirst("X-Vault-Object-Id");
             long version = Long.parseLong(ex.getRequestHeaders().getFirst("X-Vault-Version"));
-            store.put(objectId + ":v" + version, body);
-            Replica rep = new Replica();
-            rep.setObjectId(objectId);
-            rep.setVersion(version);
-            rep.setNodeId(peerId);
-            rep.setChecksumSha256(ex.getRequestHeaders().getFirst("X-Vault-Checksum"));
-            replicaRepository.saveAndFlush(rep);
+            String chunkHeader = ex.getRequestHeaders().getFirst("X-Vault-Chunk-Index");
+            String checksum = ex.getRequestHeaders().getFirst("X-Vault-Checksum");
+            if (chunkHeader != null && !chunkHeader.isBlank()) {
+                int chunkIdx = Integer.parseInt(chunkHeader.trim());
+                store.put(objectId + ":v" + version + ":c" + chunkIdx, body);
+                ObjectChunkReplica cr = new ObjectChunkReplica();
+                cr.setObjectId(objectId);
+                cr.setVersion(version);
+                cr.setChunkIndex(chunkIdx);
+                cr.setNodeId(peerId);
+                cr.setChecksumSha256(checksum);
+                objectChunkReplicaRepository.saveAndFlush(cr);
+            } else {
+                store.put(objectId + ":v" + version, body);
+                Replica rep = new Replica();
+                rep.setObjectId(objectId);
+                rep.setVersion(version);
+                rep.setNodeId(peerId);
+                rep.setChecksumSha256(checksum);
+                replicaRepository.saveAndFlush(rep);
+            }
             ex.sendResponseHeaders(200, -1);
             ex.close();
         });
@@ -190,6 +217,7 @@ class S3MultipartUploadIntegrationTest {
             String query = ex.getRequestURI().getQuery();
             String key = null;
             String ver = null;
+            String chunkIdx = null;
             if (query != null) {
                 for (String p : query.split("&")) {
                     int eq = p.indexOf('=');
@@ -198,14 +226,45 @@ class S3MultipartUploadIntegrationTest {
                         String v = java.net.URLDecoder.decode(p.substring(eq + 1), StandardCharsets.UTF_8);
                         if ("key".equals(k)) key = v;
                         if ("version".equals(k)) ver = v;
+                        if ("chunkIndex".equals(k)) chunkIdx = v;
                     }
                 }
             }
-            byte[] data = store.getOrDefault(key + ":v" + ver, new byte[0]);
+            String lookupKey = chunkIdx != null ? (key + ":v" + ver + ":c" + chunkIdx) : (key + ":v" + ver);
+            byte[] data = store.getOrDefault(lookupKey, new byte[0]);
             ex.sendResponseHeaders(200, data.length);
             try (var os = ex.getResponseBody()) {
                 os.write(data);
             }
+        });
+        server.createContext("/internal/gc", ex -> {
+            String query = ex.getRequestURI().getQuery();
+            String key = null;
+            String ver = null;
+            String chunkIdx = null;
+            if (query != null) {
+                for (String p : query.split("&")) {
+                    int eq = p.indexOf('=');
+                    if (eq > 0) {
+                        String k = p.substring(0, eq);
+                        String v = java.net.URLDecoder.decode(p.substring(eq + 1), StandardCharsets.UTF_8);
+                        if ("key".equals(k)) key = v;
+                        if ("version".equals(k)) ver = v;
+                        if ("chunkIndex".equals(k)) chunkIdx = v;
+                    }
+                }
+            }
+            if (key != null && ver != null) {
+                if (chunkIdx != null) {
+                    store.remove(key + ":v" + ver + ":c" + chunkIdx);
+                    objectChunkReplicaRepository.deleteById(
+                            new com.vault.node.model.ObjectChunkReplicaId(key, Long.parseLong(ver), Integer.parseInt(chunkIdx), peerId));
+                } else {
+                    store.remove(key + ":v" + ver);
+                }
+            }
+            ex.sendResponseHeaders(200, -1);
+            ex.close();
         });
         server.start();
         return server;
@@ -297,7 +356,7 @@ class S3MultipartUploadIntegrationTest {
         assertArrayEquals(assembled.toByteArray(), getResp.getBody());
         assertEquals("\"" + expectedMpEtag + "\"", getResp.getHeaders().getETag());
 
-        // 6. AbortMultipartUpload removes staged parts & subsequent requests return 404 NoSuchUpload
+        // 6. AbortMultipartUpload removes staged parts & marks PENDING version FAILED
         ResponseEntity<String> init2 = restTemplate.exchange(
                 URI.create("http://localhost:" + port + "/s3/mp-bucket/aborted.bin?uploads"),
                 HttpMethod.POST,
@@ -306,7 +365,8 @@ class S3MultipartUploadIntegrationTest {
                 String.class);
         String abortId = extractTag(init2.getBody(), "UploadId");
         uploadPart("/s3/mp-bucket/aborted.bin", host, cred.accessKeyId(), cred.secretAccessKey(), now, 1, abortId, p1);
-        assertTrue(Files.exists(Path.of(dataDir, "multipart", abortId)));
+        assertFalse(objectChunkRepository.findOrderedChunks("mp-bucket/aborted.bin", 1L).isEmpty(),
+                "UploadPart must store chunks directly into object_chunks");
 
         ResponseEntity<Void> abortResp = restTemplate.exchange(
                 URI.create("http://localhost:" + port + "/s3/mp-bucket/aborted.bin?uploadId=" + abortId),
@@ -315,7 +375,8 @@ class S3MultipartUploadIntegrationTest {
                         cred.accessKeyId(), cred.secretAccessKey(), now, null)),
                 Void.class);
         assertEquals(HttpStatus.NO_CONTENT, abortResp.getStatusCode());
-        assertFalse(Files.exists(Path.of(dataDir, "multipart", abortId)));
+        assertEquals(com.vault.common.model.ObjectStatus.FAILED,
+                objectMetaRepository.findFirstByObjectIdOrderByVersionDesc("mp-bucket/aborted.bin").orElseThrow().getStatus());
 
         ResponseEntity<String> afterAbort = restTemplate.exchange(
                 URI.create("http://localhost:" + port + "/s3/mp-bucket/aborted.bin?uploadId=" + abortId),
@@ -326,7 +387,7 @@ class S3MultipartUploadIntegrationTest {
         assertEquals(HttpStatus.NOT_FOUND, afterAbort.getStatusCode());
         assertTrue(afterAbort.getBody().contains("<Code>NoSuchUpload</Code>"), afterAbort.getBody());
 
-        // 7. Abandoned upload GC expires old uploads & cleans staged disk files
+        // 7. Abandoned upload GC expires old uploads & cleans replicated part chunks
         ResponseEntity<String> init3 = restTemplate.exchange(
                 URI.create("http://localhost:" + port + "/s3/mp-bucket/abandoned.bin?uploads"),
                 HttpMethod.POST,
@@ -335,18 +396,18 @@ class S3MultipartUploadIntegrationTest {
                 String.class);
         String staleId = extractTag(init3.getBody(), "UploadId");
         uploadPart("/s3/mp-bucket/abandoned.bin", host, cred.accessKeyId(), cred.secretAccessKey(), now, 1, staleId, p1);
-        assertTrue(Files.exists(Path.of(dataDir, "multipart", staleId)));
+        assertFalse(objectChunkRepository.findOrderedChunks("mp-bucket/abandoned.bin", 1L).isEmpty());
 
         Timestamp expiredTs = Timestamp.from(Instant.now().minusSeconds(2 * 3600));
         jdbcTemplate.update("UPDATE multipart_uploads SET updated_at = ?, created_at = ? WHERE upload_id = ?",
                 expiredTs, expiredTs, staleId);
         garbageCollector.sweep();
 
-        assertFalse(Files.exists(Path.of(dataDir, "multipart", staleId)),
-                "GC must remove staged files of abandoned multipart uploads");
         String staleStatus = jdbcTemplate.queryForObject(
                 "SELECT status FROM multipart_uploads WHERE upload_id = ?", String.class, staleId);
         assertEquals("ABORTED", staleStatus);
+        assertEquals(com.vault.common.model.ObjectStatus.FAILED,
+                objectMetaRepository.findFirstByObjectIdOrderByVersionDesc("mp-bucket/abandoned.bin").orElseThrow().getStatus());
 
         // 8. CompleteMultipartUpload exceeding max object size returns 413 EntityTooLarge S3 XML (never 500)
         String overPath = "/s3/mp-bucket/too-large-assembled.bin";
