@@ -81,13 +81,16 @@ public class InternalS3ForwardController {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(Map.of("error", "Target node is no longer leader"));
         }
-        Path tempFile = null;
         try {
             validator.validateOrThrow(objectId);
-            tempFile = uploadSpooler.spoolStreamBounded(request.getInputStream(), "vault-s3-fwd-");
-            final Path spooled = tempFile;
+            MessageDigest md5Digest = MessageDigest.getInstance("MD5");
+            java.security.DigestInputStream md5In =
+                    new java.security.DigestInputStream(request.getInputStream(), md5Digest);
             WriteResult result = ObjectService.withWriteMetadata(
-                    contentType, etag, () -> objectService.put(objectId, spooled, DurabilityTier.STANDARD));
+                    contentType,
+                    etag,
+                    () -> java.util.HexFormat.of().formatHex(md5Digest.digest()),
+                    () -> objectService.putStreaming(objectId, md5In, DurabilityTier.STANDARD, contentType, etag));
             return ResponseEntity.ok(Map.of(
                     "objectId", objectId,
                     "sha256", result.getChecksumSha256(),
@@ -105,12 +108,6 @@ public class InternalS3ForwardController {
         } catch (Exception e) {
             log.error("Forwarded S3 PUT failed for {}", objectId, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
-        } finally {
-            if (tempFile != null) {
-                try {
-                    Files.deleteIfExists(tempFile);
-                } catch (Exception ignored) {}
-            }
         }
     }
 
@@ -163,8 +160,8 @@ public class InternalS3ForwardController {
             @RequestHeader("X-Vault-Object-Id") String objectId,
             @RequestHeader("X-Vault-S3-Upload-Id") String uploadId,
             @RequestHeader("X-Vault-S3-Part-Number") int partNumber,
-            @RequestHeader("X-Vault-S3-Etag") String md5Hex,
-            @RequestHeader("X-Vault-S3-Sha256") String sha256Hex,
+            @RequestHeader(value = "X-Vault-S3-Etag", required = false) String md5Hex,
+            @RequestHeader(value = "X-Vault-S3-Sha256", required = false) String sha256Hex,
             HttpServletRequest request) {
         if (!isAuthorized(secret)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
@@ -172,22 +169,16 @@ public class InternalS3ForwardController {
         if (!nodeState.isLeader()) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", "Target node is no longer leader"));
         }
-        Path tempFile = null;
         try {
-            tempFile = uploadSpooler.spoolStreamBounded(request.getInputStream(), "vault-s3-mp-fwd-");
-            long size = Files.size(tempFile);
-            String etag = s3MultipartService.stagePart(objectId, uploadId, partNumber, tempFile, size, md5Hex, sha256Hex);
+            String etag = s3MultipartService.stagePartStreaming(
+                    objectId, uploadId, partNumber, request.getInputStream(), null);
             return ResponseEntity.ok(Map.of("etag", etag));
         } catch (S3MultipartService.MultipartException e) {
             return ResponseEntity.status(e.status()).body(Map.of("code", e.s3Code(), "error", e.getMessage()));
+        } catch (UploadSpooler.PayloadTooLargeException e) {
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Map.of("code", "EntityTooLarge", "error", e.getMessage()));
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
-        } finally {
-            if (tempFile != null) {
-                try {
-                    Files.deleteIfExists(tempFile);
-                } catch (Exception ignored) {}
-            }
         }
     }
 

@@ -398,6 +398,10 @@ public class MetadataIntegrityService {
             writeBoxedLong(dos, meta.getTerm());
             writeString(dos, meta.getStatus() != null ? meta.getStatus().name() : null);
             writeTimestamp(dos, meta.getCreatedAt());
+            if (meta.getChunkSize() != null || meta.getChunkCount() != null) {
+                writeBoxedLong(dos, meta.getChunkSize());
+                writeBoxedInteger(dos, meta.getChunkCount());
+            }
             dos.flush();
             return baos.toByteArray();
         } catch (IOException e) {
@@ -433,6 +437,15 @@ public class MetadataIntegrityService {
         }
         dos.writeByte(1);
         dos.writeLong(value);
+    }
+
+    private static void writeBoxedInteger(DataOutputStream dos, Integer value) throws IOException {
+        if (value == null) {
+            dos.writeByte(0);
+            return;
+        }
+        dos.writeByte(1);
+        dos.writeInt(value);
     }
 
     private static void writeTimestamp(DataOutputStream dos, OffsetDateTime ts) throws IOException {

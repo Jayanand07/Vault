@@ -1,16 +1,20 @@
 package com.vault.node.service;
 
 import com.vault.common.model.DurabilityTier;
+import com.vault.node.election.NodeState;
 import com.vault.node.model.MultipartPart;
 import com.vault.node.model.MultipartPartId;
 import com.vault.node.model.MultipartUpload;
 import com.vault.node.repository.MultipartPartRepository;
 import com.vault.node.repository.MultipartUploadRepository;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -21,14 +25,13 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
+import java.io.PushbackInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -38,21 +41,23 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
- * Manages S3 multipart uploads: staged part files under {@code <data-dir>/multipart/},
- * database state ({@code multipart_uploads}, {@code multipart_parts}), deterministic leader-fenced
- * assembly + replication, composite ETag computation, and abandoned-upload GC cleanup.
+ * Manages S3 multipart uploads: UploadPart replicates each part directly as chunk(s) under
+ * leader fencing and quorum replication, and CompleteMultipartUpload performs a metadata-only
+ * commit into {@code object_chunks} + {@code objects} (zero reassembly copy).
  */
 @Service
 @Slf4j
 public class S3MultipartService {
 
-    private static final int BUFFER_SIZE = 64 * 1024;
     private static final int MAX_PART_NUMBER = 10000;
     private static final Pattern SAFE_UPLOAD_ID = Pattern.compile("^[a-fA-F0-9]{16,64}$");
+
+    public record PartDigestInfo(long decodedSize, String md5Hex, String sha256Hex) {}
 
     public static final class MultipartException extends RuntimeException {
         private final HttpStatus status;
@@ -92,15 +97,24 @@ public class S3MultipartService {
     private final ObjectService objectService;
     private final S3CatalogService catalogService;
     private final UploadSpooler uploadSpooler;
+    private final MetadataService metadataService;
+    private final ReplicationService replicationService;
+    private final NodeState nodeState;
+    private final TransactionTemplate transactionTemplate;
     private final Path multipartRoot;
     private final long abortTtlHours;
 
+    @Autowired
     public S3MultipartService(
             MultipartUploadRepository uploadRepository,
             MultipartPartRepository partRepository,
             ObjectService objectService,
             S3CatalogService catalogService,
             UploadSpooler uploadSpooler,
+            MetadataService metadataService,
+            ReplicationService replicationService,
+            NodeState nodeState,
+            PlatformTransactionManager transactionManager,
             @Value("${vault.node.data-dir}") String dataDir,
             @Value("${vault.s3.multipart.abort-ttl-hours:24}") long abortTtlHours) throws IOException {
         this.uploadRepository = uploadRepository;
@@ -108,31 +122,42 @@ public class S3MultipartService {
         this.objectService = objectService;
         this.catalogService = catalogService;
         this.uploadSpooler = uploadSpooler;
+        this.metadataService = metadataService;
+        this.replicationService = replicationService;
+        this.nodeState = nodeState;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.multipartRoot = Paths.get(dataDir, "multipart").toAbsolutePath().normalize();
         Files.createDirectories(this.multipartRoot);
         this.abortTtlHours = Math.max(1L, abortTtlHours);
     }
 
-    @Transactional
     public String initiateUpload(String bucket, String objectId, String contentType) {
-        String uploadId = UUID.randomUUID().toString().replace("-", "");
-        MultipartUpload entity = new MultipartUpload();
-        entity.setUploadId(uploadId);
-        entity.setObjectId(objectId);
-        entity.setBucket(bucket);
-        entity.setContentType(contentType != null && !contentType.isBlank()
-                ? contentType
-                : "application/octet-stream");
-        entity.setStatus("IN_PROGRESS");
-        OffsetDateTime now = OffsetDateTime.now();
-        entity.setCreatedAt(now);
-        entity.setUpdatedAt(now);
-        uploadRepository.saveAndFlush(entity);
-        catalogService.ensureBucketNamespace(bucket);
-        return uploadId;
+        long term = nodeState.getCurrentTerm();
+        long version = metadataService.claimVersion(
+                objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term,
+                DurabilityTier.STANDARD, uploadSpooler.getChunkSizeBytes(), 0);
+        return transactionTemplate.execute(status -> {
+            String uploadId = UUID.randomUUID().toString().replace("-", "");
+            MultipartUpload entity = new MultipartUpload();
+            entity.setUploadId(uploadId);
+            entity.setObjectId(objectId);
+            entity.setBucket(bucket);
+            entity.setContentType(contentType != null && !contentType.isBlank()
+                    ? contentType
+                    : "application/octet-stream");
+            entity.setStatus("IN_PROGRESS");
+            entity.setVersion(version);
+            entity.setTerm(term);
+            entity.setNextChunkIndex(0);
+            OffsetDateTime now = OffsetDateTime.now();
+            entity.setCreatedAt(now);
+            entity.setUpdatedAt(now);
+            uploadRepository.saveAndFlush(entity);
+            catalogService.ensureBucketNamespace(bucket);
+            return uploadId;
+        });
     }
 
-    @Transactional
     public String stagePart(
             String objectId,
             String uploadId,
@@ -141,36 +166,121 @@ public class S3MultipartService {
             long decodedSize,
             String md5Hex,
             String sha256Hex) throws IOException {
+        try (InputStream is = Files.newInputStream(spooledFile)) {
+            return stagePartStreaming(
+                    objectId, uploadId, partNumber, is, () -> new PartDigestInfo(decodedSize, md5Hex, sha256Hex));
+        }
+    }
+
+    /**
+     * Streams a multipart part in bounded chunks (8 KB read buffer + at most 1 chunk temp file),
+     * replicating each chunk directly under leader lease fencing and quorum W.
+     */
+    public String stagePartStreaming(
+            String objectId,
+            String uploadId,
+            int partNumber,
+            InputStream partInput,
+            Supplier<PartDigestInfo> postEofDigestSupplier) throws IOException {
         if (partNumber < 1 || partNumber > MAX_PART_NUMBER) {
             throw new MultipartException(HttpStatus.BAD_REQUEST, "InvalidArgument",
                     "Part number must be between 1 and " + MAX_PART_NUMBER);
         }
         MultipartUpload upload = requireActiveUpload(uploadId, objectId);
+        if (upload.getVersion() == null) {
+            throw new IllegalStateException("Multipart upload " + uploadId + " is missing claimed object version");
+        }
+        long targetVersion = upload.getVersion();
+        long term = nodeState.getCurrentTerm();
 
-        Path dir = resolveSafeUploadDir(uploadId);
-        Files.createDirectories(dir);
-        Path targetPart = dir.resolve("part-" + partNumber + ".part");
-        Path stagingTmp = dir.resolve("part-" + partNumber + "." + UUID.randomUUID() + ".tmp");
+        byte[] sharedBuffer = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
+        PushbackInputStream pushback = new PushbackInputStream(partInput, 1);
+        MessageDigest partSha256 = newDigest("SHA-256");
+        MessageDigest partMd5 = newDigest("MD5");
+
+        long partTotalBytes = 0L;
+        List<Integer> chunkIndices = new ArrayList<>();
+        UploadSpooler.SpooledChunk currentChunk = null;
         try {
-            Files.copy(spooledFile, stagingTmp, StandardCopyOption.REPLACE_EXISTING);
-            Files.move(stagingTmp, targetPart, StandardCopyOption.REPLACE_EXISTING);
+            while (true) {
+                currentChunk = uploadSpooler.spoolNextChunk(
+                        pushback, sharedBuffer, partTotalBytes, partSha256, "vault-mp-chunk-");
+                partTotalBytes += currentChunk.sizeBytes();
+
+                int chunkIdx = allocateNextChunkIndex(uploadId, objectId);
+                metadataService.recordChunk(
+                        objectId, targetVersion, chunkIdx,
+                        currentChunk.sizeBytes(), currentChunk.sha256Hex(), term, chunkIdx);
+                replicationService.replicateChunk(
+                        objectId, targetVersion, chunkIdx, DurabilityTier.STANDARD,
+                        currentChunk.file(), currentChunk.sha256Hex(), term);
+                chunkIndices.add(chunkIdx);
+
+                boolean hasMore = currentChunk.hasMoreBytes();
+                try {
+                    Files.deleteIfExists(currentChunk.file());
+                } catch (IOException ignored) {}
+                currentChunk = null;
+                if (!hasMore) {
+                    break;
+                }
+            }
         } finally {
-            Files.deleteIfExists(stagingTmp);
+            if (currentChunk != null) {
+                try {
+                    Files.deleteIfExists(currentChunk.file());
+                } catch (IOException ignored) {}
+            }
         }
 
-        MultipartPartId partId = new MultipartPartId(uploadId, partNumber);
-        MultipartPart part = partRepository.findById(partId).orElseGet(MultipartPart::new);
-        part.setUploadId(uploadId);
-        part.setPartNumber(partNumber);
-        part.setSizeBytes(decodedSize);
-        part.setEtag(md5Hex);
-        part.setSha256Hex(sha256Hex);
-        part.setCreatedAt(OffsetDateTime.now());
-        partRepository.saveAndFlush(part);
+        PartDigestInfo info = postEofDigestSupplier != null ? postEofDigestSupplier.get() : null;
+        long finalSize = info != null ? info.decodedSize() : partTotalBytes;
+        String finalMd5 = info != null && info.md5Hex() != null
+                ? info.md5Hex()
+                : HexFormat.of().formatHex(partMd5.digest());
+        String finalSha = info != null && info.sha256Hex() != null
+                ? info.sha256Hex()
+                : HexFormat.of().formatHex(partSha256.digest());
+        String chunkIndicesStr = encodeChunkIndices(chunkIndices);
 
-        upload.setUpdatedAt(OffsetDateTime.now());
-        uploadRepository.saveAndFlush(upload);
-        return md5Hex;
+        transactionTemplate.executeWithoutResult(status -> {
+            MultipartUpload currentUpload = requireActiveUpload(uploadId, objectId);
+            MultipartPartId partId = new MultipartPartId(uploadId, partNumber);
+            MultipartPart part = partRepository.findById(partId).orElseGet(MultipartPart::new);
+            part.setUploadId(uploadId);
+            part.setPartNumber(partNumber);
+            part.setSizeBytes(finalSize);
+            part.setEtag(finalMd5);
+            part.setSha256Hex(finalSha);
+            part.setChunkIndices(chunkIndicesStr);
+            part.setCreatedAt(OffsetDateTime.now());
+            partRepository.saveAndFlush(part);
+
+            currentUpload.setUpdatedAt(OffsetDateTime.now());
+            uploadRepository.saveAndFlush(currentUpload);
+        });
+        return finalMd5;
+    }
+
+    private int allocateNextChunkIndex(String uploadId, String objectId) {
+        Integer allocated = transactionTemplate.execute(status -> {
+            MultipartUpload locked = uploadRepository.findByUploadIdForUpdate(uploadId)
+                    .orElseThrow(() -> new MultipartException(
+                            HttpStatus.NOT_FOUND, "NoSuchUpload", "The specified upload does not exist."));
+            if (!locked.getObjectId().equals(objectId) || !"IN_PROGRESS".equals(locked.getStatus())) {
+                throw new MultipartException(
+                        HttpStatus.NOT_FOUND, "NoSuchUpload", "The specified upload does not exist.");
+            }
+            int idx = locked.getNextChunkIndex() != null ? locked.getNextChunkIndex() : 0;
+            locked.setNextChunkIndex(idx + 1);
+            locked.setUpdatedAt(OffsetDateTime.now());
+            uploadRepository.saveAndFlush(locked);
+            return idx;
+        });
+        if (allocated == null) {
+            throw new IllegalStateException("Failed to allocate chunk index for upload " + uploadId);
+        }
+        return allocated;
     }
 
     @Transactional(readOnly = true)
@@ -188,7 +298,11 @@ public class S3MultipartService {
         return new ListPartsResultView(bucket, key, uploadId, marker, nextMarker, clampedMax, truncated, page);
     }
 
-    // Note: Intentionally NOT @Transactional so claimVersion commits PENDING metadata before async peer replication.
+    /**
+     * Metadata-only commit: orders the selected parts' already-replicated chunks, computes the
+     * composite S3 multipart ETag ({@code <md5-of-md5s>-<N>}), and transitions {@code objects} from
+     * {@code PENDING} to {@code ACTIVE} with ZERO reassembly copy.
+     */
     public CompletedMultipartResult completeUpload(
             String bucket, String key, String objectId, String uploadId, byte[] xmlBody) throws Exception {
         MultipartUpload upload = requireActiveUpload(uploadId, objectId);
@@ -206,6 +320,7 @@ public class S3MultipartService {
 
         int prevNum = 0;
         List<MultipartPart> orderedParts = new ArrayList<>(requested.size());
+        List<Integer> orderedChunkIndices = new ArrayList<>();
         long assembledTotalSize = 0L;
         for (CompletedPartSpec spec : requested) {
             if (spec.partNumber() <= prevNum) {
@@ -229,54 +344,50 @@ public class S3MultipartService {
                         "Assembled multipart object exceeds maximum allowed size of "
                                 + uploadSpooler.getMaxObjectSizeBytes() + " bytes.");
             }
+            List<Integer> partChunks = decodeChunkIndices(staged.getChunkIndices());
+            if (partChunks.isEmpty()) {
+                throw new MultipartException(HttpStatus.BAD_REQUEST, "InvalidPart",
+                        "Staged chunk metadata missing for part " + spec.partNumber());
+            }
+            orderedChunkIndices.addAll(partChunks);
             orderedParts.add(staged);
         }
 
-        Path uploadDir = resolveSafeUploadDir(uploadId);
-        Path assembledFile = Files.createTempFile("vault-s3-mp-assembled-", ".tmp");
-        try {
-            ByteArrayOutputStream concatPartMd5s = new ByteArrayOutputStream(orderedParts.size() * 16);
-            byte[] buf = new byte[BUFFER_SIZE];
-
-            try (OutputStream out = Files.newOutputStream(
-                    assembledFile, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-                for (MultipartPart part : orderedParts) {
-                    Path partFile = uploadDir.resolve("part-" + part.getPartNumber() + ".part");
-                    if (!Files.isRegularFile(partFile)) {
-                        throw new MultipartException(HttpStatus.BAD_REQUEST, "InvalidPart",
-                                "Staged data missing for part " + part.getPartNumber());
-                    }
-                    try (InputStream in = Files.newInputStream(partFile)) {
-                        int read;
-                        while ((read = in.read(buf)) != -1) {
-                            out.write(buf, 0, read);
-                        }
-                    }
-                    concatPartMd5s.writeBytes(HexFormat.of().parseHex(part.getEtag()));
-                }
-                out.flush();
-            }
-
-            String compositeMd5 = HexFormat.of().formatHex(
-                    MessageDigest.getInstance("MD5").digest(concatPartMd5s.toByteArray()));
-            String multipartEtag = compositeMd5 + "-" + orderedParts.size();
-
-            ObjectService.withWriteMetadata(
-                    upload.getContentType(),
-                    multipartEtag,
-                    () -> objectService.put(objectId, assembledFile, DurabilityTier.STANDARD));
-
-            upload.setStatus("COMPLETED");
-            upload.setUpdatedAt(OffsetDateTime.now());
-            uploadRepository.saveAndFlush(upload);
-            partRepository.deleteByUploadId(uploadId);
-            deleteDirectoryQuietly(uploadDir);
-            catalogService.ensureBucketNamespace(bucket);
-
-            return new CompletedMultipartResult(bucket, key, multipartEtag);
-        } finally {
-            Files.deleteIfExists(assembledFile);
+        ByteArrayOutputStream concatPartMd5s = new ByteArrayOutputStream(orderedParts.size() * 16);
+        MessageDigest wholeShaDigest = newDigest("SHA-256");
+        for (MultipartPart part : orderedParts) {
+            concatPartMd5s.writeBytes(HexFormat.of().parseHex(part.getEtag()));
+            wholeShaDigest.update(part.getSha256Hex().getBytes(StandardCharsets.US_ASCII));
         }
+
+        String compositeMd5 = HexFormat.of().formatHex(
+                MessageDigest.getInstance("MD5").digest(concatPartMd5s.toByteArray()));
+        String multipartEtag = compositeMd5 + "-" + orderedParts.size();
+        String manifestSha256 = HexFormat.of().formatHex(wholeShaDigest.digest());
+
+        long term = nodeState.getCurrentTerm();
+        metadataService.commitMultipartChunkedVersion(
+                objectId,
+                upload.getVersion(),
+                orderedChunkIndices,
+                assembledTotalSize,
+                manifestSha256,
+                uploadSpooler.getChunkSizeBytes(),
+                upload.getContentType(),
+                multipartEtag,
+                term);
+
+        transactionTemplate.executeWithoutResult(status -> {
+            MultipartUpload current = requireActiveUpload(uploadId, objectId);
+            current.setStatus("COMPLETED");
+            current.setUpdatedAt(OffsetDateTime.now());
+            uploadRepository.saveAndFlush(current);
+            partRepository.deleteByUploadId(uploadId);
+            catalogService.ensureBucketNamespace(bucket);
+        });
+        deleteDirectoryQuietly(resolveSafeUploadDir(uploadId));
+
+        return new CompletedMultipartResult(bucket, key, multipartEtag);
     }
 
     @Transactional
@@ -286,12 +397,15 @@ public class S3MultipartService {
         upload.setUpdatedAt(OffsetDateTime.now());
         uploadRepository.saveAndFlush(upload);
         partRepository.deleteByUploadId(uploadId);
+        if (upload.getVersion() != null) {
+            metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+        }
         deleteDirectoryQuietly(resolveSafeUploadDir(uploadId));
     }
 
     /**
-     * Marks abandoned IN_PROGRESS multipart uploads as ABORTED and removes staged local files.
-     * Invoked on the leader during {@link GarbageCollector#sweep()}.
+     * Marks abandoned IN_PROGRESS multipart uploads as ABORTED and marks their PENDING object version
+     * FAILED so {@link GarbageCollector} sweeps all replicated part chunks.
      */
     @Transactional
     public int cleanupAbandonedUploads() {
@@ -304,15 +418,50 @@ public class S3MultipartService {
                 upload.setUpdatedAt(OffsetDateTime.now());
                 uploadRepository.saveAndFlush(upload);
                 partRepository.deleteByUploadId(upload.getUploadId());
+                if (upload.getVersion() != null) {
+                    metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+                }
                 deleteDirectoryQuietly(resolveSafeUploadDir(upload.getUploadId()));
                 cleaned++;
-                log.info("GC: Aborted and cleaned expired multipart upload {} for {}",
-                        upload.getUploadId(), upload.getObjectId());
+                log.info("GC: Aborted expired multipart upload {} (v{}) for {}",
+                        upload.getUploadId(), upload.getVersion(), upload.getObjectId());
             } catch (Exception e) {
                 log.error("GC: Failed to clean expired multipart upload {}: {}", upload.getUploadId(), e.getMessage());
             }
         }
         return cleaned;
+    }
+
+    private static MessageDigest newDigest(String algorithm) {
+        try {
+            return MessageDigest.getInstance(algorithm);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(algorithm + " unavailable", e);
+        }
+    }
+
+    private static String encodeChunkIndices(List<Integer> indices) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < indices.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(indices.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static List<Integer> decodeChunkIndices(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        String[] parts = raw.split(",");
+        List<Integer> out = new ArrayList<>(parts.length);
+        for (String p : parts) {
+            String t = p.trim();
+            if (!t.isEmpty()) {
+                out.add(Integer.parseInt(t));
+            }
+        }
+        return out;
     }
 
     private MultipartUpload requireActiveUpload(String uploadId, String objectId) {

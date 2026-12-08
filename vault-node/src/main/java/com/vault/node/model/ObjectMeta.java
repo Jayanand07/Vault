@@ -46,11 +46,21 @@ public class ObjectMeta implements Persistable<ObjectMetaId> {
     @Column(name = "etag", length = 128)
     private String etag;
 
+    @Column(name = "chunk_size")
+    private Long chunkSize;
+
+    @Column(name = "chunk_count")
+    private Integer chunkCount;
+
     @Column(name = "metadata_hmac", length = 64)
     private String metadataHmac;
 
     @Column(name = "metadata_hmac_key_id", length = 64)
     private String metadataHmacKeyId;
+
+    public boolean isChunked() {
+        return chunkCount != null && chunkCount >= 1 && chunkSize != null;
+    }
 
     @Transient
     private boolean newRecord = false;

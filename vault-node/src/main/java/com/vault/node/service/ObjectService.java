@@ -7,17 +7,21 @@ import com.vault.common.exception.StaleLeaderException;
 import com.vault.common.model.DurabilityTier;
 import com.vault.common.util.ChecksumUtil;
 import com.vault.node.election.NodeState;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 
-import java.nio.file.Path;
-import java.nio.file.Files;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.PushbackInputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.function.Supplier;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class ObjectService {
 
@@ -25,10 +29,35 @@ public class ObjectService {
     private final ReplicationService replicationService;
     private final NodeState nodeState;
     private final GarbageCollector garbageCollector;
+    private final UploadSpooler uploadSpooler;
+
+    public ObjectService(
+            MetadataService metadataService,
+            ReplicationService replicationService,
+            NodeState nodeState,
+            GarbageCollector garbageCollector) {
+        this(metadataService, replicationService, nodeState, garbageCollector, null);
+    }
+
+    @Autowired
+    public ObjectService(
+            MetadataService metadataService,
+            ReplicationService replicationService,
+            NodeState nodeState,
+            GarbageCollector garbageCollector,
+            UploadSpooler uploadSpooler) {
+        this.metadataService = metadataService;
+        this.replicationService = replicationService;
+        this.nodeState = nodeState;
+        this.garbageCollector = garbageCollector;
+        this.uploadSpooler = uploadSpooler != null
+                ? uploadSpooler
+                : new UploadSpooler(5368709120L, UploadSpooler.DEFAULT_CHUNK_SIZE_BYTES);
+    }
 
     private final com.google.common.util.concurrent.Striped<java.util.concurrent.locks.Lock> objectLocks = com.google.common.util.concurrent.Striped.lock(256);
 
-    public record S3WriteMetadata(String contentType, String etag) {}
+    public record S3WriteMetadata(String contentType, String etag, Supplier<String> etagSupplier) {}
 
     private static final ThreadLocal<S3WriteMetadata> PENDING_WRITE_META = new ThreadLocal<>();
 
@@ -38,19 +67,48 @@ public class ObjectService {
     }
 
     public static <T> T withWriteMetadata(String contentType, String etag, WriteCallable<T> action) throws Exception {
-        PENDING_WRITE_META.set(new S3WriteMetadata(contentType, etag));
+        return withWriteMetadata(contentType, etag, null, action);
+    }
+
+    public static <T> T withWriteMetadata(
+            String contentType, String etag, Supplier<String> etagSupplier, WriteCallable<T> action) throws Exception {
+        S3WriteMetadata prev = PENDING_WRITE_META.get();
+        String effContentType = (contentType != null && !contentType.isBlank())
+                ? contentType
+                : (prev != null ? prev.contentType() : null);
+        String effEtag = (etag != null && !etag.isBlank())
+                ? etag
+                : (prev != null ? prev.etag() : null);
+        Supplier<String> effSupplier = etagSupplier != null
+                ? etagSupplier
+                : (prev != null ? prev.etagSupplier() : null);
+        PENDING_WRITE_META.set(new S3WriteMetadata(effContentType, effEtag, effSupplier));
         try {
             return action.call();
         } finally {
-            PENDING_WRITE_META.remove();
+            if (prev != null) {
+                PENDING_WRITE_META.set(prev);
+            } else {
+                PENDING_WRITE_META.remove();
+            }
         }
     }
 
     public WriteResult put(String objectId, Path tempFile, DurabilityTier tier) throws IOException {
         S3WriteMetadata metaCtx = PENDING_WRITE_META.get();
+        String resolvedEtag = resolveWriteEtag(
+                metaCtx != null ? metaCtx.etag() : null,
+                metaCtx != null ? metaCtx.etagSupplier() : null);
         return put(objectId, tempFile, tier,
                 metaCtx != null ? metaCtx.contentType() : null,
-                metaCtx != null ? metaCtx.etag() : null);
+                resolvedEtag);
+    }
+
+    private static String resolveWriteEtag(String explicitEtag, Supplier<String> etagSupplier) {
+        if (explicitEtag != null && !explicitEtag.isBlank()) {
+            return explicitEtag;
+        }
+        return etagSupplier != null ? etagSupplier.get() : null;
     }
 
     public WriteResult put(
@@ -156,6 +214,167 @@ public class ObjectService {
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Streams an arbitrarily large input stream into fixed chunks (bounded by an 8 KB read buffer
+     * plus at most one in-flight chunk temp file), replicating each chunk with quorum under the
+     * leader lease fence and committing ACTIVE only once all chunks succeed.
+     */
+    public WriteResult putStreaming(
+            String objectId,
+            InputStream rawInput,
+            DurabilityTier tier,
+            String contentType,
+            String etag) throws IOException {
+        MessageDigest wholeDigest = newSha256();
+        byte[] sharedBuffer = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
+        PushbackInputStream pushback = new PushbackInputStream(rawInput, 1);
+        UploadSpooler.SpooledChunk firstChunk =
+                uploadSpooler.spoolNextChunk(pushback, sharedBuffer, 0L, wholeDigest, "vault-chunk-");
+        try {
+            if (!firstChunk.hasMoreBytes()) {
+                return put(objectId, firstChunk.file(), tier, contentType, etag);
+            }
+            return putMultiChunkFromFirstChunk(
+                    objectId, firstChunk, pushback, sharedBuffer, wholeDigest, tier, contentType, etag);
+        } finally {
+            try {
+                Files.deleteIfExists(firstChunk.file());
+            } catch (IOException ignored) {}
+        }
+    }
+
+    /**
+     * Continues a multi-chunk streaming write given the already-spooled {@code firstChunk},
+     * owning cleanup of {@code firstChunk.file()} and every subsequent in-flight chunk spool file.
+     */
+    public WriteResult putMultiChunkFromFirstChunk(
+            String objectId,
+            UploadSpooler.SpooledChunk firstChunk,
+            PushbackInputStream remainingInput,
+            byte[] sharedBuffer,
+            MessageDigest wholeDigest,
+            DurabilityTier tier,
+            String contentType,
+            String etag) throws IOException {
+        java.util.concurrent.locks.Lock lock = objectLocks.get(objectId);
+        lock.lock();
+        UploadSpooler.SpooledChunk currentChunk = firstChunk;
+        long totalBytes = firstChunk.sizeBytes();
+        long term = nodeState.getCurrentTerm();
+        long chunkSize = uploadSpooler.getChunkSizeBytes();
+        long version = claimVersionWithRetry(
+                objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term, tier, chunkSize, 0);
+        try {
+            int chunkIndex = 0;
+            while (true) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IllegalStateException("Upload aborted due to lost lease or interruption");
+                }
+                metadataService.recordChunk(
+                        objectId, version, chunkIndex,
+                        currentChunk.sizeBytes(), currentChunk.sha256Hex(), term, chunkIndex);
+                replicationService.replicateChunk(
+                        objectId, version, chunkIndex, tier,
+                        currentChunk.file(), currentChunk.sha256Hex(), term);
+
+                boolean hasMore = currentChunk.hasMoreBytes();
+                try {
+                    Files.deleteIfExists(currentChunk.file());
+                } catch (IOException ignored) {}
+                currentChunk = null;
+
+                chunkIndex++;
+                if (!hasMore) {
+                    break;
+                }
+                currentChunk = uploadSpooler.spoolNextChunk(
+                        remainingInput, sharedBuffer, totalBytes, wholeDigest, "vault-chunk-");
+                totalBytes += currentChunk.sizeBytes();
+            }
+
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("Upload aborted before commit due to lost lease or interruption");
+            }
+
+            S3WriteMetadata metaCtx = PENDING_WRITE_META.get();
+            String effectiveEtag = resolveWriteEtag(etag, metaCtx != null ? metaCtx.etagSupplier() : null);
+            String effectiveContentType = (contentType != null && !contentType.isBlank())
+                    ? contentType
+                    : (metaCtx != null ? metaCtx.contentType() : null);
+
+            String wholeSha256 = toHex(wholeDigest.digest());
+            metadataService.commitChunkedVersion(
+                    objectId, version, totalBytes, wholeSha256, chunkSize, chunkIndex, effectiveContentType, effectiveEtag);
+            return new WriteResult(wholeSha256, totalBytes);
+        } catch (Exception e) {
+            boolean wasInterrupted = Thread.interrupted();
+            try {
+                metadataService.rollbackVersion(objectId, version);
+            } catch (Exception rollbackEx) {
+                log.warn("Failed to rollback chunked version {} v{}", objectId, version, rollbackEx);
+            } finally {
+                if (wasInterrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (e instanceof InsufficientQuorumException iq) {
+                throw iq;
+            }
+            if (e instanceof StaleLeaderException sl) {
+                throw sl;
+            }
+            if (e instanceof UploadSpooler.PayloadTooLargeException ptl) {
+                throw ptl;
+            }
+            if (e instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException("Chunked replication failed for " + objectId, e);
+        } finally {
+            if (currentChunk != null) {
+                try {
+                    Files.deleteIfExists(currentChunk.file());
+                } catch (IOException ignored) {}
+            }
+            lock.unlock();
+        }
+    }
+
+    private long claimVersionWithRetry(
+            String objectId, long size, String checksum, long term, DurabilityTier tier,
+            Long chunkSize, Integer chunkCount) {
+        int maxAttempts = 3;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                return metadataService.claimVersion(objectId, size, checksum, term, tier, chunkSize, chunkCount);
+            } catch (StaleLeaderException sl) {
+                throw sl;
+            } catch (DataAccessException e) {
+                if (attempt == maxAttempts) {
+                    throw e;
+                }
+                log.warn("Version claim collision/serialization retry ({}/{}) for {}", attempt, maxAttempts, objectId);
+            }
+        }
+        throw new IllegalStateException("Unreachable");
+    }
+
+    private static MessageDigest newSha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private static String toHex(byte[] digest) {
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
     }
 
     private long claimVersionWithRetry(String objectId, long size, String checksum, long term, DurabilityTier tier) {

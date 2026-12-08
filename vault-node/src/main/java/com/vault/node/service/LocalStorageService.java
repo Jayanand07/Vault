@@ -72,14 +72,25 @@ public class LocalStorageService {
     private record StagedWrite(Path tempPath, String checksum, long sizeBytes) {}
 
     public WriteResult store(String objectId, long version, InputStream data) throws IOException, NoSuchAlgorithmException {
+        return storeInternal(objectId, version, null, getFilePath(objectId, version), data);
+    }
+
+    public WriteResult storeChunk(String objectId, long version, int chunkIndex, InputStream data)
+            throws IOException, NoSuchAlgorithmException {
+        return storeInternal(objectId, version, chunkIndex, getChunkFilePath(objectId, version, chunkIndex), data);
+    }
+
+    private WriteResult storeInternal(
+            String objectId, long version, Integer chunkIndex, Path finalPath, InputStream data)
+            throws IOException, NoSuchAlgorithmException {
+        String label = formatLabel(objectId, version, chunkIndex);
         StagedWrite staged = writeToTempAndHash(objectId, version, data);
-        Path finalPath = getFilePath(objectId, version);
         Files.createDirectories(finalPath.getParent());
 
         java.util.concurrent.locks.Lock lock = publishLocks.get(finalPath.toString());
         lock.lock();
         try {
-            return publishImmutableLocked(staged, finalPath, objectId, version);
+            return publishImmutableLocked(staged, finalPath, label, version);
         } finally {
             lock.unlock();
             cleanupTempQuietly(staged.tempPath());
@@ -94,20 +105,38 @@ public class LocalStorageService {
      */
     public WriteResult replaceCorrupt(String objectId, long version, String expectedChecksum, InputStream data)
             throws IOException, NoSuchAlgorithmException {
+        return replaceCorruptInternal(
+                objectId, version, null, getFilePath(objectId, version), expectedChecksum, data);
+    }
+
+    public WriteResult replaceCorruptChunk(
+            String objectId, long version, int chunkIndex, String expectedChecksum, InputStream data)
+            throws IOException, NoSuchAlgorithmException {
+        return replaceCorruptInternal(
+                objectId, version, chunkIndex, getChunkFilePath(objectId, version, chunkIndex), expectedChecksum, data);
+    }
+
+    private WriteResult replaceCorruptInternal(
+            String objectId,
+            long version,
+            Integer chunkIndex,
+            Path finalPath,
+            String expectedChecksum,
+            InputStream data) throws IOException, NoSuchAlgorithmException {
         if (expectedChecksum == null || expectedChecksum.isBlank()) {
             throw new IllegalArgumentException("expectedChecksum must be provided for replaceCorrupt");
         }
+        String label = formatLabel(objectId, version, chunkIndex);
 
         StagedWrite staged = writeToTempAndHash(objectId, version, data);
         if (!expectedChecksum.equals(staged.checksum())) {
             cleanupTempQuietly(staged.tempPath());
-            log.error("Refusing replaceCorrupt for {} v{}: stream sha256={} != expected={}",
-                    objectId, version, staged.checksum(), expectedChecksum);
+            log.error("Refusing replaceCorrupt for {}: stream sha256={} != expected={}",
+                    label, staged.checksum(), expectedChecksum);
             throw new CorruptReplicaException(
-                    "Replacement stream checksum mismatch for " + objectId + " v" + version);
+                    "Replacement stream checksum mismatch for " + label);
         }
 
-        Path finalPath = getFilePath(objectId, version);
         Files.createDirectories(finalPath.getParent());
         Files.createDirectories(quarantineDir);
 
@@ -118,28 +147,33 @@ public class LocalStorageService {
                 String existingChecksum = ChecksumUtil.sha256File(finalPath);
                 if (expectedChecksum.equals(existingChecksum)) {
                     long existingSize = Files.size(finalPath);
-                    log.debug("Local replica {} v{} is already healthy ({}); skipping quarantine/replace",
-                            objectId, version, expectedChecksum);
+                    log.debug("Local replica {} is already healthy ({}); skipping quarantine/replace",
+                            label, expectedChecksum);
                     return new WriteResult(existingChecksum, existingSize);
                 }
 
                 String keyHash = ObjectKey.keyHash(objectId);
+                String chunkSuffix = chunkIndex != null ? ".c" + chunkIndex : "";
                 Path quarantinedPath = quarantineDir.resolve(
-                        keyHash + ".v" + version + "." + UUID.randomUUID() + ".corrupt");
+                        keyHash + ".v" + version + chunkSuffix + "." + UUID.randomUUID() + ".corrupt");
                 try {
                     Files.move(finalPath, quarantinedPath, StandardCopyOption.ATOMIC_MOVE);
                 } catch (AtomicMoveNotSupportedException e) {
                     Files.move(finalPath, quarantinedPath);
                 }
-                log.warn("Quarantined corrupt local replica for {} (v{}): bad sha256={}, expected={}, quarantine={}",
-                        objectId, version, existingChecksum, expectedChecksum, quarantinedPath.getFileName());
+                log.warn("Quarantined corrupt local replica for {}: bad sha256={}, expected={}, quarantine={}",
+                        label, existingChecksum, expectedChecksum, quarantinedPath.getFileName());
             }
 
-            return publishImmutableLocked(staged, finalPath, objectId, version);
+            return publishImmutableLocked(staged, finalPath, label, version);
         } finally {
             lock.unlock();
             cleanupTempQuietly(staged.tempPath());
         }
+    }
+
+    private static String formatLabel(String objectId, long version, Integer chunkIndex) {
+        return chunkIndex == null ? (objectId + " v" + version) : (objectId + " v" + version + " c" + chunkIndex);
     }
 
     private StagedWrite writeToTempAndHash(String objectId, long version, InputStream data)
@@ -234,6 +268,13 @@ public class LocalStorageService {
                 .resolve(keyHash + ".v" + version + ".dat");
     }
 
+    public Path getChunkFilePath(String objectId, long version, int chunkIndex) {
+        String keyHash = ObjectKey.keyHash(objectId);
+        return objectsDir.resolve(keyHash.substring(0, 2))
+                .resolve(keyHash.substring(2, 4))
+                .resolve(ObjectKey.chunkFileName(objectId, version, chunkIndex));
+    }
+
     public Path getFilePath(String objectId, long version, String checksum) {
         return getFilePath(objectId, version);
     }
@@ -244,6 +285,14 @@ public class LocalStorageService {
 
     public InputStream read(String objectId, long version, String checksum) throws IOException {
         Path path = getFilePath(objectId, version, checksum);
+        if (!Files.exists(path)) {
+            return null;
+        }
+        return Files.newInputStream(path);
+    }
+
+    public InputStream readChunk(String objectId, long version, int chunkIndex) throws IOException {
+        Path path = getChunkFilePath(objectId, version, chunkIndex);
         if (!Files.exists(path)) {
             return null;
         }
@@ -279,7 +328,31 @@ public class LocalStorageService {
             long version,
             String expectedChecksum,
             long expectedSizeBytes) throws IOException, NoSuchAlgorithmException {
-        Path path = getFilePath(objectId, version);
+        return openVerifiedPath(
+                formatLabel(objectId, version, null),
+                getFilePath(objectId, version),
+                expectedChecksum,
+                expectedSizeBytes);
+    }
+
+    public InputStream openVerifiedChunkStream(
+            String objectId,
+            long version,
+            int chunkIndex,
+            String expectedChecksum,
+            long expectedSizeBytes) throws IOException, NoSuchAlgorithmException {
+        return openVerifiedPath(
+                formatLabel(objectId, version, chunkIndex),
+                getChunkFilePath(objectId, version, chunkIndex),
+                expectedChecksum,
+                expectedSizeBytes);
+    }
+
+    private InputStream openVerifiedPath(
+            String label,
+            Path path,
+            String expectedChecksum,
+            long expectedSizeBytes) throws IOException, NoSuchAlgorithmException {
         if (!Files.exists(path)) {
             return null;
         }
@@ -288,8 +361,8 @@ public class LocalStorageService {
         try {
             long actualSize = channel.size();
             if (expectedSizeBytes >= 0 && actualSize != expectedSizeBytes) {
-                log.error("SIZE MISMATCH on read! Object {} v{}. Expected: {}, Actual: {}",
-                        objectId, version, expectedSizeBytes, actualSize);
+                log.error("SIZE MISMATCH on read! {}. Expected: {}, Actual: {}",
+                        label, expectedSizeBytes, actualSize);
                 throw new CorruptReplicaException("CORRUPT_FILE");
             }
 
@@ -308,8 +381,8 @@ public class LocalStorageService {
             String actualChecksum = sb.toString();
 
             if (!actualChecksum.equals(expectedChecksum)) {
-                log.error("CORRUPTION DETECTED before serving! Object {} v{}. Expected: {}, Actual: {}",
-                        objectId, version, expectedChecksum, actualChecksum);
+                log.error("CORRUPTION DETECTED before serving! {}. Expected: {}, Actual: {}",
+                        label, expectedChecksum, actualChecksum);
                 throw new CorruptReplicaException("CORRUPT_FILE");
             }
 
@@ -367,13 +440,36 @@ public class LocalStorageService {
      */
     public void deleteVersionFiles(String objectId, long version) {
         try {
-            Files.deleteIfExists(getFilePath(objectId, version));
+            Path singleFile = getFilePath(objectId, version);
+            Files.deleteIfExists(singleFile);
+            Path shardDir = singleFile.getParent();
+            String chunkPrefix = ObjectKey.keyHash(objectId) + ".v" + version + ".c";
+            if (shardDir != null && Files.isDirectory(shardDir)) {
+                try (java.util.stream.Stream<Path> files = Files.list(shardDir)) {
+                    for (Path p : files.filter(Files::isRegularFile).toList()) {
+                        String name = p.getFileName().toString();
+                        if (name.startsWith(chunkPrefix) && name.endsWith(".dat")) {
+                            Files.deleteIfExists(p);
+                        }
+                    }
+                }
+            }
             Files.deleteIfExists(tombstonesDir.resolve(ObjectKey.tombstoneFileName(objectId, version)));
             log.info("Deleted local version files for {} (v{})", objectId, version);
         } catch (IOException e) {
             log.error("Failed to delete local version files for {} v{}", objectId, version, e);
             throw new java.io.UncheckedIOException(
                     "Failed to delete local version files for " + objectId + " v" + version, e);
+        }
+    }
+
+    public void deleteChunkFile(String objectId, long version, int chunkIndex) {
+        try {
+            Files.deleteIfExists(getChunkFilePath(objectId, version, chunkIndex));
+        } catch (IOException e) {
+            log.error("Failed to delete local chunk file for {} v{} c{}", objectId, version, chunkIndex, e);
+            throw new java.io.UncheckedIOException(
+                    "Failed to delete local chunk file for " + objectId + " v" + version + " c" + chunkIndex, e);
         }
     }
 

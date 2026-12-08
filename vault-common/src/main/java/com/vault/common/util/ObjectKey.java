@@ -28,6 +28,13 @@ public final class ObjectKey {
     }
 
     /**
+     * Returns the collision-free chunk filename {@code <keySha256>.v<version>.c<chunkIndex>.dat}.
+     */
+    public static String chunkFileName(String objectId, long version, int chunkIndex) {
+        return keyHash(objectId) + ".v" + version + ".c" + chunkIndex + ".dat";
+    }
+
+    /**
      * Returns the two-level directory shard {@code <h[0..2)>/<h[2..4)>}.
      */
     public static String shardSubdirectory(String keyHash) {
@@ -40,6 +47,14 @@ public final class ObjectKey {
     public static String relativeStoragePath(String objectId, long version) {
         String hash = keyHash(objectId);
         return "objects/" + shardSubdirectory(hash) + "/" + hash + ".v" + version + ".dat";
+    }
+
+    /**
+     * Returns the relative chunk path beneath the node's data directory.
+     */
+    public static String relativeChunkPath(String objectId, long version, int chunkIndex) {
+        String hash = keyHash(objectId);
+        return "objects/" + shardSubdirectory(hash) + "/" + chunkFileName(objectId, version, chunkIndex);
     }
 
     /**

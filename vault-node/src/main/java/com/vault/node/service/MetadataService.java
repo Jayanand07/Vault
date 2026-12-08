@@ -3,31 +3,87 @@ package com.vault.node.service;
 import com.vault.common.exception.StaleLeaderException;
 import com.vault.common.model.DurabilityTier;
 import com.vault.common.model.ObjectStatus;
+import com.vault.common.model.ReplicaStatus;
+import com.vault.node.model.ObjectChunk;
+import com.vault.node.model.ObjectChunkId;
+import com.vault.node.model.ObjectChunkReplica;
 import com.vault.node.model.ObjectMeta;
 import com.vault.node.model.ObjectMetaId;
+import com.vault.node.model.Replica;
+import com.vault.node.model.ReplicaId;
 import com.vault.node.repository.ElectionRepository;
+import com.vault.node.repository.ObjectChunkReplicaRepository;
+import com.vault.node.repository.ObjectChunkRepository;
 import com.vault.node.repository.ObjectMetaRepository;
+import com.vault.node.repository.ReplicaRepository;
 import com.vault.node.security.MetadataIntegrityService;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.OffsetDateTime;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
 @Service
-@RequiredArgsConstructor
 public class MetadataService {
+
+    public static final String PENDING_STREAM_CHECKSUM =
+            "0000000000000000000000000000000000000000000000000000000000000000";
 
     private final ObjectMetaRepository objectMetaRepository;
     private final ElectionRepository electionRepository;
     private final NodeRegistryService nodeRegistryService;
     private final MetadataIntegrityService metadataIntegrityService;
+    private final ObjectChunkRepository objectChunkRepository;
+    private final ObjectChunkReplicaRepository objectChunkReplicaRepository;
+    private final ReplicaRepository replicaRepository;
+
+    public MetadataService(
+            ObjectMetaRepository objectMetaRepository,
+            ElectionRepository electionRepository,
+            NodeRegistryService nodeRegistryService,
+            MetadataIntegrityService metadataIntegrityService) {
+        this(objectMetaRepository, electionRepository, nodeRegistryService, metadataIntegrityService,
+                null, null, null);
+    }
+
+    @Autowired
+    public MetadataService(
+            ObjectMetaRepository objectMetaRepository,
+            ElectionRepository electionRepository,
+            NodeRegistryService nodeRegistryService,
+            MetadataIntegrityService metadataIntegrityService,
+            ObjectChunkRepository objectChunkRepository,
+            ObjectChunkReplicaRepository objectChunkReplicaRepository,
+            ReplicaRepository replicaRepository) {
+        this.objectMetaRepository = objectMetaRepository;
+        this.electionRepository = electionRepository;
+        this.nodeRegistryService = nodeRegistryService;
+        this.metadataIntegrityService = metadataIntegrityService;
+        this.objectChunkRepository = objectChunkRepository;
+        this.objectChunkReplicaRepository = objectChunkReplicaRepository;
+        this.replicaRepository = replicaRepository;
+    }
 
     @Transactional(isolation = Isolation.SERIALIZABLE)
     public long claimVersion(String objectId, long size, String checksum, long term, DurabilityTier tier) {
+        return claimVersion(objectId, size, checksum, term, tier, null, null);
+    }
+
+    @Transactional(isolation = Isolation.SERIALIZABLE)
+    public long claimVersion(
+            String objectId,
+            long size,
+            String checksum,
+            long term,
+            DurabilityTier tier,
+            Long chunkSize,
+            Integer chunkCount) {
         UUID selfId = nodeRegistryService.getSelfNodeId();
         if (!electionRepository.verifyAndFenceLeaderLease(selfId, term)) {
             throw new StaleLeaderException(
@@ -47,6 +103,8 @@ public class MetadataService {
         meta.setChecksumSha256(checksum);
         meta.setTerm(term);
         meta.setDurabilityTier(tier);
+        meta.setChunkSize(chunkSize);
+        meta.setChunkCount(chunkCount);
         meta.setStatus(ObjectStatus.PENDING);
         meta.normalizeCreatedAt();
         metadataIntegrityService.sign(meta);
@@ -56,6 +114,213 @@ public class MetadataService {
         objectMetaRepository.flush();
 
         return newVersion;
+    }
+
+    /**
+     * Records a chunk row under leader lease + term fencing BEFORE replicating the chunk to peers,
+     * so peers validating `/internal/replicate` against `object_chunks` always find an authoritative row.
+     */
+    @Transactional
+    public void recordChunk(
+            String objectId,
+            long version,
+            int chunkIndex,
+            long sizeBytes,
+            String sha256,
+            long expectedTerm,
+            Integer chunkOrder) {
+        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version))
+                .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
+        metadataIntegrityService.verifyOrThrow(meta);
+        if (meta.getStatus() != ObjectStatus.PENDING) {
+            throw new IllegalStateException("ObjectMeta " + objectId + " v" + version + " is not PENDING");
+        }
+        UUID selfId = nodeRegistryService.getSelfNodeId();
+        if (!electionRepository.verifyAndFenceLeaderLease(selfId, expectedTerm)) {
+            throw new StaleLeaderException(
+                    "Node " + selfId + " does not hold an active leader lease for term " + expectedTerm);
+        }
+        if (!Long.valueOf(expectedTerm).equals(meta.getTerm())) {
+            // Adopt new leader term strictly while still PENDING and fenced under current active lease.
+            meta.setTerm(expectedTerm);
+            metadataIntegrityService.sign(meta);
+            objectMetaRepository.saveAndFlush(meta);
+        }
+
+        ObjectChunkId chunkId = new ObjectChunkId(objectId, version, chunkIndex);
+        ObjectChunk chunk = objectChunkRepository.findById(chunkId).orElseGet(() -> {
+            ObjectChunk c = new ObjectChunk();
+            c.setObjectId(objectId);
+            c.setVersion(version);
+            c.setChunkIndex(chunkIndex);
+            c.markNew();
+            return c;
+        });
+        chunk.setSizeBytes(sizeBytes);
+        chunk.setSha256(sha256);
+        chunk.setChunkOrder(chunkOrder != null ? chunkOrder : chunkIndex);
+        objectChunkRepository.saveAndFlush(chunk);
+    }
+
+    @Transactional
+    public void commitChunkedVersion(
+            String objectId,
+            long version,
+            long totalSizeBytes,
+            String wholeChecksumSha256,
+            long chunkSize,
+            int chunkCount,
+            String contentType,
+            String etag) {
+        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version))
+                .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
+        metadataIntegrityService.verifyOrThrow(meta);
+        if (meta.getStatus() != ObjectStatus.PENDING) {
+            throw new IllegalStateException(
+                    "Cannot transition " + objectId + " v" + version + " from " + meta.getStatus() + " to ACTIVE");
+        }
+        UUID selfId = nodeRegistryService.getSelfNodeId();
+        if (!electionRepository.verifyAndFenceLeaderLease(selfId, meta.getTerm())) {
+            throw new StaleLeaderException(
+                    "Stale leader or expired lease when committing chunked " + objectId + " v" + version
+                            + " for term " + meta.getTerm());
+        }
+        meta.setSizeBytes(totalSizeBytes);
+        meta.setChecksumSha256(wholeChecksumSha256);
+        meta.setChunkSize(chunkSize);
+        meta.setChunkCount(chunkCount);
+        if (contentType != null && !contentType.isBlank()) {
+            meta.setContentType(contentType);
+        }
+        if (etag != null && !etag.isBlank()) {
+            meta.setEtag(etag);
+        }
+        meta.setStatus(ObjectStatus.ACTIVE);
+        metadataIntegrityService.sign(meta);
+        objectMetaRepository.saveAndFlush(meta);
+
+        // Materialize version-level replica health summary for nodes that received all chunks cleanly
+        materializeWholeReplicaHealth(objectId, version, wholeChecksumSha256, chunkCount);
+    }
+
+    /**
+     * Metadata-only commit for S3 CompleteMultipartUpload: assigns deterministic {@code chunkOrder}
+     * across already-replicated part chunks, prunes any unselected retry chunks, and transitions
+     * the version from PENDING to ACTIVE under leader lease and term fencing with ZERO byte copy.
+     */
+    @Transactional
+    public List<Integer> commitMultipartChunkedVersion(
+            String objectId,
+            long version,
+            List<Integer> orderedChunkIndices,
+            long totalSizeBytes,
+            String wholeChecksumSha256,
+            long chunkSize,
+            String contentType,
+            String etag,
+            long expectedTerm) {
+        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version))
+                .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
+        metadataIntegrityService.verifyOrThrow(meta);
+        if (meta.getStatus() != ObjectStatus.PENDING) {
+            throw new IllegalStateException(
+                    "Cannot transition " + objectId + " v" + version + " from " + meta.getStatus() + " to ACTIVE");
+        }
+        UUID selfId = nodeRegistryService.getSelfNodeId();
+        if (!electionRepository.verifyAndFenceLeaderLease(selfId, expectedTerm)) {
+            throw new StaleLeaderException(
+                    "Stale leader or expired lease when committing multipart " + objectId + " v" + version
+                            + " for term " + expectedTerm);
+        }
+        meta.setTerm(expectedTerm);
+
+        List<ObjectChunk> allChunks = objectChunkRepository.findOrderedChunks(objectId, version);
+        Map<Integer, ObjectChunk> byIdx = new HashMap<>(allChunks.size());
+        for (ObjectChunk c : allChunks) {
+            byIdx.put(c.getChunkIndex(), c);
+        }
+
+        List<Integer> unusedChunkIndices = new java.util.ArrayList<>();
+        java.util.Set<Integer> selectedSet = new java.util.HashSet<>(orderedChunkIndices);
+        for (ObjectChunk existing : allChunks) {
+            if (!selectedSet.contains(existing.getChunkIndex())) {
+                unusedChunkIndices.add(existing.getChunkIndex());
+            }
+        }
+
+        for (int order = 0; order < orderedChunkIndices.size(); order++) {
+            int chunkIndex = orderedChunkIndices.get(order);
+            ObjectChunk chunk = byIdx.get(chunkIndex);
+            if (chunk == null) {
+                throw new IllegalStateException(
+                        "Missing object_chunks row for " + objectId + " v" + version + " c" + chunkIndex);
+            }
+            chunk.setChunkOrder(order);
+            objectChunkRepository.save(chunk);
+        }
+        objectChunkRepository.flush();
+
+        if (!unusedChunkIndices.isEmpty()) {
+            objectChunkRepository.deleteByObjectIdAndVersionAndChunkIndexNotIn(
+                    objectId, version, orderedChunkIndices);
+            objectChunkRepository.flush();
+        }
+
+        meta.setSizeBytes(totalSizeBytes);
+        meta.setChecksumSha256(wholeChecksumSha256);
+        meta.setChunkSize(chunkSize);
+        meta.setChunkCount(orderedChunkIndices.size());
+        if (contentType != null && !contentType.isBlank()) {
+            meta.setContentType(contentType);
+        }
+        if (etag != null && !etag.isBlank()) {
+            meta.setEtag(etag);
+        }
+        meta.setStatus(ObjectStatus.ACTIVE);
+        metadataIntegrityService.sign(meta);
+        objectMetaRepository.saveAndFlush(meta);
+
+        materializeWholeReplicaHealth(objectId, version, wholeChecksumSha256, orderedChunkIndices.size());
+        return unusedChunkIndices;
+    }
+
+    private void materializeWholeReplicaHealth(
+            String objectId, long version, String wholeChecksumSha256, int chunkCount) {
+        if (objectChunkReplicaRepository != null && replicaRepository != null) {
+            List<ObjectChunkReplica> chunkReplicas =
+                    objectChunkReplicaRepository.findByObjectIdAndVersion(objectId, version);
+            Map<UUID, Integer> healthyPerNode = new HashMap<>();
+            for (ObjectChunkReplica cr : chunkReplicas) {
+                if (cr.getStatus() == ReplicaStatus.HEALTHY) {
+                    healthyPerNode.merge(cr.getNodeId(), 1, Integer::sum);
+                }
+            }
+            for (Map.Entry<UUID, Integer> entry : healthyPerNode.entrySet()) {
+                if (entry.getValue() >= chunkCount) {
+                    UUID nodeId = entry.getKey();
+                    Replica r = replicaRepository.findById(new ReplicaId(objectId, version, nodeId))
+                            .orElseGet(() -> {
+                                Replica nr = new Replica();
+                                nr.setObjectId(objectId);
+                                nr.setVersion(version);
+                                nr.setNodeId(nodeId);
+                                return nr;
+                            });
+                    r.setChecksumSha256(wholeChecksumSha256);
+                    r.setStatus(ReplicaStatus.HEALTHY);
+                    r.setVerifiedAt(OffsetDateTime.now());
+                    replicaRepository.save(r);
+                }
+            }
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public List<ObjectChunk> findOrderedChunks(String objectId, long version) {
+        if (objectChunkRepository == null) {
+            return List.of();
+        }
+        return objectChunkRepository.findOrderedChunks(objectId, version);
     }
 
     @Transactional

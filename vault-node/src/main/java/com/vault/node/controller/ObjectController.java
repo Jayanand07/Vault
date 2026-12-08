@@ -5,19 +5,19 @@ import com.vault.common.model.DurabilityTier;
 import com.vault.common.util.ChecksumUtil;
 import com.vault.node.election.NodeState;
 import com.vault.node.model.Node;
+import com.vault.node.model.ObjectChunk;
 import com.vault.node.model.ObjectMeta;
 import com.vault.node.placement.ConsistentHashRing;
+import com.vault.node.repository.ObjectChunkReplicaRepository;
 import com.vault.node.security.ApiKeyFilter;
 import com.vault.node.security.MetadataIntegrityException;
 import com.vault.node.security.ObjectIdValidator;
 import com.vault.node.service.*;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-
-import java.nio.file.Files;
-import java.nio.file.Path;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -26,8 +26,14 @@ import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.util.UriComponentsBuilder;
 
 import java.io.InputStream;
+import java.io.PushbackInputStream;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
@@ -36,7 +42,6 @@ import java.util.concurrent.TimeUnit;
 
 @RestController
 @RequestMapping("/api/v1/objects")
-@RequiredArgsConstructor
 @Slf4j
 public class ObjectController {
 
@@ -56,9 +61,96 @@ public class ObjectController {
     private final CorruptionGenealogyTracker corruptionGenealogyTracker;
     private final com.vault.node.metrics.VaultMetrics vaultMetrics;
     private final com.vault.node.repository.ReplicaRepository replicaRepository;
+    private final ObjectChunkReplicaRepository objectChunkReplicaRepository;
 
     @org.springframework.beans.factory.annotation.Value("${vault.cluster.node-secret}")
     private String nodeSecret;
+
+    public ObjectController(
+            LocalStorageService localStorageService,
+            MetadataService metadataService,
+            ObjectIdValidator objectIdValidator,
+            IdempotencyService idempotencyService,
+            ObjectService objectService,
+            UploadSpooler uploadSpooler,
+            PeerObjectClient peerObjectClient,
+            NodeState nodeState,
+            ConsistentHashRing ring,
+            WebClient internalWebClient,
+            ReadRepairService readRepairService,
+            NodeRegistryService nodeRegistryService,
+            AdaptiveConsistencyEngine adaptiveConsistencyEngine,
+            CorruptionGenealogyTracker corruptionGenealogyTracker,
+            com.vault.node.metrics.VaultMetrics vaultMetrics,
+            com.vault.node.repository.ReplicaRepository replicaRepository) {
+        this(localStorageService, metadataService, objectIdValidator, idempotencyService,
+                objectService, uploadSpooler, peerObjectClient, nodeState, ring, internalWebClient,
+                readRepairService, nodeRegistryService, adaptiveConsistencyEngine,
+                corruptionGenealogyTracker, vaultMetrics, replicaRepository, (ObjectChunkReplicaRepository) null);
+    }
+
+    public ObjectController(
+            LocalStorageService localStorageService,
+            MetadataService metadataService,
+            ObjectIdValidator objectIdValidator,
+            IdempotencyService idempotencyService,
+            ObjectService objectService,
+            UploadSpooler uploadSpooler,
+            PeerObjectClient peerObjectClient,
+            NodeState nodeState,
+            ConsistentHashRing ring,
+            WebClient internalWebClient,
+            ReadRepairService readRepairService,
+            NodeRegistryService nodeRegistryService,
+            AdaptiveConsistencyEngine adaptiveConsistencyEngine,
+            CorruptionGenealogyTracker corruptionGenealogyTracker,
+            com.vault.node.metrics.VaultMetrics vaultMetrics,
+            com.vault.node.repository.ReplicaRepository replicaRepository,
+            ObjectChunkReplicaRepository objectChunkReplicaRepository) {
+        this.localStorageService = localStorageService;
+        this.metadataService = metadataService;
+        this.objectIdValidator = objectIdValidator;
+        this.idempotencyService = idempotencyService;
+        this.objectService = objectService;
+        this.uploadSpooler = uploadSpooler;
+        this.peerObjectClient = peerObjectClient;
+        this.nodeState = nodeState;
+        this.ring = ring;
+        this.internalWebClient = internalWebClient;
+        this.readRepairService = readRepairService;
+        this.nodeRegistryService = nodeRegistryService;
+        this.adaptiveConsistencyEngine = adaptiveConsistencyEngine;
+        this.corruptionGenealogyTracker = corruptionGenealogyTracker;
+        this.vaultMetrics = vaultMetrics;
+        this.replicaRepository = replicaRepository;
+        this.objectChunkReplicaRepository = objectChunkReplicaRepository;
+    }
+
+    @Autowired
+    public ObjectController(
+            LocalStorageService localStorageService,
+            MetadataService metadataService,
+            ObjectIdValidator objectIdValidator,
+            IdempotencyService idempotencyService,
+            ObjectService objectService,
+            UploadSpooler uploadSpooler,
+            PeerObjectClient peerObjectClient,
+            NodeState nodeState,
+            ConsistentHashRing ring,
+            WebClient internalWebClient,
+            ReadRepairService readRepairService,
+            NodeRegistryService nodeRegistryService,
+            AdaptiveConsistencyEngine adaptiveConsistencyEngine,
+            CorruptionGenealogyTracker corruptionGenealogyTracker,
+            com.vault.node.metrics.VaultMetrics vaultMetrics,
+            com.vault.node.repository.ReplicaRepository replicaRepository,
+            ObjectProvider<ObjectChunkReplicaRepository> objectChunkReplicaRepositoryProvider) {
+        this(localStorageService, metadataService, objectIdValidator, idempotencyService,
+                objectService, uploadSpooler, peerObjectClient, nodeState, ring, internalWebClient,
+                readRepairService, nodeRegistryService, adaptiveConsistencyEngine,
+                corruptionGenealogyTracker, vaultMetrics, replicaRepository,
+                objectChunkReplicaRepositoryProvider != null ? objectChunkReplicaRepositoryProvider.getIfAvailable() : null);
+    }
 
     private String normalizePathKey(String objectPath) {
         if (objectPath == null) return "";
@@ -89,14 +181,19 @@ public class ObjectController {
             DurabilityTier tier,
             HttpServletRequest request) {
 
-        Path tempFile = null;
         try {
             objectIdValidator.validateOrThrow(objectId);
-            tempFile = uploadSpooler.spoolBounded(request, "vault-native-upload-", true);
+            if (!nodeState.isLeader()) {
+                return nonLeaderWriteResponse(objectId);
+            }
+            uploadSpooler.validateRawUploadHeaders(request, true);
             String apiKeyId = (String) request.getAttribute(ApiKeyFilter.REQUEST_API_KEY_ID_ATTR);
             String canonicalTarget = request.getRequestURI()
                     + (request.getQueryString() != null ? "?" + request.getQueryString() : "");
-            return putObject(objectId, idempotencyKey, tier, tempFile, apiKeyId, request.getMethod(), canonicalTarget);
+            return putObjectStreaming(
+                    objectId, idempotencyKey, tier,
+                    request.getInputStream(), request.getContentLengthLong(),
+                    apiKeyId, request.getMethod(), canonicalTarget, null, null);
         } catch (IllegalArgumentException e) {
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
         } catch (UploadSpooler.UnsupportedUploadMediaTypeException e) {
@@ -106,11 +203,152 @@ public class ObjectController {
         } catch (Exception e) {
             log.error("Failed to spool upload", e);
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to process upload");
+        }
+    }
+
+    private ResponseEntity<?> nonLeaderWriteResponse(String objectId) {
+        String leaderAddr = nodeState.getLeaderAddress();
+        if (leaderAddr == null) {
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "No leader - retry later");
+        }
+        URI redirectUri = UriComponentsBuilder.fromHttpUrl("http://" + leaderAddr + "/api/v1/objects")
+                .queryParam("key", objectId)
+                .build()
+                .encode()
+                .toUri();
+        return ResponseEntity.status(HttpStatus.TEMPORARY_REDIRECT)
+                .location(redirectUri)
+                .header("X-Vault-Leader-Address", leaderAddr)
+                .build();
+    }
+
+    /**
+     * Streams an incoming payload in fixed chunks using ONE 8 KB buffer and at most ONE in-flight chunk spool file.
+     * Objects fitting inside a single chunk reuse the single-file storage path; larger payloads split cleanly
+     * into quorum-replicated chunks under leader lease and term fencing.
+     */
+    public ResponseEntity<?> putObjectStreaming(
+            String objectId,
+            String idempotencyKey,
+            DurabilityTier tier,
+            InputStream rawInput,
+            long declaredLength,
+            String apiKeyId,
+            String httpMethod,
+            String requestPath,
+            String contentType,
+            String etag) {
+
+        boolean idempotencyClaimed = false;
+        String claimedScopedKey = null;
+        String claimedOwnerToken = null;
+        UploadSpooler.SpooledChunk firstChunk = null;
+        try {
+            objectIdValidator.validateOrThrow(objectId);
+            if (!nodeState.isLeader()) {
+                return nonLeaderWriteResponse(objectId);
+            }
+
+            MessageDigest wholeDigest = MessageDigest.getInstance("SHA-256");
+            byte[] sharedBuffer = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
+            PushbackInputStream pushback = new PushbackInputStream(rawInput, 1);
+            firstChunk = uploadSpooler.spoolNextChunk(pushback, sharedBuffer, 0L, wholeDigest, "vault-upload-");
+
+            if (!firstChunk.hasMoreBytes()) {
+                return putObject(objectId, idempotencyKey, tier, firstChunk.file(),
+                        apiKeyId, httpMethod, requestPath, contentType, etag);
+            }
+
+            boolean hasIdempotencyKey = (idempotencyKey != null && !idempotencyKey.isBlank());
+            String streamKeyPrefix = hasIdempotencyKey
+                    ? ("chunked-v1:" + firstChunk.sha256Hex() + ":" + declaredLength)
+                    : "";
+            IdempotencyService.ClaimResult claim = idempotencyService.claimOrReplay(
+                    idempotencyKey, apiKeyId, httpMethod, requestPath, streamKeyPrefix, nodeState.getCurrentTerm());
+            if (claim == null) {
+                claim = IdempotencyService.ClaimResult.claimed();
+            }
+            if (claim.status() == IdempotencyService.ClaimStatus.REPLAY) {
+                int cachedStatus = claim.responseCode() != null ? claim.responseCode() : HttpStatus.CREATED.value();
+                return ResponseEntity.status(cachedStatus)
+                        .header("X-Idempotency-Replayed", "true")
+                        .body(idempotencyService.deserializePayload(claim.responsePayload()));
+            }
+            if (claim.status() == IdempotencyService.ClaimStatus.FINGERPRINT_MISMATCH) {
+                return com.vault.node.security.ErrorResponses.entity(
+                        HttpStatus.UNPROCESSABLE_ENTITY,
+                        "IDEMPOTENCY_CONFLICT",
+                        "Idempotency key reused with a different request fingerprint");
+            }
+            if (claim.status() == IdempotencyService.ClaimStatus.IN_PROGRESS) {
+                return com.vault.node.security.ErrorResponses.entity(
+                        HttpStatus.CONFLICT, "CONFLICT", "Request already in progress");
+            }
+
+            idempotencyClaimed = hasIdempotencyKey && claim.scopedKey() != null;
+            claimedScopedKey = claim.scopedKey();
+            claimedOwnerToken = claim.ownerToken();
+
+            if (claim.supersededReclaim() && hasIdempotencyKey) {
+                ObjectMeta existingActive = metadataService.findLatestActive(objectId);
+                if (existingActive != null && existingActive.isChunked()
+                        && (claim.priorTerm() <= 0 || existingActive.getTerm() >= claim.priorTerm())) {
+                    List<ObjectChunk> existingChunks = metadataService.findOrderedChunks(objectId, existingActive.getVersion());
+                    if (!existingChunks.isEmpty()
+                            && existingChunks.get(0).getSha256().equalsIgnoreCase(firstChunk.sha256Hex())
+                            && existingChunks.get(0).getSizeBytes() == firstChunk.sizeBytes()) {
+                        long streamTotal = firstChunk.sizeBytes();
+                        int read;
+                        while ((read = pushback.read(sharedBuffer)) != -1) {
+                            streamTotal += read;
+                            if (streamTotal > uploadSpooler.getMaxObjectSizeBytes()) {
+                                throw new UploadSpooler.PayloadTooLargeException(
+                                        "Upload stream exceeds maximum allowed object size of "
+                                                + uploadSpooler.getMaxObjectSizeBytes() + " bytes.");
+                            }
+                            wholeDigest.update(sharedBuffer, 0, read);
+                        }
+                        String fullSha = hexDigest(wholeDigest);
+                        if (existingActive.getChecksumSha256().equalsIgnoreCase(fullSha)
+                                && existingActive.getSizeBytes() != null
+                                && existingActive.getSizeBytes() == streamTotal) {
+                            var replayPayload = Map.of(
+                                    "objectId", objectId,
+                                    "checksum", existingActive.getChecksumSha256(),
+                                    "size", existingActive.getSizeBytes()
+                            );
+                            if (idempotencyClaimed) {
+                                idempotencyService.completeKey(
+                                        claimedScopedKey, claimedOwnerToken, HttpStatus.CREATED.value(), replayPayload);
+                            }
+                            return ResponseEntity.status(HttpStatus.CREATED)
+                                    .header("X-Idempotency-Replayed", "true")
+                                    .body(replayPayload);
+                        }
+                        if (idempotencyClaimed) {
+                            idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
+                        }
+                        return com.vault.node.security.ErrorResponses.entity(
+                                HttpStatus.UNPROCESSABLE_ENTITY,
+                                "IDEMPOTENCY_CONFLICT",
+                                "Idempotency key reused with a different request fingerprint");
+                    }
+                }
+            }
+
+            final UploadSpooler.SpooledChunk chunk0 = firstChunk;
+            return executeWriteWithIdempotencyLease(
+                    objectId, tier, idempotencyClaimed, claimedScopedKey, claimedOwnerToken,
+                    () -> objectService.putMultiChunkFromFirstChunk(
+                            objectId, chunk0, pushback, sharedBuffer, wholeDigest, tier, contentType, etag));
+        } catch (Exception e) {
+            return mapWriteException(e, objectId, idempotencyClaimed, claimedScopedKey, claimedOwnerToken);
         } finally {
-            if (tempFile != null) {
+            if (firstChunk != null) {
                 try {
-                    Files.deleteIfExists(tempFile);
-                } catch (Exception ignore) {}
+                    Files.deleteIfExists(firstChunk.file());
+                } catch (Exception ignored) {}
             }
         }
     }
@@ -222,114 +460,140 @@ public class ObjectController {
                 }
             }
 
-            // Phase 7: Compute consistency mode
-            com.vault.common.model.ConsistencyMode mode = adaptiveConsistencyEngine.determineConsistency(tier);
+            return executeWriteWithIdempotencyLease(
+                    objectId, tier, idempotencyClaimed, claimedScopedKey, claimedOwnerToken,
+                    () -> (contentType == null && etag == null)
+                            ? objectService.put(objectId, tempFile, tier)
+                            : ObjectService.withWriteMetadata(contentType, etag,
+                                    () -> objectService.put(objectId, tempFile, tier)));
 
-            // Process write via ObjectService while keeping the idempotency lease refreshed
-            WriteResult result;
-            final Thread uploadThread = Thread.currentThread();
-            final java.util.concurrent.atomic.AtomicBoolean leaseRefreshFailed =
-                    new java.util.concurrent.atomic.AtomicBoolean(false);
-            ScheduledExecutorService leaseRefresher = null;
-            if (idempotencyClaimed && claimedOwnerToken != null) {
-                long intervalMs = Math.max(50L, idempotencyService.getLeaseMs() / 3);
-                final String scoped = claimedScopedKey;
-                final String token = claimedOwnerToken;
-                leaseRefresher = Executors.newSingleThreadScheduledExecutor(r -> {
-                    Thread t = new Thread(r, "vault-idempotency-lease");
-                    t.setDaemon(true);
-                    return t;
-                });
-                leaseRefresher.scheduleAtFixedRate(
-                        () -> {
-                            try {
-                                boolean refreshed = idempotencyService.refreshLease(scoped, token);
-                                if (!refreshed && leaseRefreshFailed.compareAndSet(false, true)) {
-                                    log.warn("Idempotency lease refresh returned false for {}; aborting upload", scoped);
-                                    uploadThread.interrupt();
-                                }
-                            } catch (Exception ex) {
-                                if (leaseRefreshFailed.compareAndSet(false, true)) {
-                                    log.warn("Failed to refresh idempotency lease for {}; aborting upload", scoped, ex);
-                                    uploadThread.interrupt();
-                                }
+        } catch (Exception e) {
+            return mapWriteException(e, objectId, idempotencyClaimed, claimedScopedKey, claimedOwnerToken);
+        }
+    }
+
+    private ResponseEntity<?> executeWriteWithIdempotencyLease(
+            String objectId,
+            DurabilityTier tier,
+            boolean idempotencyClaimed,
+            String claimedScopedKey,
+            String claimedOwnerToken,
+            ObjectService.WriteCallable<WriteResult> writeAction) throws Exception {
+        com.vault.common.model.ConsistencyMode mode = adaptiveConsistencyEngine.determineConsistency(tier);
+
+        WriteResult result;
+        final Thread uploadThread = Thread.currentThread();
+        final java.util.concurrent.atomic.AtomicBoolean leaseRefreshFailed =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        ScheduledExecutorService leaseRefresher = null;
+        if (idempotencyClaimed && claimedOwnerToken != null) {
+            long intervalMs = Math.max(50L, idempotencyService.getLeaseMs() / 3);
+            leaseRefresher = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "vault-idempotency-lease");
+                t.setDaemon(true);
+                return t;
+            });
+            leaseRefresher.scheduleAtFixedRate(
+                    () -> {
+                        try {
+                            boolean refreshed = idempotencyService.refreshLease(claimedScopedKey, claimedOwnerToken);
+                            if (!refreshed && leaseRefreshFailed.compareAndSet(false, true)) {
+                                log.warn("Idempotency lease refresh returned false for {}; aborting upload", claimedScopedKey);
+                                uploadThread.interrupt();
                             }
-                        },
-                        intervalMs,
-                        intervalMs,
-                        TimeUnit.MILLISECONDS);
+                        } catch (Exception ex) {
+                            if (leaseRefreshFailed.compareAndSet(false, true)) {
+                                log.warn("Failed to refresh idempotency lease for {}; aborting upload", claimedScopedKey, ex);
+                                uploadThread.interrupt();
+                            }
+                        }
+                    },
+                    intervalMs,
+                    intervalMs,
+                    TimeUnit.MILLISECONDS);
+        }
+        try {
+            result = writeAction.call();
+            if (leaseRefreshFailed.get()) {
+                throw new IllegalStateException("Upload aborted because idempotency lease refresh failed");
             }
-            try {
-                result = (contentType == null && etag == null)
-                        ? objectService.put(objectId, tempFile, tier)
-                        : ObjectService.withWriteMetadata(contentType, etag,
-                                () -> objectService.put(objectId, tempFile, tier));
-                if (leaseRefreshFailed.get()) {
-                    throw new IllegalStateException("Upload aborted because idempotency lease refresh failed");
-                }
-            } catch (Exception putEx) {
-                if (leaseRefreshFailed.get()) {
-                    Thread.interrupted();
-                    if (idempotencyClaimed) {
-                        idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
-                    }
-                    return com.vault.node.security.ErrorResponses.entity(
-                            HttpStatus.CONFLICT,
-                            "IDEMPOTENCY_LEASE_LOST",
-                            "Idempotency lease refresh failed; upload aborted");
-                }
-                throw putEx;
-            } finally {
-                if (leaseRefresher != null) {
-                    leaseRefresher.shutdownNow();
-                }
+        } catch (Exception putEx) {
+            if (leaseRefreshFailed.get()) {
                 Thread.interrupted();
+                if (idempotencyClaimed) {
+                    idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
+                }
+                return com.vault.node.security.ErrorResponses.entity(
+                        HttpStatus.CONFLICT,
+                        "IDEMPOTENCY_LEASE_LOST",
+                        "Idempotency lease refresh failed; upload aborted");
             }
-
-            var responsePayload = Map.of(
-                    "objectId", objectId,
-                    "checksum", result.getChecksumSha256(),
-                    "size", result.getSizeBytes()
-            );
-
-            if (idempotencyClaimed) {
-                idempotencyService.completeKey(claimedScopedKey, claimedOwnerToken, 201, responsePayload);
+            throw putEx;
+        } finally {
+            if (leaseRefresher != null) {
+                leaseRefresher.shutdownNow();
             }
-            vaultMetrics.incrementWrites();
-            return ResponseEntity.status(HttpStatus.CREATED)
-                    .header("X-Vault-Consistency-Mode", mode.name())
-                    .body(responsePayload);
+            Thread.interrupted();
+        }
 
-        } catch (IllegalArgumentException e) {
-            if (idempotencyClaimed) {
-                idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
-            }
+        var responsePayload = Map.of(
+                "objectId", objectId,
+                "checksum", result.getChecksumSha256(),
+                "size", result.getSizeBytes()
+        );
+
+        if (idempotencyClaimed) {
+            idempotencyService.completeKey(claimedScopedKey, claimedOwnerToken, 201, responsePayload);
+        }
+        vaultMetrics.incrementWrites();
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .header("X-Vault-Consistency-Mode", mode.name())
+                .body(responsePayload);
+    }
+
+    private ResponseEntity<?> mapWriteException(
+            Exception e,
+            String objectId,
+            boolean idempotencyClaimed,
+            String claimedScopedKey,
+            String claimedOwnerToken) {
+        if (idempotencyClaimed) {
+            idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
+        }
+        if (e instanceof IllegalArgumentException) {
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
-        } catch (com.vault.common.exception.StaleLeaderException e) {
-            if (idempotencyClaimed) {
-                idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
-            }
+        }
+        if (e instanceof UploadSpooler.PayloadTooLargeException) {
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", e.getMessage());
+        }
+        if (e instanceof com.vault.common.exception.StaleLeaderException) {
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.CONFLICT, "STALE_LEADER", e.getMessage());
-        } catch (com.vault.common.exception.InsufficientQuorumException e) {
-            if (idempotencyClaimed) {
-                idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
-            }
+        }
+        if (e instanceof com.vault.common.exception.InsufficientQuorumException) {
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.INSUFFICIENT_STORAGE, "INSUFFICIENT_QUORUM", e.getMessage());
-        } catch (MetadataIntegrityException e) {
-            if (idempotencyClaimed) {
-                idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
-            }
+        }
+        if (e instanceof MetadataIntegrityException) {
             log.error("Metadata integrity check failed while storing object {}", objectId);
             return com.vault.node.security.ErrorResponses.entity(
                     HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Metadata integrity verification failed");
-        } catch (Exception e) {
-            log.error("Failed to store object {}", objectId, e);
-            if (idempotencyClaimed) {
-                idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
-            }
-            return com.vault.node.security.ErrorResponses.entity(
-                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to store object");
         }
+        if (e instanceof S3PayloadDecoder.S3PayloadException s3ex) {
+            throw s3ex;
+        }
+        if (e instanceof com.vault.node.security.AwsSigV4Verifier.SigV4Exception sigEx) {
+            throw sigEx;
+        }
+        log.error("Failed to store object {}", objectId, e);
+        return com.vault.node.security.ErrorResponses.entity(
+                HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to store object");
+    }
+
+    private static String hexDigest(MessageDigest md) {
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : md.digest()) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
     }
 
     @GetMapping(params = "key")
@@ -365,6 +629,11 @@ public class ObjectController {
     }
 
     public VerifiedObjectRead resolveVerifiedObject(String objectId) throws Exception {
+        return resolveVerifiedObjectRange(objectId, 0L, -1L);
+    }
+
+    public VerifiedObjectRead resolveVerifiedObjectRange(
+            String objectId, long startOffset, long requestedLength) throws Exception {
         objectIdValidator.validateOrThrow(objectId);
 
         ObjectMeta meta = metadataService.findLatestActive(objectId);
@@ -373,12 +642,184 @@ public class ObjectController {
         }
 
         long expectedVersion = meta.getVersion();
-        String expectedChecksum = meta.getChecksumSha256();
-        long expectedSize = meta.getSizeBytes() != null ? meta.getSizeBytes() : -1L;
         UUID selfId = nodeRegistryService.getSelfNodeId();
-
         com.vault.common.model.ConsistencyMode mode = adaptiveConsistencyEngine.determineConsistency(meta.getDurabilityTier());
         int readQuorum = mode == com.vault.common.model.ConsistencyMode.STRONG ? (meta.getDurabilityTier().getN() / 2) + 1 : 1;
+
+        if (meta.isChunked()) {
+            List<ObjectChunk> chunks = metadataService.findOrderedChunks(objectId, expectedVersion);
+            if (!chunks.isEmpty()) {
+                return resolveVerifiedChunkedObject(meta, chunks, mode, readQuorum, selfId, startOffset, requestedLength);
+            }
+        }
+
+        InputStream stream = resolveVerifiedSingleFile(
+                objectId, expectedVersion, meta.getChecksumSha256(),
+                meta.getSizeBytes() != null ? meta.getSizeBytes() : -1L,
+                meta.getDurabilityTier(), readQuorum, selfId);
+        vaultMetrics.incrementReads();
+        return new VerifiedObjectRead(meta, stream, mode);
+    }
+
+    private VerifiedObjectRead resolveVerifiedChunkedObject(
+            ObjectMeta meta,
+            List<ObjectChunk> chunks,
+            com.vault.common.model.ConsistencyMode mode,
+            int readQuorum,
+            UUID selfId,
+            long startOffset,
+            long requestedLength) throws Exception {
+        long safeStart = Math.max(0L, startOffset);
+        long rangeEndExclusive = requestedLength >= 0 ? safeStart + requestedLength : Long.MAX_VALUE;
+        List<ChunkedObjectInputStream.ChunkSlice> slices = new ArrayList<>();
+        long cursor = 0L;
+        for (ObjectChunk chunk : chunks) {
+            long cSize = chunk.getSizeBytes() != null ? chunk.getSizeBytes() : 0L;
+            long cEnd = cursor + cSize;
+            if (cEnd > safeStart && cursor < rangeEndExclusive) {
+                long sliceStart = Math.max(cursor, safeStart);
+                long sliceEnd = Math.min(cEnd, rangeEndExclusive);
+                long skip = sliceStart - cursor;
+                long len = sliceEnd - sliceStart;
+                if (len > 0) {
+                    slices.add(new ChunkedObjectInputStream.ChunkSlice(chunk, skip, len));
+                }
+            }
+            cursor = cEnd;
+            if (cursor >= rangeEndExclusive) {
+                break;
+            }
+        }
+        if (slices.isEmpty()) {
+            vaultMetrics.incrementReads();
+            return new VerifiedObjectRead(meta, InputStream.nullInputStream(), mode);
+        }
+
+        ChunkedObjectInputStream.ChunkStreamOpener opener = chunk ->
+                openVerifiedChunkWithFallback(meta, chunk, readQuorum, selfId);
+
+        // Verify and open the first slice BEFORE returning 200/206 so missing quorum surfaces cleanly
+        InputStream firstSliceStream = opener.openVerifiedChunk(slices.get(0).chunk());
+        boolean handedOff = false;
+        try {
+            ChunkedObjectInputStream chunkedStream = new ChunkedObjectInputStream(slices, opener, firstSliceStream);
+            vaultMetrics.incrementReads();
+            handedOff = true;
+            return new VerifiedObjectRead(meta, chunkedStream, mode);
+        } finally {
+            if (!handedOff) {
+                try {
+                    firstSliceStream.close();
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private InputStream openVerifiedChunkWithFallback(
+            ObjectMeta meta,
+            ObjectChunk chunk,
+            int readQuorum,
+            UUID selfId) throws Exception {
+        String objectId = meta.getObjectId();
+        long version = meta.getVersion();
+        int chunkIndex = chunk.getChunkIndex();
+        String expectedChecksum = chunk.getSha256();
+        long expectedSize = chunk.getSizeBytes() != null ? chunk.getSizeBytes() : -1L;
+
+        int successfulReads = 0;
+        InputStream localStream = null;
+        Path stagedFallbackFile = null;
+        boolean handedOff = false;
+        try {
+            try {
+                localStream = localStorageService.openVerifiedChunkStream(
+                        objectId, version, chunkIndex, expectedChecksum, expectedSize);
+                if (localStream != null) {
+                    successfulReads++;
+                }
+            } catch (LocalStorageService.CorruptReplicaException e) {
+                log.warn("Corruption detected BEFORE serving {} v{} c{}, falling back to peers and scheduling repair",
+                        objectId, version, chunkIndex);
+                corruptionGenealogyTracker.recordCorruption(objectId, selfId, selfId);
+                readRepairService.repairChunk(objectId, version, chunkIndex, selfId);
+            }
+
+            boolean needPayload = (localStream == null);
+            if (needPayload || successfulReads < readQuorum) {
+                Map<UUID, Node> candidates = new LinkedHashMap<>();
+                if (objectChunkReplicaRepository != null) {
+                    for (var cr : objectChunkReplicaRepository
+                            .findByObjectIdAndVersionAndChunkIndex(objectId, version, chunkIndex)) {
+                        if (cr.getStatus() == com.vault.common.model.ReplicaStatus.HEALTHY
+                                && !cr.getNodeId().equals(selfId)) {
+                            nodeRegistryService.findNode(cr.getNodeId())
+                                    .ifPresent(n -> candidates.put(n.getNodeId(), n));
+                        }
+                    }
+                }
+                for (Node ringTarget : ring.getTargetNodes(objectId, meta.getDurabilityTier().getN())) {
+                    if (!ringTarget.getNodeId().equals(selfId)) {
+                        candidates.putIfAbsent(ringTarget.getNodeId(), ringTarget);
+                    }
+                }
+
+                for (Node peer : candidates.values()) {
+                    if (!needPayload && successfulReads >= readQuorum) {
+                        break;
+                    }
+                    if (needPayload) {
+                        PeerObjectClient.FetchResult fetch = peerObjectClient.fetchVerifiedChunkToTempFile(
+                                peer, objectId, version, chunkIndex, expectedChecksum, expectedSize);
+                        if (fetch.status() == PeerObjectClient.FetchStatus.VERIFIED && fetch.tempFile() != null) {
+                            stagedFallbackFile = fetch.tempFile();
+                            needPayload = false;
+                            successfulReads++;
+                        } else if (fetch.status() == PeerObjectClient.FetchStatus.CORRUPT) {
+                            corruptionGenealogyTracker.recordCorruption(objectId, peer.getNodeId(), selfId);
+                        }
+                    } else {
+                        PeerObjectClient.FetchStatus verifyStatus = peerObjectClient.verifyRemoteChunkChecksum(
+                                peer, objectId, version, chunkIndex, expectedChecksum, expectedSize);
+                        if (verifyStatus == PeerObjectClient.FetchStatus.VERIFIED) {
+                            successfulReads++;
+                        } else if (verifyStatus == PeerObjectClient.FetchStatus.CORRUPT) {
+                            corruptionGenealogyTracker.recordCorruption(objectId, peer.getNodeId(), selfId);
+                        }
+                    }
+                }
+            }
+
+            if (successfulReads >= readQuorum && (localStream != null || stagedFallbackFile != null)) {
+                InputStream body = localStream != null
+                        ? localStream
+                        : peerObjectClient.openDeleteOnCloseStream(stagedFallbackFile);
+                handedOff = true;
+                return body;
+            }
+
+            throw new com.vault.common.exception.InsufficientQuorumException(
+                    "Insufficient verified chunk replicas for " + objectId + " v" + version + " c" + chunkIndex
+                            + " (" + successfulReads + "/" + readQuorum + ")");
+        } finally {
+            if (!handedOff) {
+                if (localStream != null) {
+                    try {
+                        localStream.close();
+                    } catch (Exception ignored) {}
+                }
+                PeerObjectClient.deleteQuietly(stagedFallbackFile);
+            }
+        }
+    }
+
+    private InputStream resolveVerifiedSingleFile(
+            String objectId,
+            long expectedVersion,
+            String expectedChecksum,
+            long expectedSize,
+            DurabilityTier tier,
+            int readQuorum,
+            UUID selfId) throws Exception {
         int successfulReads = 0;
 
         InputStream localVerifiedStream = null;
@@ -408,7 +849,7 @@ public class ObjectController {
                                 .ifPresent(n -> candidates.put(n.getNodeId(), n));
                     }
                 }
-                for (Node ringTarget : ring.getTargetNodes(objectId, meta.getDurabilityTier().getN())) {
+                for (Node ringTarget : ring.getTargetNodes(objectId, tier.getN())) {
                     if (!ringTarget.getNodeId().equals(selfId)) {
                         candidates.putIfAbsent(ringTarget.getNodeId(), ringTarget);
                     }
@@ -441,12 +882,11 @@ public class ObjectController {
             }
 
             if (successfulReads >= readQuorum && (localVerifiedStream != null || stagedFallbackFile != null)) {
-                vaultMetrics.incrementReads();
                 InputStream bodyStream = localVerifiedStream != null
                         ? localVerifiedStream
                         : peerObjectClient.openDeleteOnCloseStream(stagedFallbackFile);
                 handedOff = true;
-                return new VerifiedObjectRead(meta, bodyStream, mode);
+                return bodyStream;
             }
 
             throw new com.vault.common.exception.InsufficientQuorumException(

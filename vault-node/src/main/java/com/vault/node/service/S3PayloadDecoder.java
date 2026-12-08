@@ -39,7 +39,7 @@ import java.util.zip.CRC32C;
 @Component
 public class S3PayloadDecoder {
 
-    private static final int BUFFER_SIZE = 64 * 1024;
+    private static final int BUFFER_SIZE = UploadSpooler.STREAM_BUFFER_BYTES;
     private static final int MAX_LINE_BYTES = 4096;
     private static final int MAX_TRAILER_HEADERS = 32;
     private static final String EMPTY_SHA256 =
@@ -86,94 +86,22 @@ public class S3PayloadDecoder {
     }
 
     public SpooledS3Payload spoolAndVerify(HttpServletRequest request, String tempPrefix) throws IOException {
-        long maxBytes = uploadSpooler.getMaxObjectSizeBytes();
-        String contentShaHeader = trimOrNull(request.getHeader("x-amz-content-sha256"));
-        boolean isSignedChunked = MODE_STREAMING_SIGNED.equals(contentShaHeader)
-                || MODE_STREAMING_SIGNED_TRAILER.equals(contentShaHeader);
-        boolean isChunked = isSignedChunked
-                || MODE_STREAMING_UNSIGNED_TRAILER.equals(contentShaHeader)
-                || hasAwsChunkedContentEncoding(request);
-
-        if (isChunked) {
-            String decodedLenRaw = trimOrNull(request.getHeader("x-amz-decoded-content-length"));
-            if (decodedLenRaw != null) {
-                long decodedLen;
-                try {
-                    decodedLen = Long.parseLong(decodedLenRaw);
-                } catch (NumberFormatException e) {
-                    throw new S3PayloadException(HttpStatus.BAD_REQUEST, "InvalidArgument",
-                            "Invalid x-amz-decoded-content-length");
-                }
-                if (decodedLen < 0) {
-                    throw new S3PayloadException(HttpStatus.BAD_REQUEST, "InvalidArgument",
-                            "Negative x-amz-decoded-content-length");
-                }
-                if (decodedLen > maxBytes) {
-                    throw new UploadSpooler.PayloadTooLargeException(
-                            "Declared x-amz-decoded-content-length (" + decodedLen
-                                    + ") exceeds limit of " + maxBytes + " bytes.");
-                }
-            }
-        } else {
-            long declaredLength = request.getContentLengthLong();
-            if (declaredLength > maxBytes) {
-                throw new UploadSpooler.PayloadTooLargeException(
-                        "Declared Content-Length (" + declaredLength + ") exceeds limit of " + maxBytes + " bytes.");
-            }
-        }
-
-        AwsSigV4Verifier.SigV4Context sigCtx = (AwsSigV4Verifier.SigV4Context)
-                request.getAttribute(AwsSigV4Verifier.REQUEST_SIGV4_CONTEXT_ATTR);
-        if (isSignedChunked && (sigCtx == null || sigCtx.signingKey() == null)) {
-            throw new AwsSigV4Verifier.SigV4Exception(
-                    HttpStatus.FORBIDDEN, "SignatureDoesNotMatch",
-                    "Missing SigV4 signing context for signed chunked upload");
-        }
-
         Path tempFile = Files.createTempFile(tempPrefix, ".tmp");
-        try {
-            DigestTracker tracker = new DigestTracker();
-            Map<String, String> trailers = Map.of();
-            long decodedTotal;
-
-            try (InputStream in = request.getInputStream();
-                 OutputStream out = Files.newOutputStream(
-                         tempFile, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-                if (isChunked) {
-                    trailers = decodeAwsChunkedStream(in, out, maxBytes, tracker, isSignedChunked, sigCtx);
-                    decodedTotal = tracker.totalBytes();
-                } else {
-                    decodedTotal = copyRawStream(in, out, maxBytes, tracker);
-                }
+        try (DecodedS3Stream decoded = openDecodedStream(request);
+             OutputStream out = Files.newOutputStream(
+                     tempFile, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            byte[] buf = new byte[BUFFER_SIZE];
+            int read;
+            while ((read = decoded.read(buf)) != -1) {
+                out.write(buf, 0, read);
             }
-
-            String sha256Hex = tracker.sha256Hex();
-            String md5Hex = tracker.md5Hex();
-
-            if (!isChunked && contentShaHeader != null && !"UNSIGNED-PAYLOAD".equals(contentShaHeader)) {
-                if (!sha256Hex.equalsIgnoreCase(contentShaHeader)) {
-                    throw new S3PayloadException(
-                            HttpStatus.BAD_REQUEST,
-                            "XAmzContentSHA256Mismatch",
-                            "The provided 'x-amz-content-sha256' header does not match what was computed.");
-                }
-            }
-
-            String contentMd5 = trimOrNull(request.getHeader("Content-MD5"));
-            if (contentMd5 != null) {
-                String actualMd5B64 = tracker.md5Base64();
-                if (!MessageDigest.isEqual(
-                        contentMd5.getBytes(StandardCharsets.UTF_8),
-                        actualMd5B64.getBytes(StandardCharsets.UTF_8))) {
-                    throw new S3PayloadException(
-                            HttpStatus.BAD_REQUEST,
-                            "BadDigest",
-                            "The Content-MD5 you specified did not match what we received.");
-                }
-            }
-
-            Map<String, String> verifiedChecksums = verifyChecksums(request, trailers, tracker);
-            return new SpooledS3Payload(tempFile, decodedTotal, sha256Hex, md5Hex, verifiedChecksums);
+            out.flush();
+            return new SpooledS3Payload(
+                    tempFile,
+                    decoded.decodedSize(),
+                    decoded.sha256Hex(),
+                    decoded.md5Hex(),
+                    decoded.verifiedChecksums());
         } catch (Throwable t) {
             Files.deleteIfExists(tempFile);
             if (t instanceof IOException io) {
@@ -186,33 +114,177 @@ public class S3PayloadDecoder {
         }
     }
 
-    private static long copyRawStream(
-            InputStream in, OutputStream out, long maxBytes, DigestTracker tracker) throws IOException {
-        byte[] buffer = new byte[BUFFER_SIZE];
-        int read;
-        while ((read = in.read(buffer)) != -1) {
-            tracker.checkAndUpdateLimit(read, maxBytes);
-            tracker.update(buffer, 0, read);
-            out.write(buffer, 0, read);
+    /**
+     * Opens a streaming S3 payload decoder backed by a single 8 KB buffer (never writes a full-object spool file).
+     * Decodes plain or {@code aws-chunked} payloads on the fly, verifies chunk signatures, trailers,
+     * {@code Content-MD5}, {@code x-amz-content-sha256}, and checksums before reporting EOF ({@code -1}).
+     */
+    public DecodedS3Stream openDecodedStream(HttpServletRequest request) throws IOException {
+        long maxBytes = uploadSpooler.getMaxObjectSizeBytes();
+        String contentShaHeader = trimOrNull(request.getHeader("x-amz-content-sha256"));
+        boolean isSignedChunked = MODE_STREAMING_SIGNED.equals(contentShaHeader)
+                || MODE_STREAMING_SIGNED_TRAILER.equals(contentShaHeader);
+        boolean isChunked = isSignedChunked
+                || MODE_STREAMING_UNSIGNED_TRAILER.equals(contentShaHeader)
+                || hasAwsChunkedContentEncoding(request);
+
+        long declaredLen = -1L;
+        if (isChunked) {
+            String decodedLenRaw = trimOrNull(request.getHeader("x-amz-decoded-content-length"));
+            if (decodedLenRaw != null) {
+                try {
+                    declaredLen = Long.parseLong(decodedLenRaw);
+                } catch (NumberFormatException e) {
+                    throw new S3PayloadException(HttpStatus.BAD_REQUEST, "InvalidArgument",
+                            "Invalid x-amz-decoded-content-length");
+                }
+                if (declaredLen < 0) {
+                    throw new S3PayloadException(HttpStatus.BAD_REQUEST, "InvalidArgument",
+                            "Negative x-amz-decoded-content-length");
+                }
+                if (declaredLen > maxBytes) {
+                    throw new UploadSpooler.PayloadTooLargeException(
+                            "Declared x-amz-decoded-content-length (" + declaredLen
+                                    + ") exceeds limit of " + maxBytes + " bytes.");
+                }
+            }
+        } else {
+            declaredLen = request.getContentLengthLong();
+            if (declaredLen > maxBytes) {
+                throw new UploadSpooler.PayloadTooLargeException(
+                        "Declared Content-Length (" + declaredLen + ") exceeds limit of " + maxBytes + " bytes.");
+            }
         }
-        out.flush();
-        return tracker.totalBytes();
+
+        AwsSigV4Verifier.SigV4Context sigCtx = (AwsSigV4Verifier.SigV4Context)
+                request.getAttribute(AwsSigV4Verifier.REQUEST_SIGV4_CONTEXT_ATTR);
+        if (isSignedChunked && (sigCtx == null || sigCtx.signingKey() == null)) {
+            throw new AwsSigV4Verifier.SigV4Exception(
+                    HttpStatus.FORBIDDEN, "SignatureDoesNotMatch",
+                    "Missing SigV4 signing context for signed chunked upload");
+        }
+
+        return new DecodedS3Stream(
+                request, request.getInputStream(), maxBytes, declaredLen, contentShaHeader, isChunked, isSignedChunked, sigCtx);
     }
 
-    private static Map<String, String> decodeAwsChunkedStream(
-            InputStream rawIn,
-            OutputStream out,
-            long maxBytes,
-            DigestTracker tracker,
-            boolean signedChunks,
-            AwsSigV4Verifier.SigV4Context sigCtx) throws IOException {
+    public static final class DecodedS3Stream extends InputStream {
+        private final HttpServletRequest request;
+        private final InputStream rawIn;
+        private final BufferedReaderStream reader;
+        private final long maxBytes;
+        private final long declaredLength;
+        private final String contentShaHeader;
+        private final boolean isChunked;
+        private final boolean signedChunks;
+        private final AwsSigV4Verifier.SigV4Context sigCtx;
+        private final DigestTracker tracker = new DigestTracker();
+        private final MessageDigest chunkSha;
 
-        BufferedReaderStream reader = new BufferedReaderStream(rawIn, BUFFER_SIZE);
-        String prevSignature = sigCtx != null ? sigCtx.seedSignatureHex() : null;
-        byte[] buffer = new byte[BUFFER_SIZE];
-        MessageDigest chunkSha = signedChunks ? newDigest("SHA-256") : null;
+        private String prevSignature;
+        private long chunkRemaining = 0L;
+        private boolean inChunkBlock = false;
+        private boolean eofVerified = false;
+        private Map<String, String> verifiedChecksums = Map.of();
 
-        while (true) {
+        private DecodedS3Stream(
+                HttpServletRequest request,
+                InputStream rawIn,
+                long maxBytes,
+                long declaredLength,
+                String contentShaHeader,
+                boolean isChunked,
+                boolean signedChunks,
+                AwsSigV4Verifier.SigV4Context sigCtx) {
+            this.request = request;
+            this.rawIn = rawIn;
+            this.reader = isChunked ? new BufferedReaderStream(rawIn, BUFFER_SIZE) : null;
+            this.maxBytes = maxBytes;
+            this.declaredLength = declaredLength;
+            this.contentShaHeader = contentShaHeader;
+            this.isChunked = isChunked;
+            this.signedChunks = signedChunks;
+            this.sigCtx = sigCtx;
+            this.prevSignature = sigCtx != null ? sigCtx.seedSignatureHex() : null;
+            this.chunkSha = signedChunks ? newDigest("SHA-256") : null;
+        }
+
+        public long declaredLength() {
+            return declaredLength;
+        }
+
+        public long decodedSize() {
+            return tracker.totalBytes();
+        }
+
+        public String sha256Hex() {
+            return tracker.sha256Hex();
+        }
+
+        public String md5Hex() {
+            return tracker.md5Hex();
+        }
+
+        public Map<String, String> verifiedChecksums() {
+            return verifiedChecksums;
+        }
+
+        @Override
+        public int read() throws IOException {
+            byte[] one = new byte[1];
+            int n = read(one, 0, 1);
+            return n == -1 ? -1 : (one[0] & 0xFF);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len == 0) {
+                return 0;
+            }
+            if (eofVerified) {
+                return -1;
+            }
+            if (!isChunked) {
+                int n = rawIn.read(b, off, len);
+                if (n == -1) {
+                    verifyAtEnd(Map.of());
+                    eofVerified = true;
+                    return -1;
+                }
+                tracker.checkAndUpdateLimit(n, maxBytes);
+                tracker.update(b, off, n);
+                return n;
+            }
+
+            while (true) {
+                if (!inChunkBlock) {
+                    Map<String, String> trailers = beginNextAwsChunk();
+                    if (trailers != null) {
+                        verifyAtEnd(trailers);
+                        eofVerified = true;
+                        return -1;
+                    }
+                }
+                int toRead = (int) Math.min(len, chunkRemaining);
+                int n = reader.readExactUpTo(b, off, toRead);
+                if (n == -1) {
+                    throw new S3PayloadException(HttpStatus.BAD_REQUEST, "IncompleteBody",
+                            "Unexpected EOF inside aws-chunked data block");
+                }
+                tracker.checkAndUpdateLimit(n, maxBytes);
+                tracker.update(b, off, n);
+                if (signedChunks) {
+                    chunkSha.update(b, off, n);
+                }
+                chunkRemaining -= n;
+                if (chunkRemaining == 0) {
+                    finishCurrentAwsChunk();
+                }
+                return n;
+            }
+        }
+
+        private Map<String, String> beginNextAwsChunk() throws IOException {
             String headerLine = reader.readLineCrlf(MAX_LINE_BYTES);
             if (headerLine == null) {
                 throw new S3PayloadException(HttpStatus.BAD_REQUEST, "IncompleteBody",
@@ -243,56 +315,85 @@ public class S3PayloadDecoder {
                 chunkSha.reset();
             }
 
-            long remaining = chunkSize;
-            while (remaining > 0) {
-                int toRead = (int) Math.min(buffer.length, remaining);
-                int read = reader.readExactUpTo(buffer, toRead);
-                if (read == -1) {
-                    throw new S3PayloadException(HttpStatus.BAD_REQUEST, "IncompleteBody",
-                            "Unexpected EOF inside aws-chunked data block");
-                }
-                tracker.checkAndUpdateLimit(read, maxBytes);
-                tracker.update(buffer, 0, read);
-                if (signedChunks) {
-                    chunkSha.update(buffer, 0, read);
-                }
-                out.write(buffer, 0, read);
-                remaining -= read;
-            }
-
-            if (signedChunks) {
-                String chunkHashHex = HexFormat.of().formatHex(chunkSha.digest());
-                String chunkSts = "AWS4-HMAC-SHA256-PAYLOAD\n"
-                        + sigCtx.amzDate() + "\n"
-                        + sigCtx.credentialScope() + "\n"
-                        + prevSignature + "\n"
-                        + EMPTY_SHA256 + "\n"
-                        + chunkHashHex;
-                byte[] expectedSig = AwsSigV4Verifier.hmacSha256(
-                        sigCtx.signingKey(), chunkSts.getBytes(StandardCharsets.UTF_8));
-                byte[] providedSig = HexFormat.of().parseHex(providedSigHex);
-                if (!MessageDigest.isEqual(expectedSig, providedSig)) {
-                    throw new AwsSigV4Verifier.SigV4Exception(
-                            HttpStatus.FORBIDDEN,
-                            "SignatureDoesNotMatch",
-                            "Chunk signature does not match calculated signature.");
-                }
-                prevSignature = providedSigHex;
-            }
-
             if (chunkSize == 0) {
-                // Zero-byte terminator is followed directly by optional trailing headers + final \r\n
+                if (signedChunks) {
+                    verifyBlockSignature(providedSigHex);
+                }
                 Map<String, String> trailers = readTrailers(reader);
                 String trailerSig = trailers.get("x-amz-trailer-signature");
                 if (trailerSig != null) {
                     verifyTrailerSignature(sigCtx, prevSignature, trailers, trailerSig);
                 }
-                out.flush();
                 return trailers;
             }
 
-            // Data chunks are followed by \r\n before the next chunk header
+            this.prevChunkExpectedSig = providedSigHex;
+            this.chunkRemaining = chunkSize;
+            this.inChunkBlock = true;
+            return null;
+        }
+
+        private String prevChunkExpectedSig;
+
+        private void finishCurrentAwsChunk() throws IOException {
+            if (signedChunks) {
+                verifyBlockSignature(prevChunkExpectedSig);
+            }
             reader.expectCrlf();
+            this.inChunkBlock = false;
+            this.prevChunkExpectedSig = null;
+        }
+
+        private void verifyBlockSignature(String providedSigHex) {
+            String chunkHashHex = HexFormat.of().formatHex(chunkSha.digest());
+            String chunkSts = "AWS4-HMAC-SHA256-PAYLOAD\n"
+                    + sigCtx.amzDate() + "\n"
+                    + sigCtx.credentialScope() + "\n"
+                    + prevSignature + "\n"
+                    + EMPTY_SHA256 + "\n"
+                    + chunkHashHex;
+            byte[] expectedSig = AwsSigV4Verifier.hmacSha256(
+                    sigCtx.signingKey(), chunkSts.getBytes(StandardCharsets.UTF_8));
+            byte[] providedSig = HexFormat.of().parseHex(providedSigHex);
+            if (!MessageDigest.isEqual(expectedSig, providedSig)) {
+                throw new AwsSigV4Verifier.SigV4Exception(
+                        HttpStatus.FORBIDDEN,
+                        "SignatureDoesNotMatch",
+                        "Chunk signature does not match calculated signature.");
+            }
+            prevSignature = providedSigHex;
+        }
+
+        private void verifyAtEnd(Map<String, String> trailers) {
+            String sha256Hex = tracker.sha256Hex();
+            if (!isChunked && contentShaHeader != null && !"UNSIGNED-PAYLOAD".equals(contentShaHeader)) {
+                if (!sha256Hex.equalsIgnoreCase(contentShaHeader)) {
+                    throw new S3PayloadException(
+                            HttpStatus.BAD_REQUEST,
+                            "XAmzContentSHA256Mismatch",
+                            "The provided 'x-amz-content-sha256' header does not match what was computed.");
+                }
+            }
+
+            String contentMd5 = trimOrNull(request.getHeader("Content-MD5"));
+            if (contentMd5 != null) {
+                String actualMd5B64 = tracker.md5Base64();
+                if (!MessageDigest.isEqual(
+                        contentMd5.getBytes(StandardCharsets.UTF_8),
+                        actualMd5B64.getBytes(StandardCharsets.UTF_8))) {
+                    throw new S3PayloadException(
+                            HttpStatus.BAD_REQUEST,
+                            "BadDigest",
+                            "The Content-MD5 you specified did not match what we received.");
+                }
+            }
+
+            this.verifiedChecksums = verifyChecksums(request, trailers, tracker);
+        }
+
+        @Override
+        public void close() throws IOException {
+            rawIn.close();
         }
     }
 
@@ -643,15 +744,15 @@ public class S3PayloadDecoder {
                     "Missing CRLF delimiter after aws-chunked block");
         }
 
-        int readExactUpTo(byte[] dest, int maxToRead) throws IOException {
+        int readExactUpTo(byte[] dest, int destOff, int maxToRead) throws IOException {
             if (pos < limit) {
                 int avail = limit - pos;
                 int n = Math.min(avail, maxToRead);
-                System.arraycopy(buf, pos, dest, 0, n);
+                System.arraycopy(buf, pos, dest, destOff, n);
                 pos += n;
                 return n;
             }
-            return in.read(dest, 0, maxToRead);
+            return in.read(dest, destOff, maxToRead);
         }
     }
 }

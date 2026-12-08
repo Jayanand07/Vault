@@ -282,24 +282,21 @@ public class S3CompatibleController {
             return handleCopyObject(bucket, rawKey, copySourceHeader, request);
         }
 
-        Path tempFile = null;
-        try {
+        try (S3PayloadDecoder.DecodedS3Stream decoded = s3PayloadDecoder.openDecodedStream(request)) {
             String objectId = buildAndValidateObjectId(bucket, rawKey);
             String idempotencyKey = request.getHeader("X-Idempotency-Key");
             String contentType = request.getContentType();
 
-            S3PayloadDecoder.SpooledS3Payload spooled = s3PayloadDecoder.spoolAndVerify(request, "vault-s3-upload-");
-            tempFile = spooled.file();
-
-            ResponseEntity<?> storeResp = storeObject(objectId, idempotencyKey, tempFile, contentType, spooled.md5Hex(), request);
+            ResponseEntity<?> storeResp = storeStreamingObject(
+                    objectId, idempotencyKey, decoded, contentType, request);
             if (storeResp.getStatusCode().is2xxSuccessful()) {
                 S3CatalogService catalog = s3CatalogServiceProvider.getIfAvailable();
                 if (catalog != null) {
                     catalog.ensureBucketNamespace(bucket);
                 }
                 ResponseEntity.BodyBuilder ok = ResponseEntity.ok()
-                        .header("ETag", "\"" + spooled.md5Hex() + "\"");
-                for (Map.Entry<String, String> cs : spooled.verifiedChecksums().entrySet()) {
+                        .header("ETag", "\"" + decoded.md5Hex() + "\"");
+                for (Map.Entry<String, String> cs : decoded.verifiedChecksums().entrySet()) {
                     ok.header(cs.getKey(), cs.getValue());
                 }
                 return ok.build();
@@ -318,8 +315,6 @@ public class S3CompatibleController {
         } catch (Exception e) {
             log.error("S3 PUT failed", e);
             return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
-        } finally {
-            deleteQuietly(tempFile);
         }
     }
 
@@ -358,6 +353,44 @@ public class S3CompatibleController {
         boolean streamHandedOff = false;
         try {
             String objectId = buildAndValidateObjectId(bucket, rawKey);
+            String rangeHeader = request.getHeader("Range");
+            if (rangeHeader != null && !rangeHeader.isBlank()) {
+                ObjectMeta meta = vaultController.findLatestActiveMeta(objectId);
+                if (meta == null) {
+                    return ErrorResponses.entity(request, HttpStatus.NOT_FOUND, "NoSuchKey", "The specified key does not exist.");
+                }
+                long totalSize = meta.getSizeBytes() != null ? meta.getSizeBytes() : 0L;
+                ByteRange range = parseByteRange(rangeHeader, totalSize);
+                if (range == null) {
+                    return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                            .header("Content-Range", "bytes */" + totalSize)
+                            .header("Accept-Ranges", "bytes")
+                            .contentType(MediaType.APPLICATION_XML)
+                            .body("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidRange</Code>"
+                                    + "<Message>The requested range is not satisfiable</Message></Error>");
+                }
+                long rangeLen = range.end() - range.start() + 1;
+                resolved = vaultController.resolveVerifiedObjectRange(objectId, range.start(), rangeLen);
+                if (resolved == null) {
+                    return ErrorResponses.entity(request, HttpStatus.NOT_FOUND, "NoSuchKey", "The specified key does not exist.");
+                }
+                String contentType = (meta.getContentType() != null && !meta.getContentType().isBlank())
+                        ? meta.getContentType()
+                        : MediaType.APPLICATION_OCTET_STREAM_VALUE;
+                InputStream sliced = meta.isChunked()
+                        ? resolved.stream()
+                        : new RangeSliceInputStream(resolved.stream(), range.start(), rangeLen);
+                streamHandedOff = true;
+                return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
+                        .header("Content-Range", "bytes " + range.start() + "-" + range.end() + "/" + totalSize)
+                        .header("Content-Length", String.valueOf(rangeLen))
+                        .header("Accept-Ranges", "bytes")
+                        .header("ETag", "\"" + effectiveEtag(meta) + "\"")
+                        .header("Last-Modified", formatHttpDate(meta.getCreatedAt()))
+                        .header("Content-Type", contentType)
+                        .body(new InputStreamResource(sliced));
+            }
+
             resolved = vaultController.resolveVerifiedObject(objectId);
             if (resolved == null) {
                 return ErrorResponses.entity(request, HttpStatus.NOT_FOUND, "NoSuchKey", "The specified key does not exist.");
@@ -369,30 +402,6 @@ public class S3CompatibleController {
             String contentType = (meta.getContentType() != null && !meta.getContentType().isBlank())
                     ? meta.getContentType()
                     : MediaType.APPLICATION_OCTET_STREAM_VALUE;
-
-            String rangeHeader = request.getHeader("Range");
-            if (rangeHeader != null && !rangeHeader.isBlank()) {
-                ByteRange range = parseByteRange(rangeHeader, totalSize);
-                if (range == null) {
-                    return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                            .header("Content-Range", "bytes */" + totalSize)
-                            .header("Accept-Ranges", "bytes")
-                            .contentType(MediaType.APPLICATION_XML)
-                            .body("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidRange</Code>"
-                                    + "<Message>The requested range is not satisfiable</Message></Error>");
-                }
-                long rangeLen = range.end() - range.start() + 1;
-                InputStream sliced = new RangeSliceInputStream(resolved.stream(), range.start(), rangeLen);
-                streamHandedOff = true;
-                return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
-                        .header("Content-Range", "bytes " + range.start() + "-" + range.end() + "/" + totalSize)
-                        .header("Content-Length", String.valueOf(rangeLen))
-                        .header("Accept-Ranges", "bytes")
-                        .header("ETag", etagHeader)
-                        .header("Last-Modified", formatHttpDate(meta.getCreatedAt()))
-                        .header("Content-Type", contentType)
-                        .body(new InputStreamResource(sliced));
-            }
 
             streamHandedOff = true;
             return ResponseEntity.ok()
@@ -555,6 +564,28 @@ public class S3CompatibleController {
         }
     }
 
+    private ResponseEntity<?> storeStreamingObject(
+            String objectId,
+            String idempotencyKey,
+            S3PayloadDecoder.DecodedS3Stream decoded,
+            String contentType,
+            HttpServletRequest request) throws Exception {
+        S3LeaderForwarder forwarder = s3LeaderForwarderProvider.getIfAvailable();
+        if (forwarder != null && !forwarder.isLeader()) {
+            return forwarder.forwardStreamingPut(request, objectId, decoded, contentType, null);
+        }
+        String apiKeyId = (String) request.getAttribute(com.vault.node.security.ApiKeyFilter.REQUEST_API_KEY_ID_ATTR);
+        String canonicalTarget = request.getRequestURI()
+                + (request.getQueryString() != null ? "?" + request.getQueryString() : "");
+        return com.vault.node.service.ObjectService.withWriteMetadata(
+                contentType,
+                null,
+                decoded::md5Hex,
+                () -> vaultController.putObjectStreaming(
+                        objectId, idempotencyKey, DurabilityTier.STANDARD, decoded,
+                        decoded.declaredLength(), apiKeyId, request.getMethod(), canonicalTarget, contentType, null));
+    }
+
     private ResponseEntity<?> storeObject(
             String objectId,
             String idempotencyKey,
@@ -576,8 +607,7 @@ public class S3CompatibleController {
 
     private ResponseEntity<?> handleUploadPart(
             String bucket, String rawKey, String uploadId, String partNumRaw, HttpServletRequest request) {
-        Path tempFile = null;
-        try {
+        try (S3PayloadDecoder.DecodedS3Stream decoded = s3PayloadDecoder.openDecodedStream(request)) {
             String objectId = buildAndValidateObjectId(bucket, rawKey);
             int partNumber;
             try {
@@ -585,21 +615,22 @@ public class S3CompatibleController {
             } catch (NumberFormatException e) {
                 return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", "Invalid partNumber");
             }
-            S3PayloadDecoder.SpooledS3Payload spooled = s3PayloadDecoder.spoolAndVerify(request, "vault-s3-part-");
-            tempFile = spooled.file();
 
             S3MultipartService mp = requireMultipart();
             S3LeaderForwarder forwarder = s3LeaderForwarderProvider.getIfAvailable();
             String partEtag = (forwarder != null && !forwarder.isLeader())
-                    ? forwarder.forwardMultipartPart(
-                            objectId, uploadId, partNumber, tempFile, spooled.md5Hex(), spooled.sha256Hex())
-                    : mp.stagePart(
-                            objectId, uploadId, partNumber, tempFile,
-                            spooled.decodedSize(), spooled.md5Hex(), spooled.sha256Hex());
+                    ? forwarder.forwardStreamingMultipartPart(objectId, uploadId, partNumber, decoded)
+                    : mp.stagePartStreaming(
+                            objectId,
+                            uploadId,
+                            partNumber,
+                            decoded,
+                            () -> new S3MultipartService.PartDigestInfo(
+                                    decoded.decodedSize(), decoded.md5Hex(), decoded.sha256Hex()));
 
             ResponseEntity.BodyBuilder ok = ResponseEntity.ok()
-                    .header("ETag", "\"" + partEtag + "\"");
-            for (Map.Entry<String, String> cs : spooled.verifiedChecksums().entrySet()) {
+                    .header("ETag", "\"" + (partEtag != null ? partEtag : decoded.md5Hex()) + "\"");
+            for (Map.Entry<String, String> cs : decoded.verifiedChecksums().entrySet()) {
                 ok.header(cs.getKey(), cs.getValue());
             }
             return ok.build();
@@ -616,8 +647,6 @@ public class S3CompatibleController {
         } catch (Exception e) {
             log.error("S3 UploadPart failed", e);
             return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
-        } finally {
-            deleteQuietly(tempFile);
         }
     }
 
