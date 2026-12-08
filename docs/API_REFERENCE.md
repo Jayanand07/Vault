@@ -4,20 +4,28 @@
 
 ---
 
-## 1. S3 Compatibility Matrix (Experimental Adapter)
+## 1. S3 Compatibility Matrix (`/s3/{bucket}/{key}`)
 
-Vault provides an experimental S3-style adapter at `/s3/{bucket}/{key}`. Authentication requires `X-API-Key`; AWS Signature V4 (`Authorization: AWS4-HMAC-SHA256`) and S3 Multipart Uploads are **not** implemented, so unmodified AWS CLI / Boto3 requests without `X-API-Key` will receive `401 Unauthorized`.
+Vault exposes a path-style Amazon S3-compatible endpoint at `/s3` authenticated via **AWS Signature Version 4** (`Authorization: AWS4-HMAC-SHA256` header and presigned query-string URLs, region configurable via `vault.s3.region`, default `us-east-1`, service `s3`, 15-minute clock skew window). Verified in CI against unmodified **`boto3`** (default checksums and `when_required`) and **`aws-cli`**.
+
+*   **S3 Credentials Management (Admin API):**
+    *   `POST /api/v1/admin/s3-credentials` (requires `admin` API key scope): issues an S3 `accessKeyId` + `secretAccessKey` (secret shown once, encrypted at rest with AES-256-GCM using `VAULT_S3_MASTER_KEY`).
+    *   `GET /api/v1/admin/s3-credentials`: lists active/revoked credential metadata (never exposes secrets).
+    *   `DELETE /api/v1/admin/s3-credentials/{accessKeyId}`: immediately revokes the credential.
+*   **Legacy Header Flag:** `vault.s3.legacy-api-key-auth` controls `X-API-Key` fallback on `/s3/**` (defaults to `false` outside the `dev` profile; rejected with `403 AccessDenied` XML in production).
+*   **S3 Error Contract:** Errors under `/s3` return standard S3 XML `<Error>` payloads (`SignatureDoesNotMatch`, `InvalidAccessKeyId`, `RequestTimeTooSkewed`, `AccessDenied`, `EntityTooLarge`, `NoSuchKey`, `NoSuchBucket`, `NoSuchUpload`, `InvalidPart`, `InvalidPartOrder`) with `<RequestId>` matching `X-Request-Id`.
 
 | Operation / Feature | S3 Protocol Command | Vault Support | Notes |
 | :--- | :--- | :---: | :--- |
-| **Put Object** | `PUT /{bucket}/{key}` | ✅ Supported | Raw binary stream up to 128 MiB (`413` over limit, `415` on multipart) |
-| **Get Object** | `GET /{bucket}/{key}` | ✅ Supported | Streaming download |
-| **Delete Object** | `DELETE /{bucket}/{key}`| ✅ Supported | Atomic tombstone version creation |
-| **List Objects** | `GET /api/v1/objects` | ⚠️ Native only | Prefix-escaped (`_`, `%`, `\`) listing on native REST endpoint |
-| **Head Object** | `HEAD /api/v1/objects?...` | ⚠️ Native only | Returns headers (`X-Vault-Version`, `X-Vault-Checksum`, `Content-Length`) |
-| **AWS Signature V4** | Auth Header | 📋 Deferred | Uses `X-API-Key` filter |
-| **Multipart Upload** | `InitiateMultipartUpload`| 📋 Deferred | Raw binary PUT up to `vault.storage.max-object-size-bytes` (128 MiB) |
-| **Presigned URLs** | Query Param Auth | 📋 Deferred | Future work |
+| **Bucket Operations** | `CreateBucket`, `HeadBucket`, `ListBuckets`, `DeleteBucket` | ✅ Supported | Backed by `s3_buckets` (`V12`); `DeleteBucket` requires empty bucket |
+| **Put Object** | `PUT /s3/{bucket}/{key}` | ✅ Supported | Supports `x-amz-content-sha256` hex SHA-256, `UNSIGNED-PAYLOAD`, and `aws-chunked` (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`) with `CRC32`/`CRC32C`/`SHA256`/`CRC64NVME` trailer verification; `ETag` is MD5 hex; up to `vault.storage.max-object-size-bytes` (128 MiB default, `413 EntityTooLarge` over limit) |
+| **Get Object & Range** | `GET /s3/{bucket}/{key}` | ✅ Supported | SHA-256 pre-verified streaming download; supports `Range: bytes=...` (`206 Partial Content` + `Content-Range`, `416` on invalid range) |
+| **Head Object** | `HEAD /s3/{bucket}/{key}` | ✅ Supported | Returns `Content-Length`, `Content-Type`, `ETag`, `Last-Modified`, and `x-amz-meta-sha256` |
+| **Delete Object** | `DELETE /s3/{bucket}/{key}` | ✅ Supported | Fenced tombstone version creation across quorum |
+| **Copy Object** | `PUT /s3/{bucket}/{key}` (`x-amz-copy-source`) | ✅ Supported | Server-side verified copy across/within buckets |
+| **List Objects V2** | `GET /s3/{bucket}?list-type=2` | ✅ Supported | Supports `prefix`, `delimiter` (`CommonPrefixes`), `max-keys`, `continuation-token` |
+| **Multipart Uploads** | `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts` | ✅ Supported | Parts staged on leader (`V13`), validated ascending part order + ETag, composite `"<md5>-<N>"` ETag; returns `413 EntityTooLarge` XML if assembled size exceeds `vault.storage.max-object-size-bytes`; abandoned uploads cleaned up by GC |
+| **AWS Signature V4** | Header Auth & Presigned URLs | ✅ Supported | Constant-time signature verification; transparent follower-to-leader forwarding for writes & multipart calls |
 
 ---
 

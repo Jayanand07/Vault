@@ -7,7 +7,7 @@
 [![Java](https://img.shields.io/badge/Java-17%20%7C%2021-ED8B00?style=flat&logo=openjdk&logoColor=white)](https://openjdk.org/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2.4-6DB33F?style=flat&logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15-4169E1?style=flat&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
-[![S3 Adapter](https://img.shields.io/badge/S3%20Adapter-Experimental%20(X--API--Key)-FF9900?style=flat&logo=amazons3&logoColor=white)](docs/API_REFERENCE.md)
+[![S3 Adapter](https://img.shields.io/badge/S3%20Compatibility-SigV4%20%26%20Multipart%20Verified-FF9900?style=flat&logo=amazons3&logoColor=white)](docs/API_REFERENCE.md)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ---
@@ -21,7 +21,7 @@ Modern applications that store files (images, PDFs, machine learning models) usu
 **Vault solves this by decoupling metadata from binary storage:**
 * 🧠 **The Brain (PostgreSQL)**: Manages metadata, versions, SHA-256 checksums, durability tiers, replica placements, and lease-based leader elections with atomic row locks.
 * 💪 **The Muscle (Local Disks)**: Heavy binary payloads stream in bounded 8 KB chunks to local disk storage across cluster nodes with SHA-256 pre-verification on reads.
-* 🔌 **The Interface (REST + Experimental S3 + Web Console)**: Interact via the native REST API (`/api/v1/objects`), the experimental `/s3/{bucket}/{key}` path adapter (using `X-API-Key`), the **Web Management Console**, or the zero-dependency **Python CLI**.
+* 🔌 **The Interface (S3 SigV4 + REST + Web Console)**: Interact via unmodified `aws-cli` and `boto3` on `/s3/{bucket}/{key}` (AWS SigV4, presigned URLs, multipart uploads), the native REST API (`/api/v1/objects`), the **Web Management Console**, or the zero-dependency **Python CLI**.
 
 ```sql
 -- Join user accounts with their physical files using standard SQL!
@@ -78,7 +78,7 @@ flowchart TD
 
 ## ✨ Key Features
 
-1. **Experimental S3 Adapter (`/s3/{bucket}/{key}`) & Native REST (`/api/v1/objects`)**: Supports multi-segment slash keys (`reports/q3.pdf` via unencoded path or `?key=reports/q3.pdf`). Note `/s3` uses `X-API-Key` auth and does not implement AWS SigV4 or multipart uploads.
+1. **AWS SigV4 S3 Endpoint (`/s3/{bucket}/{key}`) & Native REST (`/api/v1/objects`)**: Verified with unmodified `aws-cli` and `boto3` (header & presigned SigV4, `aws-chunked` checksum trailers, Range GET, `ListObjectsV2`, `CopyObject`, bucket ops, and multipart uploads) alongside Vault's native REST API.
 2. **Tunable Durability Quorums (Early-Quorum Ack)**: Choose safety vs. speed dynamically via `X-Vault-Durability`:
    - `CRITICAL` ($N=5, W=3, R=2$): Strict quorum (skips `DEGRADED` nodes; requires $\ge 5$ non-degraded nodes for full $N=5$ redundancy — a 3-node cluster with all 3 nodes healthy meets $W=3$ with degraded `3/5` placement, and fewer than 3 non-degraded nodes fails fast with `507`).
    - `STANDARD` ($N=3, W=2, R=1$): Early-quorum durability for application files (Default — returns once $W$ acks arrive without blocking on stragglers).
@@ -103,7 +103,15 @@ cp .env.example .env
 # 2. Start 3 Vault nodes + PostgreSQL (bound to 127.0.0.1:5432) + Prometheus + Grafana
 docker compose up -d --build
 
-# 3. Open the Web Management Console in your browser
+# 3. Issue an S3 credential pair (admin key), then use unmodified AWS CLI / Boto3
+curl -s -X POST "http://localhost:8081/api/v1/admin/s3-credentials" \
+  -H "X-API-Key: $VAULT_API_KEY" -H "Content-Type: application/json" \
+  -d '{"name":"quickstart","scopes":["read","write"]}'
+
+aws --endpoint-url http://localhost:8081/s3 s3 mb s3://quickstart
+aws --endpoint-url http://localhost:8081/s3 s3 cp ./README.md s3://quickstart/README.md
+
+# 4. Open the Web Management Console in your browser
 # URL: http://localhost:8081/console.html
 ```
 
@@ -148,19 +156,16 @@ python scripts/vault_cli.py list
 python scripts/vault_cli.py get document.pdf -o ./downloaded.pdf
 ```
 
-### 3. Experimental S3-Style Adapter (`/s3/{bucket}/{key}`)
-`/s3/{bucket}/{key}` maps path-style S3 PUT/GET/DELETE calls onto Vault's core pipeline. Authentication requires the `X-API-Key` header (AWS Signature V4 and multipart uploads are **not** implemented):
+### 3. S3-Compatible API (`aws-cli` / `boto3` via SigV4)
+`/s3/{bucket}/{key}` supports path-style Amazon S3 requests authenticated with AWS Signature V4 (header and presigned URLs), streaming checksums, `Range` reads, `ListObjectsV2`, and Multipart Uploads:
 ```bash
-export VAULT_API_KEY="<your-vault-api-key>"
+export AWS_ACCESS_KEY_ID="<issued-access-key>"
+export AWS_SECRET_ACCESS_KEY="<issued-secret-key>"
+export AWS_DEFAULT_REGION="us-east-1"
 
-# Raw S3-path PUT / GET (or use scripts/verify_s3_boto3.py which injects X-API-Key for Boto3)
-curl -X PUT -L "http://localhost:8081/s3/finance/report.pdf" \
-  -H "X-API-Key: $VAULT_API_KEY" \
-  -H "Content-Type: application/octet-stream" \
-  --data-binary @report.pdf
-
-curl -L "http://localhost:8081/s3/finance/report.pdf" \
-  -H "X-API-Key: $VAULT_API_KEY" -o download.pdf
+aws --endpoint-url http://localhost:8081/s3 s3 mb s3://finance
+aws --endpoint-url http://localhost:8081/s3 s3 cp report.pdf s3://finance/report.pdf
+aws --endpoint-url http://localhost:8081/s3 s3 cp s3://finance/report.pdf download.pdf
 ```
 
 ### 4. Native REST API (cURL)
@@ -184,11 +189,11 @@ curl -H "X-API-Key: $VAULT_API_KEY" "http://localhost:8081/api/v1/objects?key=re
 
 | Tool | Command | Description |
 | :--- | :--- | :--- |
-| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V7`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
+| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V13`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
 | **3-Node Compose Smoke** | `bash scripts/smoke_compose.sh` | Boots 3 Vault nodes + PostgreSQL 15 via Docker Compose and verifies PUT, idempotency replay, GET, `/inspect`, container disk bit-rot fallback, and DELETE -> 404. |
 | **Benchmark Suite** | `python scripts/benchmark.py -c 4 -n 100 -s 64` | Measures throughput (ops/sec, MB/s) and latency percentiles (p50, p95, p99). |
 | **Chaos Harness** | `python scripts/chaos_test.py` | Injects 1-bit corruption on disk and asserts transparent read-repair. |
-| **S3 Adapter Verifier**| `python scripts/verify_s3_boto3.py` | Validates `/s3/{bucket}/{key}` PUT/GET/DELETE with `X-API-Key` (and Boto3 header hook). |
+| **S3 SDK & CLI Verifier**| `python scripts/verify_s3_compat.py` | End-to-end 3-node verification using unmodified `boto3` (header & presigned SigV4, `aws-chunked` checksums, `Range`, `CopyObject`, `ListObjectsV2`, 100 MB multipart) and `aws` CLI. |
 | **Disaster Recovery** | `python scripts/vault_dr_audit.py` | Scans disk directories, audits integrity against PostgreSQL, and identifies orphans. |
 
 ---
@@ -235,7 +240,7 @@ vault/
 | [**DEMO_SCRIPT.md**](docs/DEMO_SCRIPT.md) | 5-minute capstone presentation walkthrough and viva defense cheat sheet (top 5 tough questions). |
 | [**SECRETS_REMEDIATION.md**](docs/SECRETS_REMEDIATION.md) | Secret rotation, credential hygiene, and Git history cleanup procedure. |
 | [**SECURITY_THREATS_AND_MITIGATIONS.md**](docs/SECURITY_THREATS_AND_MITIGATIONS.md) | Threat model and recommended safeguards for metadata and storage boundaries. |
-| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V9`) and batch readiness status. |
+| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V13`) and Phase/batch readiness status. |
 | [**FUTURE_SCOPE.md**](docs/FUTURE_SCOPE.md) | Security, local encryption-at-rest, multi-tenancy, dual dashboards, and commercial roadmap. |
 
 ---
