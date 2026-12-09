@@ -163,6 +163,7 @@ public class S3PayloadDecoder {
                     HttpStatus.FORBIDDEN, "SignatureDoesNotMatch",
                     "Missing SigV4 signing context for signed chunked upload");
         }
+        uploadSpooler.validateDiskHeadroom(declaredLen > 0 ? declaredLen : 0L);
 
         return new DecodedS3Stream(
                 request, request.getInputStream(), maxBytes, declaredLen, contentShaHeader, isChunked, isSignedChunked, sigCtx);

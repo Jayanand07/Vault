@@ -67,6 +67,8 @@ vault:
   storage:
     max-object-size-bytes: ${VAULT_MAX_OBJECT_SIZE_BYTES:5368709120}  # 5 GiB hard object limit
     chunk-size-bytes: ${VAULT_CHUNK_SIZE_BYTES:67108864}               # 64 MiB fixed chunk size
+    min-free-disk-bytes: ${VAULT_MIN_FREE_DISK_BYTES:268435456}        # 256 MiB free disk headroom floor (507 if breached)
+    max-per-key-bytes: ${VAULT_MAX_PER_KEY_BYTES:10737418240}          # 10 GiB retained storage cap per object key
 
   idempotency:
     lease-ms: ${VAULT_IDEMPOTENCY_LEASE_MS:15000}

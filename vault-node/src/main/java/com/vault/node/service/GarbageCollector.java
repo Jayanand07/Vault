@@ -113,6 +113,30 @@ public class GarbageCollector {
     }
 
     /**
+     * Synchronously purges physical chunk/replica files and metadata for a single FAILED/TOMBSTONED version.
+     * Used by abort/expired multipart upload paths so staged chunks are deleted immediately.
+     */
+    public boolean purgeVersionNow(String objectId, long version) {
+        ObjectMeta meta = objectMetaRepository.findById(new com.vault.node.model.ObjectMetaId(objectId, version))
+                .orElse(null);
+        if (meta == null) {
+            return true;
+        }
+        if (meta.getStatus() == ObjectStatus.ACTIVE) {
+            return false;
+        }
+        if (!verifyMetadataSafely(meta)) {
+            return false;
+        }
+        if (purgeReplicasForVersion(meta)) {
+            deleteVersionMetadata(meta);
+            log.info("GC: Immediately purged {} v{} replicas, chunks, and metadata.", objectId, version);
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * Best-effort cleanup of older versions strictly below {@code beforeExclusiveVersion} after a tombstone commits.
      */
     public void purgePriorVersions(String objectId, long beforeExclusiveVersion) {

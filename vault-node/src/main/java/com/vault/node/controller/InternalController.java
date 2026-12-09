@@ -63,6 +63,12 @@ public class InternalController {
     @Value("${vault.storage.max-object-size-bytes:5368709120}")
     private long maxObjectSizeBytes = 5368709120L;
 
+    @Value("${vault.storage.min-free-disk-bytes:268435456}")
+    private long minFreeDiskBytes = 268435456L;
+
+    @Value("${vault.node.data-dir:}")
+    private String dataDirStr = "";
+
     public InternalController(
             LocalStorageService localStorageService,
             ReplicaRepository replicaRepository,
@@ -241,6 +247,19 @@ public class InternalController {
         long declaredLength = request.getContentLengthLong();
         if (declaredLength > maxObjectSizeBytes) {
             return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body("Payload exceeds size limit");
+        }
+        if (minFreeDiskBytes > 0 && !repairPushMode && dataDirStr != null && !dataDirStr.isBlank()) {
+            try {
+                Path root = java.nio.file.Paths.get(dataDirStr);
+                if (Files.exists(root)) {
+                    long usable = Files.getFileStore(root).getUsableSpace();
+                    long incoming = declaredLength > 0 ? declaredLength : 0L;
+                    if (usable < minFreeDiskBytes || (usable - incoming) < minFreeDiskBytes) {
+                        return ResponseEntity.status(HttpStatus.INSUFFICIENT_STORAGE)
+                                .body("Insufficient disk headroom on replica node");
+                    }
+                }
+            } catch (Exception ignored) {}
         }
 
         Path tempFile = null;

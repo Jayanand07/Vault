@@ -323,6 +323,12 @@ public class MetadataService {
         return objectChunkRepository.findOrderedChunks(objectId, version);
     }
 
+    @Transactional(readOnly = true)
+    public long sumRetainedBytesForObject(String objectId) {
+        return objectMetaRepository.sumSizeBytesByObjectIdAndStatusIn(
+                objectId, List.of(ObjectStatus.ACTIVE, ObjectStatus.PENDING));
+    }
+
     @Transactional
     public void commitVersion(String objectId, long version) {
         commitWithFencing(objectId, version, ObjectStatus.ACTIVE, null, null);

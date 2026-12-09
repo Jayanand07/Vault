@@ -256,6 +256,8 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (com.vault.node.service.UploadSpooler.PayloadTooLargeException e) {
             return ErrorResponses.entity(request, HttpStatus.PAYLOAD_TOO_LARGE, "EntityTooLarge", e.getMessage());
+        } catch (com.vault.node.service.UploadSpooler.StorageQuotaExceededException e) {
+            return ErrorResponses.entity(request, HttpStatus.INSUFFICIENT_STORAGE, "InsufficientStorage", e.getMessage());
         } catch (Exception e) {
             log.error("S3 POST failed for {}", rawKey, e);
             return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
@@ -312,6 +314,8 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.UNSUPPORTED_MEDIA_TYPE, "InvalidArgument", e.getMessage());
         } catch (com.vault.node.service.UploadSpooler.PayloadTooLargeException e) {
             return ErrorResponses.entity(request, HttpStatus.PAYLOAD_TOO_LARGE, "EntityTooLarge", e.getMessage());
+        } catch (com.vault.node.service.UploadSpooler.StorageQuotaExceededException e) {
+            return ErrorResponses.entity(request, HttpStatus.INSUFFICIENT_STORAGE, "InsufficientStorage", e.getMessage());
         } catch (Exception e) {
             log.error("S3 PUT failed", e);
             return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
@@ -644,6 +648,8 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (com.vault.node.service.UploadSpooler.PayloadTooLargeException e) {
             return ErrorResponses.entity(request, HttpStatus.PAYLOAD_TOO_LARGE, "EntityTooLarge", e.getMessage());
+        } catch (com.vault.node.service.UploadSpooler.StorageQuotaExceededException e) {
+            return ErrorResponses.entity(request, HttpStatus.INSUFFICIENT_STORAGE, "InsufficientStorage", e.getMessage());
         } catch (Exception e) {
             log.error("S3 UploadPart failed", e);
             return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());

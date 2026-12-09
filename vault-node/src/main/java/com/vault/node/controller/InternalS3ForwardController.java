@@ -99,6 +99,8 @@ public class InternalS3ForwardController {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (UploadSpooler.PayloadTooLargeException e) {
             return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Map.of("error", e.getMessage()));
+        } catch (UploadSpooler.StorageQuotaExceededException e) {
+            return ResponseEntity.status(HttpStatus.INSUFFICIENT_STORAGE).body(Map.of("error", e.getMessage()));
         } catch (StaleLeaderException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
         } catch (InsufficientQuorumException e) {
@@ -177,6 +179,8 @@ public class InternalS3ForwardController {
             return ResponseEntity.status(e.status()).body(Map.of("code", e.s3Code(), "error", e.getMessage()));
         } catch (UploadSpooler.PayloadTooLargeException e) {
             return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Map.of("code", "EntityTooLarge", "error", e.getMessage()));
+        } catch (UploadSpooler.StorageQuotaExceededException e) {
+            return ResponseEntity.status(HttpStatus.INSUFFICIENT_STORAGE).body(Map.of("code", "InsufficientStorage", "error", e.getMessage()));
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
         }

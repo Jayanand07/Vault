@@ -46,4 +46,10 @@ public interface ObjectMetaRepository extends JpaRepository<ObjectMeta, ObjectMe
             org.springframework.data.domain.Pageable pageable);
 
     long countByMetadataHmacKeyId(String metadataHmacKeyId);
+
+    @org.springframework.data.jpa.repository.Query(
+            "SELECT COALESCE(SUM(m.sizeBytes), 0) FROM ObjectMeta m WHERE m.objectId = :objectId AND m.status IN :statuses")
+    long sumSizeBytesByObjectIdAndStatusIn(
+            @org.springframework.data.repository.query.Param("objectId") String objectId,
+            @org.springframework.data.repository.query.Param("statuses") java.util.Collection<ObjectStatus> statuses);
 }

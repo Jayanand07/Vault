@@ -97,6 +97,8 @@ import static org.junit.jupiter.api.Assertions.*;
                 "vault.security.api-keys=chunking-test-key-0123456789abcdef",
                 "vault.storage.chunk-size-bytes=65536",
                 "vault.storage.max-object-size-bytes=10485760",
+                "vault.storage.max-per-key-bytes=524288",
+                "vault.storage.min-free-disk-bytes=1024",
                 "vault.repair.orphan-grace-seconds=0"
         }
 )
@@ -130,6 +132,8 @@ class ChunkingAndCrashWindowIntegrationTest {
     @Autowired private BackgroundScrubber backgroundScrubber;
     @Autowired private RebalanceService rebalanceService;
     @Autowired private S3CredentialService s3CredentialService;
+    @Autowired private com.vault.node.service.LocalStorageService localStorageService;
+    @Autowired private com.vault.node.service.UploadSpooler uploadSpooler;
     @Autowired private com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
     @Autowired private JdbcTemplate jdbcTemplate;
 
@@ -502,6 +506,110 @@ class ChunkingAndCrashWindowIntegrationTest {
         expectedMp.writeBytes(part1);
         expectedMp.writeBytes(part2);
         assertArrayEquals(expectedMp.toByteArray(), mpGet.getBody());
+    }
+
+    @Test
+    void legacyPreV14SingleFileObjectReadsAndRepairsAfterMigration() throws Exception {
+        byte[] legacyBytes = deterministicBytes(32 * 1024);
+        String legacySha = ChecksumUtil.sha256(legacyBytes);
+        String key = "legacy/pre-v14-repaired.bin";
+
+        // Seed pre-V14 legacy single-file metadata (chunkSize=null, chunkCount=null) + disk payload
+        ObjectMeta legacyMeta = new ObjectMeta();
+        legacyMeta.setObjectId(key);
+        legacyMeta.setVersion(1L);
+        legacyMeta.setSizeBytes((long) legacyBytes.length);
+        legacyMeta.setChecksumSha256(legacySha);
+        legacyMeta.setDurabilityTier(DurabilityTier.STANDARD);
+        legacyMeta.setTerm(1L);
+        legacyMeta.setStatus(ObjectStatus.ACTIVE);
+        legacyMeta.normalizeCreatedAt();
+        metadataIntegrityService.sign(legacyMeta);
+        legacyMeta.markNew();
+        objectMetaRepository.saveAndFlush(legacyMeta);
+
+        UUID node1 = nodeRegistryService.getSelfNodeId();
+        localStorageService.store(key, 1L, new java.io.ByteArrayInputStream(legacyBytes));
+        Replica r1 = new Replica();
+        r1.setObjectId(key);
+        r1.setVersion(1L);
+        r1.setNodeId(node1);
+        r1.setChecksumSha256(legacySha);
+        r1.setStatus(ReplicaStatus.HEALTHY);
+        replicaRepository.saveAndFlush(r1);
+
+        peer2.store.put(key + ":v1", legacyBytes);
+        Replica r2 = new Replica();
+        r2.setObjectId(key);
+        r2.setVersion(1L);
+        r2.setNodeId(peer2.peerId);
+        r2.setChecksumSha256(legacySha);
+        r2.setStatus(ReplicaStatus.HEALTHY);
+        replicaRepository.saveAndFlush(r2);
+
+        peer3.store.put(key + ":v1", legacyBytes);
+        Replica r3 = new Replica();
+        r3.setObjectId(key);
+        r3.setVersion(1L);
+        r3.setNodeId(peer3.peerId);
+        r3.setChecksumSha256(legacySha);
+        r3.setStatus(ReplicaStatus.HEALTHY);
+        replicaRepository.saveAndFlush(r3);
+
+        // Corrupt local legacy .v1.dat
+        Path legacyPath = localStorageService.getFilePath(key, 1L);
+        byte[] bad = Files.readAllBytes(legacyPath);
+        bad[42] ^= 0x3C;
+        Files.write(legacyPath, bad);
+
+        // Read transparently falls back to peer2, scrubber repairs & quarantines corrupt legacy file
+        HttpHeaders hdr = new HttpHeaders();
+        hdr.set("X-API-Key", API_KEY);
+        ResponseEntity<byte[]> readResp = restTemplate.exchange(
+                "/api/v1/objects?key=" + key, HttpMethod.GET, new HttpEntity<>(hdr), byte[].class);
+        assertEquals(HttpStatus.OK, readResp.getStatusCode());
+        assertArrayEquals(legacyBytes, readResp.getBody());
+
+        backgroundScrubber.scrub();
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            if (legacySha.equals(ChecksumUtil.sha256File(legacyPath))) {
+                break;
+            }
+            Thread.sleep(50);
+        }
+        assertEquals(legacySha, ChecksumUtil.sha256File(legacyPath), "Legacy .v1.dat must repair to exact checksum");
+        try (var q = Files.list(Path.of(dataDir, "quarantine"))) {
+            assertTrue(q.anyMatch(p -> p.getFileName().toString().contains(".v1.")),
+                    "Corrupt legacy .v1.dat must be quarantined");
+        }
+    }
+
+    @Test
+    void perKeyQuotaAndDiskHeadroomRejectWith507() {
+        // Test per-key limit (vault.storage.max-per-key-bytes = 524288 = 512 KiB)
+        byte[] payload300k = deterministicBytes(300 * 1024);
+        String key = "quota/capped-key.bin";
+        HttpHeaders hdr = new HttpHeaders();
+        hdr.set("X-API-Key", API_KEY);
+        hdr.setContentType(MediaType.APPLICATION_OCTET_STREAM);
+
+        ResponseEntity<Map> first = restTemplate.exchange(
+                "/api/v1/objects?key=" + key, HttpMethod.PUT, new HttpEntity<>(payload300k, hdr), Map.class);
+        assertEquals(HttpStatus.CREATED, first.getStatusCode());
+
+        // Second overwrite on same key would total 600 KiB > 512 KiB retained quota -> 507 INSUFFICIENT_STORAGE
+        ResponseEntity<Map> second = restTemplate.exchange(
+                "/api/v1/objects?key=" + key, HttpMethod.PUT, new HttpEntity<>(payload300k, hdr), Map.class);
+        assertEquals(HttpStatus.INSUFFICIENT_STORAGE, second.getStatusCode(),
+                "Exceeding per-key quota must reject with 507 INSUFFICIENT_STORAGE: " + second.getBody());
+        assertEquals("INSUFFICIENT_STORAGE", second.getBody().get("code"));
+
+        // Direct unit check on UploadSpooler disk-headroom guard
+        com.vault.node.service.UploadSpooler strictHeadroom = new com.vault.node.service.UploadSpooler(
+                10_000_000L, 65536L, Long.MAX_VALUE / 2, 0L, dataDir);
+        assertThrows(com.vault.node.service.UploadSpooler.StorageQuotaExceededException.class,
+                () -> strictHeadroom.validateDiskHeadroom(4096));
     }
 
     private PeerServerHandle startPeerServer(UUID peerId) throws Exception {

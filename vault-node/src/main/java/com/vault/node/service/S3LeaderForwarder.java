@@ -45,8 +45,20 @@ public class S3LeaderForwarder {
     @Value("${vault.cluster.node-secret}")
     private String nodeSecret;
 
+    @Value("${vault.internal.port:0}")
+    private int internalPort = 0;
+
     public boolean isLeader() {
         return nodeState.isLeader();
+    }
+
+    private URL resolveInternalUrl(String leaderAddr, String path) throws IOException {
+        org.springframework.web.util.UriComponentsBuilder builder =
+                org.springframework.web.util.UriComponentsBuilder.fromHttpUrl("http://" + leaderAddr + path);
+        if (internalPort > 0) {
+            builder.port(internalPort);
+        }
+        return builder.build(true).toUri().toURL();
     }
 
     public ResponseEntity<?> forwardPut(
@@ -67,7 +79,7 @@ public class S3LeaderForwarder {
         }
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("http://" + leaderAddr + "/internal/s3-put");
+            URL url = resolveInternalUrl(leaderAddr, "/internal/s3-put");
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
@@ -105,7 +117,8 @@ public class S3LeaderForwarder {
         } catch (S3PayloadDecoder.S3PayloadException | com.vault.node.security.AwsSigV4Verifier.SigV4Exception e) {
             if (conn != null) conn.disconnect();
             throw e;
-        } catch (UploadSpooler.PayloadTooLargeException | UploadSpooler.UnsupportedUploadMediaTypeException e) {
+        } catch (UploadSpooler.PayloadTooLargeException | UploadSpooler.UnsupportedUploadMediaTypeException
+                 | UploadSpooler.StorageQuotaExceededException e) {
             if (conn != null) conn.disconnect();
             throw e;
         } catch (Exception e) {
@@ -170,7 +183,7 @@ public class S3LeaderForwarder {
         String leaderAddr = requireLeaderAddress();
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("http://" + leaderAddr + "/internal/s3-multipart/part");
+            URL url = resolveInternalUrl(leaderAddr, "/internal/s3-multipart/part");
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);

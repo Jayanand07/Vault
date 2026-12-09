@@ -367,6 +367,8 @@ class S3MultipartUploadIntegrationTest {
         uploadPart("/s3/mp-bucket/aborted.bin", host, cred.accessKeyId(), cred.secretAccessKey(), now, 1, abortId, p1);
         assertFalse(objectChunkRepository.findOrderedChunks("mp-bucket/aborted.bin", 1L).isEmpty(),
                 "UploadPart must store chunks directly into object_chunks");
+        Path abortedChunkPath = Path.of(dataDir, com.vault.common.util.ObjectKey.relativeChunkPath("mp-bucket/aborted.bin", 1L, 0));
+        assertTrue(Files.exists(abortedChunkPath), "Physical chunk file must exist before abort");
 
         ResponseEntity<Void> abortResp = restTemplate.exchange(
                 URI.create("http://localhost:" + port + "/s3/mp-bucket/aborted.bin?uploadId=" + abortId),
@@ -375,8 +377,11 @@ class S3MultipartUploadIntegrationTest {
                         cred.accessKeyId(), cred.secretAccessKey(), now, null)),
                 Void.class);
         assertEquals(HttpStatus.NO_CONTENT, abortResp.getStatusCode());
-        assertEquals(com.vault.common.model.ObjectStatus.FAILED,
-                objectMetaRepository.findFirstByObjectIdOrderByVersionDesc("mp-bucket/aborted.bin").orElseThrow().getStatus());
+        assertTrue(objectChunkRepository.findOrderedChunks("mp-bucket/aborted.bin", 1L).isEmpty(),
+                "AbortMultipartUpload must immediately purge chunk metadata");
+        assertTrue(objectMetaRepository.findByObjectId("mp-bucket/aborted.bin").isEmpty(),
+                "AbortMultipartUpload must purge FAILED object metadata once chunks clear");
+        assertFalse(Files.exists(abortedChunkPath), "AbortMultipartUpload must immediately delete physical chunk files");
 
         ResponseEntity<String> afterAbort = restTemplate.exchange(
                 URI.create("http://localhost:" + port + "/s3/mp-bucket/aborted.bin?uploadId=" + abortId),
@@ -397,6 +402,8 @@ class S3MultipartUploadIntegrationTest {
         String staleId = extractTag(init3.getBody(), "UploadId");
         uploadPart("/s3/mp-bucket/abandoned.bin", host, cred.accessKeyId(), cred.secretAccessKey(), now, 1, staleId, p1);
         assertFalse(objectChunkRepository.findOrderedChunks("mp-bucket/abandoned.bin", 1L).isEmpty());
+        Path staleChunkPath = Path.of(dataDir, com.vault.common.util.ObjectKey.relativeChunkPath("mp-bucket/abandoned.bin", 1L, 0));
+        assertTrue(Files.exists(staleChunkPath));
 
         Timestamp expiredTs = Timestamp.from(Instant.now().minusSeconds(2 * 3600));
         jdbcTemplate.update("UPDATE multipart_uploads SET updated_at = ?, created_at = ? WHERE upload_id = ?",
@@ -406,8 +413,10 @@ class S3MultipartUploadIntegrationTest {
         String staleStatus = jdbcTemplate.queryForObject(
                 "SELECT status FROM multipart_uploads WHERE upload_id = ?", String.class, staleId);
         assertEquals("ABORTED", staleStatus);
-        assertEquals(com.vault.common.model.ObjectStatus.FAILED,
-                objectMetaRepository.findFirstByObjectIdOrderByVersionDesc("mp-bucket/abandoned.bin").orElseThrow().getStatus());
+        assertTrue(objectChunkRepository.findOrderedChunks("mp-bucket/abandoned.bin", 1L).isEmpty(),
+                "GC must immediately purge chunk rows of abandoned uploads");
+        assertTrue(objectMetaRepository.findByObjectId("mp-bucket/abandoned.bin").isEmpty());
+        assertFalse(Files.exists(staleChunkPath), "GC must immediately delete physical chunk files of abandoned uploads");
 
         // 8. CompleteMultipartUpload exceeding max object size returns 413 EntityTooLarge S3 XML (never 500)
         String overPath = "/s3/mp-bucket/too-large-assembled.bin";

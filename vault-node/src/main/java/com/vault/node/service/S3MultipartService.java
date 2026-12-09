@@ -8,6 +8,7 @@ import com.vault.node.model.MultipartUpload;
 import com.vault.node.repository.MultipartPartRepository;
 import com.vault.node.repository.MultipartUploadRepository;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -103,6 +104,9 @@ public class S3MultipartService {
     private final TransactionTemplate transactionTemplate;
     private final Path multipartRoot;
     private final long abortTtlHours;
+
+    @Autowired(required = false)
+    private ObjectProvider<GarbageCollector> garbageCollectorProvider;
 
     @Autowired
     public S3MultipartService(
@@ -366,6 +370,7 @@ public class S3MultipartService {
         String manifestSha256 = HexFormat.of().formatHex(wholeShaDigest.digest());
 
         long term = nodeState.getCurrentTerm();
+        objectService.validateQuotaForKey(objectId, assembledTotalSize);
         metadataService.commitMultipartChunkedVersion(
                 objectId,
                 upload.getVersion(),
@@ -390,46 +395,67 @@ public class S3MultipartService {
         return new CompletedMultipartResult(bucket, key, multipartEtag);
     }
 
-    @Transactional
     public void abortUpload(String objectId, String uploadId) {
-        MultipartUpload upload = requireActiveUpload(uploadId, objectId);
-        upload.setStatus("ABORTED");
-        upload.setUpdatedAt(OffsetDateTime.now());
-        uploadRepository.saveAndFlush(upload);
-        partRepository.deleteByUploadId(uploadId);
-        if (upload.getVersion() != null) {
-            metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+        Long rolledBackVersion = transactionTemplate.execute(status -> {
+            MultipartUpload upload = requireActiveUpload(uploadId, objectId);
+            upload.setStatus("ABORTED");
+            upload.setUpdatedAt(OffsetDateTime.now());
+            uploadRepository.saveAndFlush(upload);
+            partRepository.deleteByUploadId(uploadId);
+            if (upload.getVersion() != null) {
+                metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+            }
+            return upload.getVersion();
+        });
+        if (rolledBackVersion != null) {
+            purgeMultipartChunksQuietly(objectId, rolledBackVersion);
         }
         deleteDirectoryQuietly(resolveSafeUploadDir(uploadId));
     }
 
     /**
-     * Marks abandoned IN_PROGRESS multipart uploads as ABORTED and marks their PENDING object version
-     * FAILED so {@link GarbageCollector} sweeps all replicated part chunks.
+     * Marks abandoned IN_PROGRESS multipart uploads as ABORTED, marks their PENDING object version
+     * FAILED, and immediately purges staged physical chunks + metadata rows.
      */
-    @Transactional
     public int cleanupAbandonedUploads() {
         OffsetDateTime cutoff = OffsetDateTime.now().minusHours(abortTtlHours);
         List<MultipartUpload> expired = uploadRepository.findByStatusAndUpdatedAtBefore("IN_PROGRESS", cutoff);
         int cleaned = 0;
         for (MultipartUpload upload : expired) {
             try {
-                upload.setStatus("ABORTED");
-                upload.setUpdatedAt(OffsetDateTime.now());
-                uploadRepository.saveAndFlush(upload);
-                partRepository.deleteByUploadId(upload.getUploadId());
+                transactionTemplate.executeWithoutResult(status -> {
+                    upload.setStatus("ABORTED");
+                    upload.setUpdatedAt(OffsetDateTime.now());
+                    uploadRepository.saveAndFlush(upload);
+                    partRepository.deleteByUploadId(upload.getUploadId());
+                    if (upload.getVersion() != null) {
+                        metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+                    }
+                });
                 if (upload.getVersion() != null) {
-                    metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+                    purgeMultipartChunksQuietly(upload.getObjectId(), upload.getVersion());
                 }
                 deleteDirectoryQuietly(resolveSafeUploadDir(upload.getUploadId()));
                 cleaned++;
-                log.info("GC: Aborted expired multipart upload {} (v{}) for {}",
+                log.info("GC: Aborted and cleaned expired multipart upload {} (v{}) for {}",
                         upload.getUploadId(), upload.getVersion(), upload.getObjectId());
             } catch (Exception e) {
                 log.error("GC: Failed to clean expired multipart upload {}: {}", upload.getUploadId(), e.getMessage());
             }
         }
         return cleaned;
+    }
+
+    private void purgeMultipartChunksQuietly(String objectId, long version) {
+        GarbageCollector gc = garbageCollectorProvider != null ? garbageCollectorProvider.getIfAvailable() : null;
+        if (gc != null) {
+            try {
+                gc.purgeVersionNow(objectId, version);
+            } catch (Exception e) {
+                log.warn("Immediate chunk purge failed after multipart abort for {} v{}; GC sweep will retry: {}",
+                        objectId, version, e.getMessage());
+            }
+        }
     }
 
     private static MessageDigest newDigest(String algorithm) {

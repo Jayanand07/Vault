@@ -111,6 +111,19 @@ public class ObjectService {
         return etagSupplier != null ? etagSupplier.get() : null;
     }
 
+    public void validateQuotaForKey(String objectId, long incomingBytes) {
+        long maxPerKey = uploadSpooler.getMaxPerKeyBytes();
+        if (maxPerKey <= 0 || incomingBytes < 0) {
+            return;
+        }
+        long existing = metadataService.sumRetainedBytesForObject(objectId);
+        if (existing + incomingBytes > maxPerKey) {
+            throw new UploadSpooler.StorageQuotaExceededException(
+                    "Per-key storage quota exceeded for '" + objectId + "': existing=" + existing
+                            + ", incoming=" + incomingBytes + ", limit=" + maxPerKey + " bytes.");
+        }
+    }
+
     public WriteResult put(
             String objectId, Path tempFile, DurabilityTier tier, String contentType, String etag) throws IOException {
         java.util.concurrent.locks.Lock lock = objectLocks.get(objectId);
@@ -119,6 +132,8 @@ public class ObjectService {
             String checksum = ChecksumUtil.sha256File(tempFile);
             long term = nodeState.getCurrentTerm();
             long fileSize = Files.size(tempFile);
+            uploadSpooler.validateDiskHeadroom(fileSize);
+            validateQuotaForKey(objectId, fileSize);
 
             // 1. Claim a version number with bounded retry on concurrent version collision
             long version = claimVersionWithRetry(objectId, fileSize, checksum, term, tier);
@@ -260,6 +275,13 @@ public class ObjectService {
             String etag) throws IOException {
         java.util.concurrent.locks.Lock lock = objectLocks.get(objectId);
         lock.lock();
+        long maxPerKey = uploadSpooler.getMaxPerKeyBytes();
+        long existingRetained = maxPerKey > 0 ? metadataService.sumRetainedBytesForObject(objectId) : 0L;
+        if (maxPerKey > 0 && existingRetained + firstChunk.sizeBytes() > maxPerKey) {
+            lock.unlock();
+            throw new UploadSpooler.StorageQuotaExceededException(
+                    "Per-key storage quota exceeded for '" + objectId + "' (limit=" + maxPerKey + " bytes).");
+        }
         UploadSpooler.SpooledChunk currentChunk = firstChunk;
         long totalBytes = firstChunk.sizeBytes();
         long term = nodeState.getCurrentTerm();
@@ -292,6 +314,10 @@ public class ObjectService {
                 currentChunk = uploadSpooler.spoolNextChunk(
                         remainingInput, sharedBuffer, totalBytes, wholeDigest, "vault-chunk-");
                 totalBytes += currentChunk.sizeBytes();
+                if (maxPerKey > 0 && existingRetained + totalBytes > maxPerKey) {
+                    throw new UploadSpooler.StorageQuotaExceededException(
+                            "Per-key storage quota exceeded for '" + objectId + "': limit=" + maxPerKey + " bytes.");
+                }
             }
 
             if (Thread.currentThread().isInterrupted()) {
@@ -327,6 +353,9 @@ public class ObjectService {
             }
             if (e instanceof UploadSpooler.PayloadTooLargeException ptl) {
                 throw ptl;
+            }
+            if (e instanceof UploadSpooler.StorageQuotaExceededException sqe) {
+                throw sqe;
             }
             if (e instanceof RuntimeException re) {
                 throw re;
