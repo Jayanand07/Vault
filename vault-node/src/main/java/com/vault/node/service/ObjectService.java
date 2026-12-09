@@ -170,11 +170,20 @@ public class ObjectService {
                     throw new IllegalStateException("Upload aborted before commit due to lost lease or interruption");
                 }
 
+                String effectiveContentType = (contentType != null && !contentType.isBlank())
+                        ? contentType
+                        : (writeCtx != null ? writeCtx.contentType() : null);
+                String explicitOrCtxEtag = (etag != null && !etag.isBlank())
+                        ? etag
+                        : (writeCtx != null ? writeCtx.etag() : null);
+                String effectiveEtag = resolveWriteEtag(
+                        explicitOrCtxEtag, writeCtx != null ? writeCtx.etagSupplier() : null);
+
                 // 3. Quorum met -> fenced commit with optional contentType and S3 ETag
-                if (contentType == null && etag == null) {
+                if (effectiveContentType == null && effectiveEtag == null) {
                     metadataService.commitVersion(objectId, version);
                 } else {
-                    metadataService.commitVersion(objectId, version, contentType, etag);
+                    metadataService.commitVersion(objectId, version, effectiveContentType, effectiveEtag);
                 }
 
                 return new WriteResult(checksum, fileSize);
