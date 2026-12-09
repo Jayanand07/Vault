@@ -43,6 +43,13 @@ public class MetadataService {
     private final ObjectChunkReplicaRepository objectChunkReplicaRepository;
     private final ReplicaRepository replicaRepository;
 
+    @Autowired(required = false)
+    private CredentialQuotaService credentialQuotaService;
+
+    public void setCredentialQuotaService(CredentialQuotaService credentialQuotaService) {
+        this.credentialQuotaService = credentialQuotaService;
+    }
+
     public MetadataService(
             ObjectMetaRepository objectMetaRepository,
             ElectionRepository electionRepository,
@@ -84,6 +91,19 @@ public class MetadataService {
             DurabilityTier tier,
             Long chunkSize,
             Integer chunkCount) {
+        return claimVersion(objectId, size, checksum, term, tier, chunkSize, chunkCount, null);
+    }
+
+    @Transactional(isolation = Isolation.SERIALIZABLE)
+    public long claimVersion(
+            String objectId,
+            long size,
+            String checksum,
+            long term,
+            DurabilityTier tier,
+            Long chunkSize,
+            Integer chunkCount,
+            String ownerCredentialId) {
         UUID selfId = nodeRegistryService.getSelfNodeId();
         if (!electionRepository.verifyAndFenceLeaderLease(selfId, term)) {
             throw new StaleLeaderException(
@@ -95,6 +115,12 @@ public class MetadataService {
         maxVersion.ifPresent(metadataIntegrityService::verifyOrThrow);
         long newVersion = maxVersion.map(m -> m.getVersion() + 1).orElse(1L);
 
+        long initialReserved = 0L;
+        if (ownerCredentialId != null && !ownerCredentialId.isBlank() && size > 0 && credentialQuotaService != null) {
+            credentialQuotaService.reserve(ownerCredentialId, size);
+            initialReserved = size;
+        }
+
         // Insert PENDING metadata row via explicit INSERT (Persistable.isNew() = true)
         ObjectMeta meta = new ObjectMeta();
         meta.setObjectId(objectId);
@@ -105,6 +131,10 @@ public class MetadataService {
         meta.setDurabilityTier(tier);
         meta.setChunkSize(chunkSize);
         meta.setChunkCount(chunkCount);
+        if (ownerCredentialId != null && !ownerCredentialId.isBlank()) {
+            meta.setOwnerCredentialId(ownerCredentialId);
+        }
+        meta.setQuotaReservedBytes(initialReserved);
         meta.setStatus(ObjectStatus.PENDING);
         meta.normalizeCreatedAt();
         metadataIntegrityService.sign(meta);
@@ -148,14 +178,23 @@ public class MetadataService {
         }
 
         ObjectChunkId chunkId = new ObjectChunkId(objectId, version, chunkIndex);
-        ObjectChunk chunk = objectChunkRepository.findById(chunkId).orElseGet(() -> {
-            ObjectChunk c = new ObjectChunk();
-            c.setObjectId(objectId);
-            c.setVersion(version);
-            c.setChunkIndex(chunkIndex);
-            c.markNew();
-            return c;
-        });
+        ObjectChunk existingChunk = objectChunkRepository.findById(chunkId).orElse(null);
+        long deltaBytes = existingChunk == null
+                ? sizeBytes
+                : Math.max(0L, sizeBytes - existingChunk.getSizeBytes());
+        if (deltaBytes > 0 && meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+            credentialQuotaService.reserve(meta.getOwnerCredentialId(), deltaBytes);
+            meta.setQuotaReservedBytes(meta.safeQuotaReservedBytes() + deltaBytes);
+            objectMetaRepository.saveAndFlush(meta);
+        }
+
+        ObjectChunk chunk = existingChunk != null ? existingChunk : new ObjectChunk();
+        if (existingChunk == null) {
+            chunk.setObjectId(objectId);
+            chunk.setVersion(version);
+            chunk.setChunkIndex(chunkIndex);
+            chunk.markNew();
+        }
         chunk.setSizeBytes(sizeBytes);
         chunk.setSha256(sha256);
         chunk.setChunkOrder(chunkOrder != null ? chunkOrder : chunkIndex);
@@ -194,6 +233,11 @@ public class MetadataService {
         }
         if (etag != null && !etag.isBlank()) {
             meta.setEtag(etag);
+        }
+        long reserved = meta.safeQuotaReservedBytes();
+        meta.setQuotaReservedBytes(0L);
+        if (meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+            credentialQuotaService.commitUsage(meta.getOwnerCredentialId(), reserved, totalSizeBytes);
         }
         meta.setStatus(ObjectStatus.ACTIVE);
         metadataIntegrityService.sign(meta);
@@ -275,6 +319,11 @@ public class MetadataService {
         }
         if (etag != null && !etag.isBlank()) {
             meta.setEtag(etag);
+        }
+        long reserved = meta.safeQuotaReservedBytes();
+        meta.setQuotaReservedBytes(0L);
+        if (meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+            credentialQuotaService.commitUsage(meta.getOwnerCredentialId(), reserved, totalSizeBytes);
         }
         meta.setStatus(ObjectStatus.ACTIVE);
         metadataIntegrityService.sign(meta);
@@ -366,6 +415,16 @@ public class MetadataService {
         if (etag != null && !etag.isBlank()) {
             meta.setEtag(etag);
         }
+        long reserved = meta.safeQuotaReservedBytes();
+        meta.setQuotaReservedBytes(0L);
+        if (targetStatus == ObjectStatus.ACTIVE) {
+            long committedBytes = meta.getSizeBytes() != null ? meta.getSizeBytes() : 0L;
+            if (meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+                credentialQuotaService.commitUsage(meta.getOwnerCredentialId(), reserved, committedBytes);
+            }
+        } else if (reserved > 0 && meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+            credentialQuotaService.releaseReservation(meta.getOwnerCredentialId(), reserved);
+        }
         meta.setStatus(targetStatus);
         metadataIntegrityService.sign(meta);
         objectMetaRepository.save(meta);
@@ -377,9 +436,14 @@ public class MetadataService {
         objectMetaRepository.findById(id).ifPresent(meta -> {
             metadataIntegrityService.verifyOrThrow(meta);
             if (meta.getStatus() == ObjectStatus.PENDING) {
+                long reserved = meta.getQuotaReservedBytes();
+                meta.setQuotaReservedBytes(0L);
                 meta.setStatus(ObjectStatus.FAILED);
                 metadataIntegrityService.sign(meta);
                 objectMetaRepository.save(meta);
+                if (reserved > 0 && meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+                    credentialQuotaService.releaseReservation(meta.getOwnerCredentialId(), reserved);
+                }
             }
         });
     }

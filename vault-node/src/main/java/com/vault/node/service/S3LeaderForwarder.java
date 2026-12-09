@@ -93,6 +93,12 @@ public class S3LeaderForwarder {
             if (etag != null && !etag.isBlank()) {
                 conn.setRequestProperty("X-Vault-S3-Etag", etag);
             }
+            Object credAttr = request != null
+                    ? request.getAttribute(com.vault.node.security.ApiKeyFilter.REQUEST_API_KEY_ID_ATTR)
+                    : null;
+            if (credAttr != null && !credAttr.toString().isBlank()) {
+                conn.setRequestProperty("X-Vault-Credential-Id", credAttr.toString());
+            }
 
             byte[] buf = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
             try (OutputStream out = conn.getOutputStream()) {
@@ -155,6 +161,15 @@ public class S3LeaderForwarder {
 
     public String forwardMultipartCreate(
             HttpServletRequest request, String bucket, String objectId, String contentType) {
+        Object credAttr = request != null
+                ? request.getAttribute(com.vault.node.security.ApiKeyFilter.REQUEST_API_KEY_ID_ATTR)
+                : null;
+        return forwardMultipartCreate(request, bucket, objectId, contentType,
+                credAttr != null ? credAttr.toString() : null);
+    }
+
+    public String forwardMultipartCreate(
+            HttpServletRequest request, String bucket, String objectId, String contentType, String ownerCredentialId) {
         String leaderAddr = requireLeaderAddress();
         var reqSpec = internalWebClient.post()
                 .uri("http://" + leaderAddr + "/internal/s3-multipart/create")
@@ -163,6 +178,9 @@ public class S3LeaderForwarder {
                 .header("X-Vault-Object-Id", objectId);
         if (contentType != null && !contentType.isBlank()) {
             reqSpec = reqSpec.header("X-Vault-S3-Content-Type", contentType);
+        }
+        if (ownerCredentialId != null && !ownerCredentialId.isBlank()) {
+            reqSpec = reqSpec.header("X-Vault-Credential-Id", ownerCredentialId);
         }
         Map<String, Object> resp = reqSpec.retrieve().bodyToMono(MAP_TYPE).block();
         return resp != null ? String.valueOf(resp.get("uploadId")) : null;

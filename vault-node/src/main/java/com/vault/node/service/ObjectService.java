@@ -57,7 +57,11 @@ public class ObjectService {
 
     private final com.google.common.util.concurrent.Striped<java.util.concurrent.locks.Lock> objectLocks = com.google.common.util.concurrent.Striped.lock(256);
 
-    public record S3WriteMetadata(String contentType, String etag, Supplier<String> etagSupplier) {}
+    public record S3WriteMetadata(String contentType, String etag, Supplier<String> etagSupplier, String ownerCredentialId) {
+        public S3WriteMetadata(String contentType, String etag, Supplier<String> etagSupplier) {
+            this(contentType, etag, etagSupplier, null);
+        }
+    }
 
     private static final ThreadLocal<S3WriteMetadata> PENDING_WRITE_META = new ThreadLocal<>();
 
@@ -67,11 +71,24 @@ public class ObjectService {
     }
 
     public static <T> T withWriteMetadata(String contentType, String etag, WriteCallable<T> action) throws Exception {
-        return withWriteMetadata(contentType, etag, null, action);
+        return withWriteContext(contentType, etag, null, null, action);
     }
 
     public static <T> T withWriteMetadata(
             String contentType, String etag, Supplier<String> etagSupplier, WriteCallable<T> action) throws Exception {
+        return withWriteContext(contentType, etag, etagSupplier, null, action);
+    }
+
+    public static <T> T withCredential(String ownerCredentialId, WriteCallable<T> action) throws Exception {
+        return withWriteContext(null, null, null, ownerCredentialId, action);
+    }
+
+    public static <T> T withWriteContext(
+            String contentType,
+            String etag,
+            Supplier<String> etagSupplier,
+            String ownerCredentialId,
+            WriteCallable<T> action) throws Exception {
         S3WriteMetadata prev = PENDING_WRITE_META.get();
         String effContentType = (contentType != null && !contentType.isBlank())
                 ? contentType
@@ -82,7 +99,10 @@ public class ObjectService {
         Supplier<String> effSupplier = etagSupplier != null
                 ? etagSupplier
                 : (prev != null ? prev.etagSupplier() : null);
-        PENDING_WRITE_META.set(new S3WriteMetadata(effContentType, effEtag, effSupplier));
+        String effCred = (ownerCredentialId != null && !ownerCredentialId.isBlank())
+                ? ownerCredentialId
+                : (prev != null ? prev.ownerCredentialId() : null);
+        PENDING_WRITE_META.set(new S3WriteMetadata(effContentType, effEtag, effSupplier, effCred));
         try {
             return action.call();
         } finally {
@@ -134,9 +154,13 @@ public class ObjectService {
             long fileSize = Files.size(tempFile);
             uploadSpooler.validateDiskHeadroom(fileSize);
             validateQuotaForKey(objectId, fileSize);
+            S3WriteMetadata writeCtx = PENDING_WRITE_META.get();
+            String ownerCredentialId = writeCtx != null ? writeCtx.ownerCredentialId() : null;
 
-            // 1. Claim a version number with bounded retry on concurrent version collision
-            long version = claimVersionWithRetry(objectId, fileSize, checksum, term, tier);
+            // 1. Claim a version number (reserving per-credential quota) with bounded retry on concurrency
+            long version = (ownerCredentialId == null || ownerCredentialId.isBlank())
+                    ? claimVersionWithRetry(objectId, fileSize, checksum, term, tier)
+                    : claimVersionWithRetry(objectId, fileSize, checksum, term, tier, null, null, ownerCredentialId);
 
             try {
                 // 2. Replicate to target nodes
@@ -171,6 +195,9 @@ public class ObjectService {
                 }
                 if (e instanceof StaleLeaderException sl) {
                     throw sl;
+                }
+                if (e instanceof UploadSpooler.StorageQuotaExceededException sqe) {
+                    throw sqe;
                 }
                 throw new RuntimeException("Replication failed for " + objectId, e);
             }
@@ -215,6 +242,9 @@ public class ObjectService {
                 }
                 if (e instanceof StaleLeaderException sl) {
                     throw sl;
+                }
+                if (e instanceof UploadSpooler.StorageQuotaExceededException sqe) {
+                    throw sqe;
                 }
                 throw new RuntimeException("Tombstone replication failed for " + objectId, e);
             }
@@ -286,8 +316,10 @@ public class ObjectService {
         long totalBytes = firstChunk.sizeBytes();
         long term = nodeState.getCurrentTerm();
         long chunkSize = uploadSpooler.getChunkSizeBytes();
+        S3WriteMetadata initialMetaCtx = PENDING_WRITE_META.get();
+        String ownerCredentialId = initialMetaCtx != null ? initialMetaCtx.ownerCredentialId() : null;
         long version = claimVersionWithRetry(
-                objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term, tier, chunkSize, 0);
+                objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term, tier, chunkSize, 0, ownerCredentialId);
         try {
             int chunkIndex = 0;
             while (true) {
@@ -373,11 +405,12 @@ public class ObjectService {
 
     private long claimVersionWithRetry(
             String objectId, long size, String checksum, long term, DurabilityTier tier,
-            Long chunkSize, Integer chunkCount) {
+            Long chunkSize, Integer chunkCount, String ownerCredentialId) {
         int maxAttempts = 3;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                return metadataService.claimVersion(objectId, size, checksum, term, tier, chunkSize, chunkCount);
+                return metadataService.claimVersion(
+                        objectId, size, checksum, term, tier, chunkSize, chunkCount, ownerCredentialId);
             } catch (StaleLeaderException sl) {
                 throw sl;
             } catch (DataAccessException e) {
@@ -388,6 +421,12 @@ public class ObjectService {
             }
         }
         throw new IllegalStateException("Unreachable");
+    }
+
+    private long claimVersionWithRetry(
+            String objectId, long size, String checksum, long term, DurabilityTier tier,
+            Long chunkSize, Integer chunkCount) {
+        return claimVersionWithRetry(objectId, size, checksum, term, tier, chunkSize, chunkCount, null);
     }
 
     private static MessageDigest newSha256() {

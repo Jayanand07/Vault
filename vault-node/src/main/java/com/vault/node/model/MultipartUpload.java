@@ -41,6 +41,9 @@ public class MultipartUpload {
     @Column(name = "next_chunk_index", nullable = false)
     private Integer nextChunkIndex = 0;
 
+    @Column(name = "owner_credential_id", length = 128)
+    private String ownerCredentialId;
+
     @Column(name = "created_at", nullable = false)
     private OffsetDateTime createdAt;
 

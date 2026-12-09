@@ -63,6 +63,9 @@ public class ObjectController {
     private final com.vault.node.repository.ReplicaRepository replicaRepository;
     private final ObjectChunkReplicaRepository objectChunkReplicaRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vault.node.service.CredentialQuotaService credentialQuotaService;
+
     @org.springframework.beans.factory.annotation.Value("${vault.cluster.node-secret}")
     private String nodeSecret;
 
@@ -255,6 +258,9 @@ public class ObjectController {
                 uploadSpooler.validateDiskHeadroom(declaredLength);
                 if (idempotencyKey == null || idempotencyKey.isBlank()) {
                     objectService.validateQuotaForKey(objectId, declaredLength);
+                    if (credentialQuotaService != null) {
+                        credentialQuotaService.checkAvailable(apiKeyId, declaredLength);
+                    }
                 }
             }
 
@@ -348,8 +354,10 @@ public class ObjectController {
             final UploadSpooler.SpooledChunk chunk0 = firstChunk;
             return executeWriteWithIdempotencyLease(
                     objectId, tier, idempotencyClaimed, claimedScopedKey, claimedOwnerToken,
-                    () -> objectService.putMultiChunkFromFirstChunk(
-                            objectId, chunk0, pushback, sharedBuffer, wholeDigest, tier, contentType, etag));
+                    () -> ObjectService.withWriteContext(
+                            contentType, etag, null, apiKeyId,
+                            () -> objectService.putMultiChunkFromFirstChunk(
+                                    objectId, chunk0, pushback, sharedBuffer, wholeDigest, tier, contentType, etag)));
         } catch (Exception e) {
             return mapWriteException(e, objectId, idempotencyClaimed, claimedScopedKey, claimedOwnerToken);
         } finally {
@@ -470,10 +478,9 @@ public class ObjectController {
 
             return executeWriteWithIdempotencyLease(
                     objectId, tier, idempotencyClaimed, claimedScopedKey, claimedOwnerToken,
-                    () -> (contentType == null && etag == null)
-                            ? objectService.put(objectId, tempFile, tier)
-                            : ObjectService.withWriteMetadata(contentType, etag,
-                                    () -> objectService.put(objectId, tempFile, tier)));
+                    () -> ObjectService.withWriteContext(
+                            contentType, etag, null, apiKeyId,
+                            () -> objectService.put(objectId, tempFile, tier)));
 
         } catch (Exception e) {
             return mapWriteException(e, objectId, idempotencyClaimed, claimedScopedKey, claimedOwnerToken);

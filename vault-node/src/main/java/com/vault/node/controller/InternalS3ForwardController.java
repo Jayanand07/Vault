@@ -73,6 +73,7 @@ public class InternalS3ForwardController {
             @RequestHeader("X-Vault-Object-Id") String objectId,
             @RequestHeader(value = "X-Vault-S3-Content-Type", required = false) String contentType,
             @RequestHeader(value = "X-Vault-S3-Etag", required = false) String etag,
+            @RequestHeader(value = "X-Vault-Credential-Id", required = false) String credentialId,
             HttpServletRequest request) {
         if (!isAuthorized(secret)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
@@ -86,10 +87,11 @@ public class InternalS3ForwardController {
             MessageDigest md5Digest = MessageDigest.getInstance("MD5");
             java.security.DigestInputStream md5In =
                     new java.security.DigestInputStream(request.getInputStream(), md5Digest);
-            WriteResult result = ObjectService.withWriteMetadata(
+            WriteResult result = ObjectService.withWriteContext(
                     contentType,
                     etag,
                     () -> java.util.HexFormat.of().formatHex(md5Digest.digest()),
+                    credentialId,
                     () -> objectService.putStreaming(objectId, md5In, DurabilityTier.STANDARD, contentType, etag));
             return ResponseEntity.ok(Map.of(
                     "objectId", objectId,
@@ -145,14 +147,15 @@ public class InternalS3ForwardController {
             @RequestHeader("X-Vault-Node-Secret") String secret,
             @RequestHeader("X-Vault-S3-Bucket") String bucket,
             @RequestHeader("X-Vault-Object-Id") String objectId,
-            @RequestHeader(value = "X-Vault-S3-Content-Type", required = false) String contentType) {
+            @RequestHeader(value = "X-Vault-S3-Content-Type", required = false) String contentType,
+            @RequestHeader(value = "X-Vault-Credential-Id", required = false) String credentialId) {
         if (!isAuthorized(secret)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
         if (!nodeState.isLeader()) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", "Target node is no longer leader"));
         }
-        String uploadId = s3MultipartService.initiateUpload(bucket, objectId, contentType);
+        String uploadId = s3MultipartService.initiateUpload(bucket, objectId, contentType, credentialId);
         return ResponseEntity.ok(Map.of("uploadId", uploadId));
     }
 
@@ -207,6 +210,8 @@ public class InternalS3ForwardController {
             return ResponseEntity.status(e.status()).body(Map.of("code", e.s3Code(), "error", e.getMessage()));
         } catch (UploadSpooler.PayloadTooLargeException e) {
             return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Map.of("code", "EntityTooLarge", "error", e.getMessage()));
+        } catch (UploadSpooler.StorageQuotaExceededException e) {
+            return ResponseEntity.status(HttpStatus.INSUFFICIENT_STORAGE).body(Map.of("code", "InsufficientStorage", "error", e.getMessage()));
         } catch (StaleLeaderException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
         } catch (InsufficientQuorumException e) {

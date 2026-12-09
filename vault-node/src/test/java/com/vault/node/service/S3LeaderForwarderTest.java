@@ -29,10 +29,12 @@ class S3LeaderForwarderTest {
     void streamingForwardUsesInternalPortInsteadOfPublicPort() throws Exception {
         AtomicBoolean hitInternalPut = new AtomicBoolean(false);
         AtomicReference<String> receivedBody = new AtomicReference<>();
+        AtomicReference<String> receivedCredId = new AtomicReference<>();
 
         HttpServer internalServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         internalServer.createContext("/internal/s3-put", ex -> {
             hitInternalPut.set(true);
+            receivedCredId.set(ex.getRequestHeaders().getFirst("X-Vault-Credential-Id"));
             receivedBody.set(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             byte[] ok = "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
             ex.sendResponseHeaders(200, ok.length);
@@ -52,6 +54,7 @@ class S3LeaderForwarderTest {
             ReflectionTestUtils.setField(forwarder, "internalPort", internalPort);
 
             MockHttpServletRequest req = new MockHttpServletRequest("PUT", "/s3/bucket/obj.txt");
+            req.setAttribute(com.vault.node.security.ApiKeyFilter.REQUEST_API_KEY_ID_ATTR, "s3:AKIA_TEST_CRED");
             byte[] payload = "follower-forwarded-payload".getBytes(StandardCharsets.UTF_8);
 
             ResponseEntity<?> resp = forwarder.forwardStreamingPut(
@@ -60,6 +63,7 @@ class S3LeaderForwarderTest {
             assertEquals(HttpStatus.OK, resp.getStatusCode());
             assertTrue(hitInternalPut.get(), "Forwarder must target vault.internal.port (" + internalPort + ")");
             assertEquals("follower-forwarded-payload", receivedBody.get());
+            assertEquals("s3:AKIA_TEST_CRED", receivedCredId.get());
         } finally {
             internalServer.stop(0);
         }

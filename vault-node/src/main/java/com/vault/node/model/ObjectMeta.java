@@ -52,6 +52,16 @@ public class ObjectMeta implements Persistable<ObjectMetaId> {
     @Column(name = "chunk_count")
     private Integer chunkCount;
 
+    @Column(name = "owner_credential_id", length = 128)
+    private String ownerCredentialId;
+
+    @Column(name = "quota_reserved_bytes")
+    private Long quotaReservedBytes = 0L;
+
+    public long safeQuotaReservedBytes() {
+        return quotaReservedBytes != null ? quotaReservedBytes : 0L;
+    }
+
     @Column(name = "metadata_hmac", length = 64)
     private String metadataHmac;
 

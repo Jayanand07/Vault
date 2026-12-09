@@ -47,6 +47,16 @@ public class GarbageCollector {
     @Autowired(required = false)
     private ObjectChunkRepository objectChunkRepository;
 
+    @Autowired(required = false)
+    private CredentialQuotaService credentialQuotaService;
+
+    @Autowired(required = false)
+    private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
+    public void setCredentialQuotaService(CredentialQuotaService credentialQuotaService) {
+        this.credentialQuotaService = credentialQuotaService;
+    }
+
     public GarbageCollector(
             ObjectMetaRepository objectMetaRepository,
             com.vault.node.repository.ReplicaRepository replicaRepository,
@@ -291,13 +301,29 @@ public class GarbageCollector {
     }
 
     private void deleteVersionMetadata(ObjectMeta meta) {
-        if (objectChunkRepository != null) {
-            List<ObjectChunk> chunks = objectChunkRepository.findOrderedChunks(meta.getObjectId(), meta.getVersion());
-            if (!chunks.isEmpty()) {
-                objectChunkRepository.deleteAll(chunks);
+        Runnable deleteTask = () -> {
+            if (objectChunkRepository != null) {
+                List<ObjectChunk> chunks = objectChunkRepository.findOrderedChunks(meta.getObjectId(), meta.getVersion());
+                if (!chunks.isEmpty()) {
+                    objectChunkRepository.deleteAll(chunks);
+                }
             }
+            if (credentialQuotaService != null && meta.getOwnerCredentialId() != null) {
+                if (meta.getStatus() == ObjectStatus.ACTIVE) {
+                    long bytes = meta.getSizeBytes() != null ? meta.getSizeBytes() : 0L;
+                    credentialQuotaService.releaseCommittedOnGc(meta.getOwnerCredentialId(), bytes);
+                } else if (meta.safeQuotaReservedBytes() > 0L) {
+                    credentialQuotaService.releaseReservation(meta.getOwnerCredentialId(), meta.safeQuotaReservedBytes());
+                }
+            }
+            objectMetaRepository.delete(meta);
+        };
+        if (transactionManager != null) {
+            new org.springframework.transaction.support.TransactionTemplate(transactionManager)
+                    .executeWithoutResult(status -> deleteTask.run());
+        } else {
+            deleteTask.run();
         }
-        objectMetaRepository.delete(meta);
     }
 
     private boolean purgeReplicasForVersion(ObjectMeta meta) {

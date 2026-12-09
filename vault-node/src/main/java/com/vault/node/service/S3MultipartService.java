@@ -136,10 +136,14 @@ public class S3MultipartService {
     }
 
     public String initiateUpload(String bucket, String objectId, String contentType) {
+        return initiateUpload(bucket, objectId, contentType, null);
+    }
+
+    public String initiateUpload(String bucket, String objectId, String contentType, String ownerCredentialId) {
         long term = nodeState.getCurrentTerm();
         long version = metadataService.claimVersion(
                 objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term,
-                DurabilityTier.STANDARD, uploadSpooler.getChunkSizeBytes(), 0);
+                DurabilityTier.STANDARD, uploadSpooler.getChunkSizeBytes(), 0, ownerCredentialId);
         return transactionTemplate.execute(status -> {
             String uploadId = UUID.randomUUID().toString().replace("-", "");
             MultipartUpload entity = new MultipartUpload();
@@ -153,6 +157,9 @@ public class S3MultipartService {
             entity.setVersion(version);
             entity.setTerm(term);
             entity.setNextChunkIndex(0);
+            if (ownerCredentialId != null && !ownerCredentialId.isBlank()) {
+                entity.setOwnerCredentialId(ownerCredentialId);
+            }
             OffsetDateTime now = OffsetDateTime.now();
             entity.setCreatedAt(now);
             entity.setUpdatedAt(now);

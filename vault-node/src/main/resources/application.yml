@@ -69,6 +69,7 @@ vault:
     chunk-size-bytes: ${VAULT_CHUNK_SIZE_BYTES:67108864}               # 64 MiB fixed chunk size
     min-free-disk-bytes: ${VAULT_MIN_FREE_DISK_BYTES:268435456}        # 256 MiB free disk headroom floor (507 if breached)
     max-per-key-bytes: ${VAULT_MAX_PER_KEY_BYTES:10737418240}          # 10 GiB retained storage cap per object key
+    max-per-credential-bytes: ${VAULT_MAX_PER_CREDENTIAL_BYTES:21474836480} # 20 GiB total storage cap per API/S3 credential
 
   idempotency:
     lease-ms: ${VAULT_IDEMPOTENCY_LEASE_MS:15000}
