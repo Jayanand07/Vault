@@ -670,6 +670,21 @@ class ChunkingAndCrashWindowIntegrationTest {
                     URI.create("http://" + host + path + "?" + completeQ),
                     HttpMethod.POST, new HttpEntity<>(xmlBytes, compHdr), String.class);
             assertEquals(HttpStatus.OK, compResp.getStatusCode(), "Complete failed: " + compResp.getBody());
+
+            List<ObjectChunk> chunks = objectChunkRepository.findOrderedChunks("mp-concurrent/six-parts.bin", 1L);
+            assertEquals(12, chunks.size());
+            assertEquals(12, chunks.stream().map(ObjectChunk::getChunkIndex).distinct().count());
+
+            HttpHeaders getHdr = sign("GET", path, "", host, EMPTY_SHA256,
+                    cred.accessKeyId(), cred.secretAccessKey(), Instant.now(), null);
+            ResponseEntity<byte[]> getResp = restTemplate.exchange(
+                    URI.create("http://" + host + path), HttpMethod.GET, new HttpEntity<>(getHdr), byte[].class);
+            assertEquals(HttpStatus.OK, getResp.getStatusCode());
+            ByteArrayOutputStream expectedFull = new ByteArrayOutputStream();
+            for (byte[] p : partBytes) {
+                expectedFull.writeBytes(p);
+            }
+            assertArrayEquals(expectedFull.toByteArray(), getResp.getBody());
         } finally {
             executor.shutdownNow();
         }

@@ -18,4 +18,8 @@ public interface MultipartUploadRepository extends JpaRepository<MultipartUpload
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT u FROM MultipartUpload u WHERE u.uploadId = :uploadId")
     Optional<MultipartUpload> findByUploadIdForUpdate(@Param("uploadId") String uploadId);
+
+    @org.springframework.data.jpa.repository.Modifying
+    @Query("UPDATE MultipartUpload u SET u.updatedAt = :updatedAt WHERE u.uploadId = :uploadId")
+    void touchUpdatedAt(@Param("uploadId") String uploadId, @Param("updatedAt") OffsetDateTime updatedAt);
 }

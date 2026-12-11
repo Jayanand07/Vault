@@ -108,6 +108,11 @@ public class S3MultipartService {
     @Autowired(required = false)
     private ObjectProvider<GarbageCollector> garbageCollectorProvider;
 
+    @jakarta.persistence.PersistenceContext
+    private jakarta.persistence.EntityManager entityManager;
+
+    private final TransactionTemplate requiresNewTransactionTemplate;
+
     @Autowired
     public S3MultipartService(
             MultipartUploadRepository uploadRepository,
@@ -130,6 +135,9 @@ public class S3MultipartService {
         this.replicationService = replicationService;
         this.nodeState = nodeState;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.requiresNewTransactionTemplate = new TransactionTemplate(transactionManager);
+        this.requiresNewTransactionTemplate.setPropagationBehavior(
+                org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.multipartRoot = Paths.get(dataDir, "multipart").toAbsolutePath().normalize();
         Files.createDirectories(this.multipartRoot);
         this.abortTtlHours = Math.max(1L, abortTtlHours);
@@ -202,6 +210,9 @@ public class S3MultipartService {
             throw new IllegalStateException("Multipart upload " + uploadId + " is missing claimed object version");
         }
         long targetVersion = upload.getVersion();
+        if (entityManager != null && entityManager.contains(upload)) {
+            entityManager.detach(upload);
+        }
         long term = nodeState.getCurrentTerm();
 
         byte[] sharedBuffer = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
@@ -266,17 +277,19 @@ public class S3MultipartService {
             part.setCreatedAt(OffsetDateTime.now());
             partRepository.saveAndFlush(part);
 
-            currentUpload.setUpdatedAt(OffsetDateTime.now());
-            uploadRepository.saveAndFlush(currentUpload);
+            uploadRepository.touchUpdatedAt(uploadId, OffsetDateTime.now());
         });
         return finalMd5;
     }
 
     private int allocateNextChunkIndex(String uploadId, String objectId) {
-        Integer allocated = transactionTemplate.execute(status -> {
+        Integer allocated = requiresNewTransactionTemplate.execute(status -> {
             MultipartUpload locked = uploadRepository.findByUploadIdForUpdate(uploadId)
                     .orElseThrow(() -> new MultipartException(
                             HttpStatus.NOT_FOUND, "NoSuchUpload", "The specified upload does not exist."));
+            if (entityManager != null && entityManager.contains(locked)) {
+                entityManager.refresh(locked);
+            }
             if (!locked.getObjectId().equals(objectId) || !"IN_PROGRESS".equals(locked.getStatus())) {
                 throw new MultipartException(
                         HttpStatus.NOT_FOUND, "NoSuchUpload", "The specified upload does not exist.");
@@ -316,6 +329,9 @@ public class S3MultipartService {
     public CompletedMultipartResult completeUpload(
             String bucket, String key, String objectId, String uploadId, byte[] xmlBody) throws Exception {
         MultipartUpload upload = requireActiveUpload(uploadId, objectId);
+        if (entityManager != null && entityManager.contains(upload)) {
+            entityManager.detach(upload);
+        }
         List<CompletedPartSpec> requested = parseCompleteXml(xmlBody);
         if (requested.isEmpty()) {
             throw new MultipartException(HttpStatus.BAD_REQUEST, "MalformedXML",
@@ -389,7 +405,18 @@ public class S3MultipartService {
                 term);
 
         transactionTemplate.executeWithoutResult(status -> {
-            MultipartUpload current = requireActiveUpload(uploadId, objectId);
+            MultipartUpload current = uploadRepository.findByUploadIdForUpdate(uploadId)
+                    .orElseThrow(() -> new MultipartException(
+                            HttpStatus.NOT_FOUND, "NoSuchUpload",
+                            "The specified multipart upload does not exist or has already completed/aborted."));
+            if (entityManager != null && entityManager.contains(current)) {
+                entityManager.refresh(current);
+            }
+            if (!"IN_PROGRESS".equals(current.getStatus()) || !current.getObjectId().equals(objectId)) {
+                throw new MultipartException(
+                        HttpStatus.NOT_FOUND, "NoSuchUpload",
+                        "The specified multipart upload does not exist or has already completed/aborted.");
+            }
             current.setStatus("COMPLETED");
             current.setUpdatedAt(OffsetDateTime.now());
             uploadRepository.saveAndFlush(current);

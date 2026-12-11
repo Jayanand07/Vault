@@ -46,6 +46,9 @@ public class MetadataService {
     @Autowired(required = false)
     private CredentialQuotaService credentialQuotaService;
 
+    @jakarta.persistence.PersistenceContext
+    private jakarta.persistence.EntityManager entityManager;
+
     public void setCredentialQuotaService(CredentialQuotaService credentialQuotaService) {
         this.credentialQuotaService = credentialQuotaService;
     }
@@ -162,6 +165,9 @@ public class MetadataService {
         ObjectMeta meta = objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
                 .orElseGet(() -> objectMetaRepository.findById(new ObjectMetaId(objectId, version))
                         .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version)));
+        if (entityManager != null && entityManager.contains(meta)) {
+            entityManager.refresh(meta);
+        }
         metadataIntegrityService.verifyOrThrow(meta);
         if (meta.getStatus() != ObjectStatus.PENDING) {
             throw new IllegalStateException("ObjectMeta " + objectId + " v" + version + " is not PENDING");
@@ -215,6 +221,9 @@ public class MetadataService {
         ObjectMeta meta = objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
                 .orElseGet(() -> objectMetaRepository.findById(new ObjectMetaId(objectId, version))
                         .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version)));
+        if (entityManager != null && entityManager.contains(meta)) {
+            entityManager.refresh(meta);
+        }
         metadataIntegrityService.verifyOrThrow(meta);
         if (meta.getStatus() != ObjectStatus.PENDING) {
             throw new IllegalStateException(
@@ -268,6 +277,9 @@ public class MetadataService {
         ObjectMeta meta = objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
                 .orElseGet(() -> objectMetaRepository.findById(new ObjectMetaId(objectId, version))
                         .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version)));
+        if (entityManager != null && entityManager.contains(meta)) {
+            entityManager.refresh(meta);
+        }
         metadataIntegrityService.verifyOrThrow(meta);
         if (meta.getStatus() != ObjectStatus.PENDING) {
             throw new IllegalStateException(
