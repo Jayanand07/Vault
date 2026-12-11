@@ -152,18 +152,39 @@ def read_compose_env(repo_root: Path):
 
 class _PatternReader:
     def __init__(self, total_bytes, block):
-        self.remaining = total_bytes
+        self.total_bytes = total_bytes
+        self.pos = 0
         self.block = block
 
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = self.pos + offset
+        elif whence == os.SEEK_END:
+            target = self.total_bytes + offset
+        else:
+            raise ValueError(f"Unsupported whence={whence}")
+        self.pos = max(0, min(self.total_bytes, target))
+        return self.pos
+
     def read(self, size=-1):
-        if self.remaining <= 0:
+        remaining = self.total_bytes - self.pos
+        if remaining <= 0:
             return b""
-        n = self.remaining if size is None or size < 0 else min(size, self.remaining)
+        n = remaining if size is None or size < 0 else min(size, remaining)
         out = bytearray()
+        block_len = len(self.block)
+        cur = self.pos
         while len(out) < n:
-            take = min(len(self.block), n - len(out))
-            out.extend(self.block[:take])
-        self.remaining -= n
+            idx = cur % block_len
+            take = min(block_len - idx, n - len(out))
+            out.extend(self.block[idx:idx + take])
+            cur += take
+        self.pos += n
         return bytes(out)
 
 
