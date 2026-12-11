@@ -286,16 +286,20 @@ public class ObjectService {
         PushbackInputStream pushback = new PushbackInputStream(rawInput, 1);
         UploadSpooler.SpooledChunk firstChunk =
                 uploadSpooler.spoolNextChunk(pushback, sharedBuffer, 0L, wholeDigest, "vault-chunk-");
+        boolean ownershipTransferred = false;
         try {
             if (!firstChunk.hasMoreBytes()) {
                 return put(objectId, firstChunk.file(), tier, contentType, etag);
             }
+            ownershipTransferred = true;
             return putMultiChunkFromFirstChunk(
                     objectId, firstChunk, pushback, sharedBuffer, wholeDigest, tier, contentType, etag);
         } finally {
-            try {
-                Files.deleteIfExists(firstChunk.file());
-            } catch (IOException ignored) {}
+            if (!ownershipTransferred) {
+                try {
+                    Files.deleteIfExists(firstChunk.file());
+                } catch (IOException ignored) {}
+            }
         }
     }
 
@@ -338,15 +342,12 @@ public class ObjectService {
                 metadataService.recordChunk(
                         objectId, version, chunkIndex,
                         currentChunk.sizeBytes(), currentChunk.sha256Hex(), term, chunkIndex);
-                replicationService.replicateChunk(
-                        objectId, version, chunkIndex, tier,
-                        currentChunk.file(), currentChunk.sha256Hex(), term);
-
                 boolean hasMore = currentChunk.hasMoreBytes();
-                try {
-                    Files.deleteIfExists(currentChunk.file());
-                } catch (IOException ignored) {}
+                Path chunkFile = currentChunk.file();
+                String chunkSha = currentChunk.sha256Hex();
                 currentChunk = null;
+                replicationService.replicateChunkAndCleanup(
+                        objectId, version, chunkIndex, tier, chunkFile, chunkSha, term);
 
                 chunkIndex++;
                 if (!hasMore) {

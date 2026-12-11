@@ -247,12 +247,22 @@ class ChunkingAndCrashWindowIntegrationTest {
         assertEquals(HttpStatus.OK, healedGet.getStatusCode());
         assertArrayEquals(payload, healedGet.getBody());
 
-        // Confirm ZERO uncleaned chunk spool temp files remain inside java.io.tmpdir
+        // Confirm ZERO uncleaned chunk spool temp files remain inside java.io.tmpdir once async 3rd-peer cleanup finishes
         Path tmpRoot = Path.of(System.getProperty("java.io.tmpdir"));
+        long tmpDeadline = System.currentTimeMillis() + 3000;
+        while (System.currentTimeMillis() < tmpDeadline) {
+            try (var check = Files.list(tmpRoot)) {
+                if (check.noneMatch(p -> p.getFileName().toString().startsWith("vault-chunk-")
+                        || p.getFileName().toString().startsWith("vault-upload-"))) {
+                    break;
+                }
+            }
+            Thread.sleep(25);
+        }
         try (var leftover = Files.list(tmpRoot)) {
             assertEquals(0L, leftover.filter(p -> p.getFileName().toString().startsWith("vault-chunk-")
                     || p.getFileName().toString().startsWith("vault-upload-")).count(),
-                    "Chunk spool files must be deleted immediately as each chunk replicates");
+                    "Chunk spool files must be deleted cleanly once replication completes");
         }
 
         // Test legacy single-file write (<= 64 KiB) remains readable alongside chunked objects
@@ -610,6 +620,59 @@ class ChunkingAndCrashWindowIntegrationTest {
                 10_000_000L, 65536L, Long.MAX_VALUE / 2, 0L, dataDir);
         assertThrows(com.vault.node.service.UploadSpooler.StorageQuotaExceededException.class,
                 () -> strictHeadroom.validateDiskHeadroom(4096));
+    }
+
+    @Test
+    void concurrentMultipartPartsExceedingChunkSizeReplicateCleanlyWithFullQuorum() throws Exception {
+        var cred = s3CredentialService.createCredential("concurrent-mp", List.of("write", "read"));
+        String path = "/s3/mp-concurrent/six-parts.bin";
+        String host = "localhost:" + port;
+
+        HttpHeaders initHdr = sign("POST", path, "uploads=", host, EMPTY_SHA256,
+                cred.accessKeyId(), cred.secretAccessKey(), Instant.now(), MediaType.APPLICATION_OCTET_STREAM_VALUE);
+        ResponseEntity<String> initResp = restTemplate.exchange(
+                URI.create("http://" + host + path + "?uploads="),
+                HttpMethod.POST, new HttpEntity<>(new byte[0], initHdr), String.class);
+        assertEquals(HttpStatus.OK, initResp.getStatusCode());
+        String uploadId = extractTag(initResp.getBody(), "UploadId");
+        assertNotNull(uploadId);
+
+        // Upload 6 parts concurrently across multiple chunks each (70 KiB -> 2 chunks/part => 12 chunks, total 420 KiB < 512 KiB cap)
+        int partCount = 6;
+        byte[][] partBytes = new byte[partCount][];
+        for (int i = 0; i < partCount; i++) {
+            partBytes[i] = deterministicBytes(70 * 1024);
+        }
+
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(partCount);
+        try {
+            List<java.util.concurrent.Future<String>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < partCount; i++) {
+                final int partNum = i + 1;
+                final byte[] data = partBytes[i];
+                futures.add(executor.submit(() -> uploadPart(
+                        path, host, cred.accessKeyId(), cred.secretAccessKey(), Instant.now(),
+                        partNum, uploadId, data)));
+            }
+            StringBuilder completeXml = new StringBuilder("<CompleteMultipartUpload>");
+            for (int i = 0; i < partCount; i++) {
+                String etag = futures.get(i).get();
+                completeXml.append("<Part><PartNumber>").append(i + 1).append("</PartNumber><ETag>")
+                        .append(etag).append("</ETag></Part>");
+            }
+            completeXml.append("</CompleteMultipartUpload>");
+
+            String completeQ = "uploadId=" + uploadId;
+            byte[] xmlBytes = completeXml.toString().getBytes(StandardCharsets.UTF_8);
+            HttpHeaders compHdr = sign("POST", path, completeQ, host, ChecksumUtil.sha256(xmlBytes),
+                    cred.accessKeyId(), cred.secretAccessKey(), Instant.now(), MediaType.APPLICATION_XML_VALUE);
+            ResponseEntity<String> compResp = restTemplate.exchange(
+                    URI.create("http://" + host + path + "?" + completeQ),
+                    HttpMethod.POST, new HttpEntity<>(xmlBytes, compHdr), String.class);
+            assertEquals(HttpStatus.OK, compResp.getStatusCode(), "Complete failed: " + compResp.getBody());
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     private PeerServerHandle startPeerServer(UUID peerId) throws Exception {

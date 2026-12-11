@@ -222,16 +222,15 @@ public class S3MultipartService {
                 metadataService.recordChunk(
                         objectId, targetVersion, chunkIdx,
                         currentChunk.sizeBytes(), currentChunk.sha256Hex(), term, chunkIdx);
-                replicationService.replicateChunk(
+                boolean hasMore = currentChunk.hasMoreBytes();
+                Path chunkFile = currentChunk.file();
+                String chunkSha = currentChunk.sha256Hex();
+                currentChunk = null;
+                replicationService.replicateChunkAndCleanup(
                         objectId, targetVersion, chunkIdx, DurabilityTier.STANDARD,
-                        currentChunk.file(), currentChunk.sha256Hex(), term);
+                        chunkFile, chunkSha, term);
                 chunkIndices.add(chunkIdx);
 
-                boolean hasMore = currentChunk.hasMoreBytes();
-                try {
-                    Files.deleteIfExists(currentChunk.file());
-                } catch (IOException ignored) {}
-                currentChunk = null;
                 if (!hasMore) {
                     break;
                 }

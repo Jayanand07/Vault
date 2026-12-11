@@ -368,6 +368,10 @@ class S3MultipartUploadIntegrationTest {
         assertFalse(objectChunkRepository.findOrderedChunks("mp-bucket/aborted.bin", 1L).isEmpty(),
                 "UploadPart must store chunks directly into object_chunks");
         Path abortedChunkPath = Path.of(dataDir, com.vault.common.util.ObjectKey.relativeChunkPath("mp-bucket/aborted.bin", 1L, 0));
+        long chunkDeadline = System.currentTimeMillis() + 3000;
+        while (System.currentTimeMillis() < chunkDeadline && !Files.exists(abortedChunkPath)) {
+            Thread.sleep(25);
+        }
         assertTrue(Files.exists(abortedChunkPath), "Physical chunk file must exist before abort");
 
         ResponseEntity<Void> abortResp = restTemplate.exchange(

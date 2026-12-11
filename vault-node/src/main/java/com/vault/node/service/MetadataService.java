@@ -159,8 +159,9 @@ public class MetadataService {
             String sha256,
             long expectedTerm,
             Integer chunkOrder) {
-        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version))
-                .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
+        ObjectMeta meta = objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
+                .orElseGet(() -> objectMetaRepository.findById(new ObjectMetaId(objectId, version))
+                        .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version)));
         metadataIntegrityService.verifyOrThrow(meta);
         if (meta.getStatus() != ObjectStatus.PENDING) {
             throw new IllegalStateException("ObjectMeta " + objectId + " v" + version + " is not PENDING");
@@ -211,8 +212,9 @@ public class MetadataService {
             int chunkCount,
             String contentType,
             String etag) {
-        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version))
-                .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
+        ObjectMeta meta = objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
+                .orElseGet(() -> objectMetaRepository.findById(new ObjectMetaId(objectId, version))
+                        .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version)));
         metadataIntegrityService.verifyOrThrow(meta);
         if (meta.getStatus() != ObjectStatus.PENDING) {
             throw new IllegalStateException(
@@ -263,8 +265,9 @@ public class MetadataService {
             String contentType,
             String etag,
             long expectedTerm) {
-        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version))
-                .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
+        ObjectMeta meta = objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
+                .orElseGet(() -> objectMetaRepository.findById(new ObjectMetaId(objectId, version))
+                        .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version)));
         metadataIntegrityService.verifyOrThrow(meta);
         if (meta.getStatus() != ObjectStatus.PENDING) {
             throw new IllegalStateException(

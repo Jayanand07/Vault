@@ -70,21 +70,34 @@ public class ReplicationService {
 
     public ReplicationResult replicate(String objectId, long version, DurabilityTier tier, Path tempFile,
             String checksum, long term) {
-        return replicatePayload(objectId, version, null, tier, tempFile, checksum, term);
+        return replicatePayload(objectId, version, null, tier, tempFile, checksum, term, false);
+    }
+
+    public ReplicationResult replicateAndCleanup(String objectId, long version, DurabilityTier tier, Path tempFile,
+            String checksum, long term) {
+        return replicatePayload(objectId, version, null, tier, tempFile, checksum, term, true);
     }
 
     public ReplicationResult replicateChunk(String objectId, long version, int chunkIndex, DurabilityTier tier,
             Path chunkTempFile, String chunkChecksum, long term) {
-        return replicatePayload(objectId, version, chunkIndex, tier, chunkTempFile, chunkChecksum, term);
+        return replicatePayload(objectId, version, chunkIndex, tier, chunkTempFile, chunkChecksum, term, false);
+    }
+
+    public ReplicationResult replicateChunkAndCleanup(String objectId, long version, int chunkIndex, DurabilityTier tier,
+            Path chunkTempFile, String chunkChecksum, long term) {
+        return replicatePayload(objectId, version, chunkIndex, tier, chunkTempFile, chunkChecksum, term, true);
     }
 
     private ReplicationResult replicatePayload(String objectId, long version, Integer chunkIndex, DurabilityTier tier,
-            Path tempFile, String checksum, long term) {
+            Path tempFile, String checksum, long term, boolean deleteTempWhenAllDone) {
         int n = getReplicaCount(tier);
         int w = getWriteQuorum(tier);
         List<Node> targets = ring.getTargetNodes(objectId, n, tier);
 
         if (targets.size() < w) {
+            if (deleteTempWhenAllDone) {
+                PeerObjectClient.deleteQuietly(tempFile);
+            }
             vaultMetrics.incrementReplicationFailures();
             throw new InsufficientQuorumException(
                     "Need " + w + " confirmations for tier " + tier + ", but only " + targets.size()
@@ -154,6 +167,13 @@ public class ReplicationService {
                     }
                 })
                 .toList();
+
+        if (deleteTempWhenAllDone) {
+            // Keep the chunk spool file alive until ALL N target futures finish or time out so non-quorum
+            // peers (e.g., 3rd replica after w=2 early quorum) never hit NoSuchFileException mid-sendFile.
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                    .whenComplete((v, err) -> PeerObjectClient.deleteQuietly(tempFile));
+        }
 
         long acks = awaitQuorum(futures, w, perTargetTimeoutMs);
         if (acks >= w) {

@@ -10,6 +10,12 @@ import java.util.Optional;
 
 @Repository
 public interface ObjectMetaRepository extends JpaRepository<ObjectMeta, ObjectMetaId> {
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("SELECT m FROM ObjectMeta m WHERE m.objectId = :objectId AND m.version = :version")
+    Optional<ObjectMeta> findByObjectIdAndVersionForUpdate(
+            @org.springframework.data.repository.query.Param("objectId") String objectId,
+            @org.springframework.data.repository.query.Param("version") Long version);
+
     Optional<ObjectMeta> findFirstByObjectIdAndStatusInOrderByVersionDesc(String objectId, java.util.Collection<ObjectStatus> statuses);
     
     Optional<ObjectMeta> findFirstByObjectIdOrderByVersionDesc(String objectId);

@@ -413,6 +413,21 @@ def main():
             started_here = True
         run_suite(repo_root, api_key)
         return 0
+    except Exception:
+        log_dir = repo_root / "vault-node" / "target" / "smoke-logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        ps_out = subprocess.run(
+            ["docker", "compose", "ps"], cwd=repo_root, env=env, capture_output=True, text=True
+        )
+        (log_dir / "chunking-ci-ps.txt").write_text(ps_out.stdout + "\n" + ps_out.stderr, encoding="utf-8")
+        logs_out = subprocess.run(
+            ["docker", "compose", "logs", "--no-color", "--tail=300"],
+            cwd=repo_root, env=env, capture_output=True, text=True,
+        )
+        (log_dir / "chunking-ci-compose.log").write_text(
+            logs_out.stdout + "\n" + logs_out.stderr, encoding="utf-8"
+        )
+        raise
     finally:
         if started_here:
             subprocess.run(

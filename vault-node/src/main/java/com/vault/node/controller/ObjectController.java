@@ -352,6 +352,7 @@ public class ObjectController {
             }
 
             final UploadSpooler.SpooledChunk chunk0 = firstChunk;
+            firstChunk = null;
             return executeWriteWithIdempotencyLease(
                     objectId, tier, idempotencyClaimed, claimedScopedKey, claimedOwnerToken,
                     () -> ObjectService.withWriteContext(
