@@ -200,8 +200,18 @@ class _PatternReader:
         self.pos += n
         return bytes(out)
 
+    def flush(self):
+        pass
+
     def close(self):
         self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
 
 
 def run_suite(repo_root: Path, api_key: str):
