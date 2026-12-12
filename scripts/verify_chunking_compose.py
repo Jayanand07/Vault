@@ -155,6 +155,19 @@ class _PatternReader:
         self.total_bytes = total_bytes
         self.pos = 0
         self.block = block
+        self.closed = False
+
+    def __len__(self):
+        return self.total_bytes
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def writable(self):
+        return False
 
     def tell(self):
         return self.pos
@@ -186,6 +199,9 @@ class _PatternReader:
             cur += take
         self.pos += n
         return bytes(out)
+
+    def close(self):
+        self.closed = True
 
 
 def run_suite(repo_root: Path, api_key: str):
