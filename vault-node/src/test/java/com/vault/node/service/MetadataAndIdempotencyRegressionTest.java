@@ -350,6 +350,26 @@ class MetadataAndIdempotencyRegressionTest {
         assertEquals(200, s3Resp.getStatusCode().value());
         assertEquals(keysBeforeS3, idempotencyKeyRepository.count(),
                 "S3 PUT without X-Idempotency-Key must not insert synthetic rows into idempotency_keys");
+
+        // F. rollbackVersion must tolerate legacy/null quotaReservedBytes without NullPointerException
+        ObjectMeta nullReservedPending = new ObjectMeta();
+        nullReservedPending.setObjectId("rollback/null-reserved.bin");
+        nullReservedPending.setVersion(1L);
+        nullReservedPending.setSizeBytes(42L);
+        nullReservedPending.setChecksumSha256("sha-null-res");
+        nullReservedPending.setTerm(5L);
+        nullReservedPending.setStatus(ObjectStatus.PENDING);
+        nullReservedPending.setQuotaReservedBytes(null);
+        nullReservedPending.normalizeCreatedAt();
+        metadataIntegrityService.sign(nullReservedPending);
+        nullReservedPending.markNew();
+        objectMetaRepository.saveAndFlush(nullReservedPending);
+
+        assertDoesNotThrow(() -> metadataService.rollbackVersion("rollback/null-reserved.bin", 1L));
+        ObjectMeta rolledBack = objectMetaRepository.findById(
+                new ObjectMetaId("rollback/null-reserved.bin", 1L)).orElseThrow();
+        assertEquals(ObjectStatus.FAILED, rolledBack.getStatus());
+        assertEquals(0L, rolledBack.safeQuotaReservedBytes());
     }
 
     private void setElectionState(UUID leaderId, long term, Timestamp leaseExpires) {

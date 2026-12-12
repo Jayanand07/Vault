@@ -58,4 +58,10 @@ public interface ObjectMetaRepository extends JpaRepository<ObjectMeta, ObjectMe
     long sumSizeBytesByObjectIdAndStatusIn(
             @org.springframework.data.repository.query.Param("objectId") String objectId,
             @org.springframework.data.repository.query.Param("statuses") java.util.Collection<ObjectStatus> statuses);
+
+    @org.springframework.data.jpa.repository.Query(
+            "SELECT COALESCE(SUM(m.sizeBytes), 0) FROM ObjectMeta m WHERE m.objectId = :objectId AND m.status = :status")
+    long sumSizeBytesByObjectIdAndStatus(
+            @org.springframework.data.repository.query.Param("objectId") String objectId,
+            @org.springframework.data.repository.query.Param("status") ObjectStatus status);
 }

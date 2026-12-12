@@ -235,6 +235,9 @@ public class GarbageCollector {
                 if (purgeReplicasForVersion(oldVer)) {
                     deleteVersionMetadata(oldVer);
                     log.info("GC: Purged superseded version {} v{}.", oldVer.getObjectId(), oldVer.getVersion());
+                } else {
+                    log.warn("GC: Deferring deletion of superseded {} v{}; replicas still remain.",
+                            oldVer.getObjectId(), oldVer.getVersion());
                 }
             } catch (Exception e) {
                 recordGcFailure();

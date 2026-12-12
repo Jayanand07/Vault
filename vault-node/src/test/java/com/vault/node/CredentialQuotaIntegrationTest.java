@@ -258,6 +258,14 @@ class CredentialQuotaIntegrationTest {
         assertEquals(HttpStatus.INSUFFICIENT_STORAGE,
                 putRaw(keyA.key(), "superseded/extra.bin", deterministicBytes(40_000)).getStatusCode());
 
+        // Wait briefly for any trailing non-quorum async replica writes of v1/v2 to finish before sweeping v1
+        long replicaDeadline = System.currentTimeMillis() + 3000;
+        while (System.currentTimeMillis() < replicaDeadline
+                && (objectChunkReplicaRepository.findByObjectIdAndVersion("superseded/item.bin", 1L).size() < 6
+                        || objectChunkReplicaRepository.findByObjectIdAndVersion("superseded/item.bin", 2L).size() < 6)) {
+            Thread.sleep(25);
+        }
+
         // Age v1 beyond superseded TTL (24h) and run GC sweep
         ObjectMeta v1 = objectMetaRepository.findById(new com.vault.node.model.ObjectMetaId("superseded/item.bin", 1L))
                 .orElseThrow();
@@ -385,6 +393,56 @@ class CredentialQuotaIntegrationTest {
         assertEquals(90_000L, credentialUsageRepository.findById(s3CredKey).orElseThrow().getUsedBytes());
     }
 
+    @Test
+    void twentyConcurrentSmallS3PutsWithOneCredentialSucceedWithoutContentionFailures() throws Exception {
+        var s3Cred = s3CredentialService.createCredential("s3-concurrent-20", List.of("write", "read"));
+        String accessKey = s3Cred.accessKeyId();
+        String secretKey = s3Cred.secretAccessKey();
+        String s3CredKey = "s3:" + accessKey;
+        String host = "localhost:" + port;
+
+        int threads = 20;
+        byte[][] payloads = new byte[threads][];
+        for (int i = 0; i < threads; i++) {
+            payloads[i] = ("concurrent-s3-object-" + i + "-payload").getBytes(StandardCharsets.UTF_8);
+        }
+
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        var startGate = new java.util.concurrent.CountDownLatch(1);
+        try {
+            List<java.util.concurrent.Future<ResponseEntity<String>>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                final int idx = i;
+                futures.add(executor.submit(() -> {
+                    startGate.await();
+                    String p = "/s3/concurrent-20/item-" + idx + ".txt";
+                    byte[] body = payloads[idx];
+                    HttpHeaders hdr = sign("PUT", p, "", host, ChecksumUtil.sha256(body),
+                            accessKey, secretKey, Instant.now(), MediaType.TEXT_PLAIN_VALUE);
+                    return restTemplate.exchange(
+                            URI.create("http://" + host + p), HttpMethod.PUT, new HttpEntity<>(body, hdr), String.class);
+                }));
+            }
+            startGate.countDown();
+
+            long expectedTotal = 0L;
+            for (int i = 0; i < threads; i++) {
+                ResponseEntity<String> resp = futures.get(i).get();
+                assertEquals(HttpStatus.OK, resp.getStatusCode(),
+                        "Concurrent S3 PUT #" + i + " failed with " + resp.getStatusCode() + ": " + resp.getBody());
+                expectedTotal += payloads[i].length;
+            }
+
+            CredentialUsage usage = credentialUsageRepository.findById(s3CredKey).orElseThrow();
+            assertEquals(expectedTotal, usage.getUsedBytes(),
+                    "Exact sum of 20 concurrent committed objects must be accounted");
+            assertEquals(0L, usage.getReservedBytes(),
+                    "No leaked reserved_bytes allowed after 20 concurrent PUTs commit");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     private ResponseEntity<Map> putRaw(String apiKey, String objectKey, byte[] body) {
         HttpHeaders hdr = new HttpHeaders();
         hdr.set("X-API-Key", apiKey);
@@ -482,6 +540,7 @@ class CredentialQuotaIntegrationTest {
             ex.sendResponseHeaders(200, -1);
             ex.close();
         });
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
         server.start();
         return handle;
     }

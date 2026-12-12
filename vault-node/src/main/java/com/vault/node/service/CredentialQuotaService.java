@@ -3,11 +3,15 @@ package com.vault.node.service;
 import com.vault.node.model.CredentialUsage;
 import com.vault.node.repository.CredentialUsageRepository;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -17,19 +21,26 @@ import java.util.Optional;
 /**
  * Enforces and accounts for per-credential total stored bytes in PostgreSQL ({@code credential_usage}).
  * Tracks both committed {@code used_bytes} and in-flight {@code reserved_bytes} so concurrent uploads,
- * retries, mid-chunk failures, multipart aborts, and background GC keep quota state exact.
+ * retries, mid-chunk failures, multipart aborts, and background GC keep quota state exact without
+ * holding row locks inside outer SERIALIZABLE object-version claim transactions.
  */
 @Service
 @Slf4j
 public class CredentialQuotaService {
 
     private final CredentialUsageRepository credentialUsageRepository;
+    private PlatformTransactionManager transactionManager;
 
     @Value("${vault.storage.max-per-credential-bytes:21474836480}")
     private long defaultMaxPerCredentialBytes = 20L * 1024L * 1024L * 1024L;
 
     public CredentialQuotaService(CredentialUsageRepository credentialUsageRepository) {
         this.credentialUsageRepository = credentialUsageRepository;
+    }
+
+    @Autowired(required = false)
+    public void setTransactionManager(PlatformTransactionManager transactionManager) {
+        this.transactionManager = transactionManager;
     }
 
     public long getDefaultMaxPerCredentialBytes() {
@@ -65,26 +76,48 @@ public class CredentialQuotaService {
     }
 
     /**
-     * Atomically reserves {@code deltaBytes} against {@code reserved_bytes} for an in-flight upload
-     * (single-file PENDING claim or per-chunk stream/multipart increment).
+     * Ensures a {@code credential_usage} tracking row exists for {@code credentialId} before any transactional
+     * multipart/chunk commit runs, preventing nested {@code REQUIRES_NEW} creation inside active transactions.
      */
-    @Transactional(propagation = Propagation.REQUIRED)
+    public void ensureInitialized(String credentialId) {
+        if (!isTrackableCredential(credentialId)) {
+            return;
+        }
+        boolean exists = runInCurrentOrNewTx(() -> credentialUsageRepository.existsById(credentialId));
+        if (!exists) {
+            ensureRowCreatedSafely(credentialId);
+        }
+    }
+
+    /**
+     * Reserves {@code deltaBytes} atomically without nested transactions when invoked outside a transaction,
+     * or joins the caller's existing transaction (such as {@code recordChunk}) using an atomic conditional UPDATE.
+     */
     public void reserve(String credentialId, long deltaBytes) {
+        reserveInternal(credentialId, deltaBytes);
+    }
+
+    private void reserveInternal(String credentialId, long deltaBytes) {
         if (!isTrackableCredential(credentialId) || deltaBytes <= 0) {
             return;
         }
-        CredentialUsage row = lockOrCreateRow(credentialId);
-        long limit = resolveLimit(row);
-        long projected = row.getUsedBytes() + row.getReservedBytes() + deltaBytes;
-        if (limit > 0 && projected > limit) {
+        int updated = runInCurrentOrNewTx(() -> credentialUsageRepository.tryReserveBytes(
+                credentialId, deltaBytes, defaultMaxPerCredentialBytes, nowUtc()));
+        if (updated == 0) {
+            ensureRowCreatedSafely(credentialId);
+            updated = runInCurrentOrNewTx(() -> credentialUsageRepository.tryReserveBytes(
+                    credentialId, deltaBytes, defaultMaxPerCredentialBytes, nowUtc()));
+        }
+        if (updated == 0) {
+            CredentialUsage current = runInCurrentOrNewTx(() -> credentialUsageRepository.findById(credentialId).orElse(null));
+            long used = current != null ? current.getUsedBytes() : 0L;
+            long reserved = current != null ? current.getReservedBytes() : 0L;
+            long limit = current != null ? resolveLimit(current) : defaultMaxPerCredentialBytes;
             throw new UploadSpooler.StorageQuotaExceededException(
                     "Per-credential storage quota exceeded for credential '" + credentialId
-                            + "': used=" + row.getUsedBytes() + ", reserved=" + row.getReservedBytes()
+                            + "': used=" + used + ", reserved=" + reserved
                             + ", requested=" + deltaBytes + ", quota=" + limit + " bytes.");
         }
-        row.setReservedBytes(row.getReservedBytes() + deltaBytes);
-        row.setUpdatedAt(nowUtc());
-        credentialUsageRepository.saveAndFlush(row);
     }
 
     /**
@@ -101,36 +134,48 @@ public class CredentialQuotaService {
         if (safeCommitted == 0L && safeReserved == 0L) {
             return;
         }
-        CredentialUsage row = lockOrCreateRow(credentialId);
-        long remainingReserved = Math.max(0L, row.getReservedBytes() - safeReserved);
-        long limit = resolveLimit(row);
-        if (limit > 0 && row.getUsedBytes() + remainingReserved + safeCommitted > limit) {
+        int updated = credentialUsageRepository.tryCommitUsage(
+                credentialId, safeReserved, safeCommitted, defaultMaxPerCredentialBytes, nowUtc());
+        if (updated == 0) {
+            ensureRowCreatedSafely(credentialId);
+            updated = credentialUsageRepository.tryCommitUsage(
+                    credentialId, safeReserved, safeCommitted, defaultMaxPerCredentialBytes, nowUtc());
+        }
+        if (updated == 0) {
+            CredentialUsage current = credentialUsageRepository.findById(credentialId).orElse(null);
+            long used = current != null ? current.getUsedBytes() : 0L;
+            long remainingReserved = current != null ? Math.max(0L, current.getReservedBytes() - safeReserved) : 0L;
+            long limit = current != null ? resolveLimit(current) : defaultMaxPerCredentialBytes;
             throw new UploadSpooler.StorageQuotaExceededException(
                     "Per-credential storage quota exceeded at commit for credential '" + credentialId
-                            + "': used=" + row.getUsedBytes() + ", remainingReserved=" + remainingReserved
+                            + "': used=" + used + ", remainingReserved=" + remainingReserved
                             + ", committing=" + safeCommitted + ", quota=" + limit + " bytes.");
         }
-        row.setReservedBytes(remainingReserved);
-        row.setUsedBytes(row.getUsedBytes() + safeCommitted);
-        row.setUpdatedAt(nowUtc());
-        credentialUsageRepository.saveAndFlush(row);
     }
 
     /**
-     * Releases previously reserved bytes immediately on rollback ({@code PENDING -> FAILED}),
-     * {@code AbortMultipartUpload}, or abandoned multipart cleanup.
+     * Releases previously reserved bytes immediately inside caller's transaction (or a short standalone transaction
+     * when invoked outside a transaction).
      */
     @Transactional(propagation = Propagation.REQUIRED)
     public void releaseReservation(String credentialId, long reservedBytesToRelease) {
+        releaseInternal(credentialId, reservedBytesToRelease);
+    }
+
+    private <T> T runInCurrentOrNewTx(java.util.function.Supplier<T> work) {
+        if (transactionManager == null
+                || org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            return work.get();
+        }
+        TransactionTemplate required = new TransactionTemplate(transactionManager);
+        return required.execute(status -> work.get());
+    }
+
+    private void releaseInternal(String credentialId, long reservedBytesToRelease) {
         if (!isTrackableCredential(credentialId) || reservedBytesToRelease <= 0) {
             return;
         }
-        credentialUsageRepository.findByCredentialIdForUpdate(credentialId).ifPresent(row -> {
-            long updated = Math.max(0L, row.getReservedBytes() - reservedBytesToRelease);
-            row.setReservedBytes(updated);
-            row.setUpdatedAt(nowUtc());
-            credentialUsageRepository.saveAndFlush(row);
-        });
+        credentialUsageRepository.releaseReservedBytes(credentialId, reservedBytesToRelease, nowUtc());
     }
 
     /**
@@ -142,12 +187,7 @@ public class CredentialQuotaService {
         if (!isTrackableCredential(credentialId) || committedBytes <= 0) {
             return;
         }
-        credentialUsageRepository.findByCredentialIdForUpdate(credentialId).ifPresent(row -> {
-            long updated = Math.max(0L, row.getUsedBytes() - committedBytes);
-            row.setUsedBytes(updated);
-            row.setUpdatedAt(nowUtc());
-            credentialUsageRepository.saveAndFlush(row);
-        });
+        credentialUsageRepository.releaseUsedBytes(credentialId, committedBytes, nowUtc());
     }
 
     @Transactional(readOnly = true)
@@ -174,16 +214,34 @@ public class CredentialQuotaService {
         if (locked.isPresent()) {
             return locked.get();
         }
-        try {
+        ensureRowCreatedSafely(credentialId);
+        return credentialUsageRepository.findByCredentialIdForUpdate(credentialId)
+                .orElseThrow(() -> new IllegalStateException("Failed to initialize credential_usage row for " + credentialId));
+    }
+
+    private void ensureRowCreatedSafely(String credentialId) {
+        Runnable insertTask = () -> {
+            if (credentialUsageRepository.findById(credentialId).isPresent()) {
+                return;
+            }
             CredentialUsage created = new CredentialUsage();
             created.setCredentialId(credentialId);
             created.setUsedBytes(0L);
             created.setReservedBytes(0L);
             created.setUpdatedAt(nowUtc());
-            return credentialUsageRepository.saveAndFlush(created);
-        } catch (DataIntegrityViolationException concurrentInsert) {
-            return credentialUsageRepository.findByCredentialIdForUpdate(credentialId)
-                    .orElseThrow(() -> concurrentInsert);
+            credentialUsageRepository.saveAndFlush(created);
+        };
+        try {
+            if (transactionManager != null) {
+                // Separate REQUIRES_NEW prevents a concurrent unique-violation from aborting the outer PG transaction.
+                TransactionTemplate requiresNew = new TransactionTemplate(transactionManager);
+                requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                requiresNew.executeWithoutResult(status -> insertTask.run());
+            } else {
+                insertTask.run();
+            }
+        } catch (DataIntegrityViolationException ignored) {
+            // Concurrent writer created the initial row first; caller proceeds to FOR UPDATE.
         }
     }
 

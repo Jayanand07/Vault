@@ -407,6 +407,10 @@ class S3MultipartUploadIntegrationTest {
         uploadPart("/s3/mp-bucket/abandoned.bin", host, cred.accessKeyId(), cred.secretAccessKey(), now, 1, staleId, p1);
         assertFalse(objectChunkRepository.findOrderedChunks("mp-bucket/abandoned.bin", 1L).isEmpty());
         Path staleChunkPath = Path.of(dataDir, com.vault.common.util.ObjectKey.relativeChunkPath("mp-bucket/abandoned.bin", 1L, 0));
+        long staleWaitDeadline = System.currentTimeMillis() + 3000;
+        while (System.currentTimeMillis() < staleWaitDeadline && !Files.exists(staleChunkPath)) {
+            Thread.sleep(25);
+        }
         assertTrue(Files.exists(staleChunkPath));
 
         Timestamp expiredTs = Timestamp.from(Instant.now().minusSeconds(2 * 3600));

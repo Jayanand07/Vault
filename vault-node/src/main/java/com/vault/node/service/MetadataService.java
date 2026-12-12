@@ -19,7 +19,6 @@ import com.vault.node.repository.ReplicaRepository;
 import com.vault.node.security.MetadataIntegrityService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
@@ -46,11 +45,18 @@ public class MetadataService {
     @Autowired(required = false)
     private CredentialQuotaService credentialQuotaService;
 
+    @Autowired(required = false)
+    private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
     @jakarta.persistence.PersistenceContext
     private jakarta.persistence.EntityManager entityManager;
 
     public void setCredentialQuotaService(CredentialQuotaService credentialQuotaService) {
         this.credentialQuotaService = credentialQuotaService;
+    }
+
+    public void setTransactionManager(org.springframework.transaction.PlatformTransactionManager transactionManager) {
+        this.transactionManager = transactionManager;
     }
 
     public MetadataService(
@@ -80,12 +86,10 @@ public class MetadataService {
         this.replicaRepository = replicaRepository;
     }
 
-    @Transactional(isolation = Isolation.SERIALIZABLE)
     public long claimVersion(String objectId, long size, String checksum, long term, DurabilityTier tier) {
         return claimVersion(objectId, size, checksum, term, tier, null, null);
     }
 
-    @Transactional(isolation = Isolation.SERIALIZABLE)
     public long claimVersion(
             String objectId,
             long size,
@@ -97,7 +101,6 @@ public class MetadataService {
         return claimVersion(objectId, size, checksum, term, tier, chunkSize, chunkCount, null);
     }
 
-    @Transactional(isolation = Isolation.SERIALIZABLE)
     public long claimVersion(
             String objectId,
             long size,
@@ -107,6 +110,51 @@ public class MetadataService {
             Long chunkSize,
             Integer chunkCount,
             String ownerCredentialId) {
+        long initialReserved = 0L;
+        if (ownerCredentialId != null && !ownerCredentialId.isBlank() && credentialQuotaService != null) {
+            if (size > 0) {
+                credentialQuotaService.reserve(ownerCredentialId, size);
+                initialReserved = size;
+            } else {
+                credentialQuotaService.ensureInitialized(ownerCredentialId);
+            }
+        }
+
+        final long reservedAmount = initialReserved;
+        try {
+            if (transactionManager != null) {
+                org.springframework.transaction.support.TransactionTemplate claimTx =
+                        new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+                claimTx.setIsolationLevel(
+                        org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+                Long claimed = claimTx.execute(status -> claimVersionCore(
+                        objectId, size, checksum, term, tier, chunkSize, chunkCount, ownerCredentialId, reservedAmount));
+                return claimed != null ? claimed : 0L;
+            }
+            return claimVersionCore(
+                    objectId, size, checksum, term, tier, chunkSize, chunkCount, ownerCredentialId, reservedAmount);
+        } catch (Throwable t) {
+            if (reservedAmount > 0 && credentialQuotaService != null) {
+                try {
+                    credentialQuotaService.releaseReservation(ownerCredentialId, reservedAmount);
+                } catch (Exception releaseEx) {
+                    t.addSuppressed(releaseEx);
+                }
+            }
+            throw t;
+        }
+    }
+
+    private long claimVersionCore(
+            String objectId,
+            long size,
+            String checksum,
+            long term,
+            DurabilityTier tier,
+            Long chunkSize,
+            Integer chunkCount,
+            String ownerCredentialId,
+            long initialReserved) {
         UUID selfId = nodeRegistryService.getSelfNodeId();
         if (!electionRepository.verifyAndFenceLeaderLease(selfId, term)) {
             throw new StaleLeaderException(
@@ -117,12 +165,6 @@ public class MetadataService {
         Optional<ObjectMeta> maxVersion = objectMetaRepository.findFirstByObjectIdOrderByVersionDesc(objectId);
         maxVersion.ifPresent(metadataIntegrityService::verifyOrThrow);
         long newVersion = maxVersion.map(m -> m.getVersion() + 1).orElse(1L);
-
-        long initialReserved = 0L;
-        if (ownerCredentialId != null && !ownerCredentialId.isBlank() && size > 0 && credentialQuotaService != null) {
-            credentialQuotaService.reserve(ownerCredentialId, size);
-            initialReserved = size;
-        }
 
         // Insert PENDING metadata row via explicit INSERT (Persistable.isNew() = true)
         ObjectMeta meta = new ObjectMeta();
@@ -145,7 +187,6 @@ public class MetadataService {
 
         objectMetaRepository.save(meta);
         objectMetaRepository.flush();
-
         return newVersion;
     }
 
@@ -393,6 +434,11 @@ public class MetadataService {
                 objectId, List.of(ObjectStatus.ACTIVE, ObjectStatus.PENDING));
     }
 
+    @Transactional(readOnly = true)
+    public long sumPendingBytesForObject(String objectId) {
+        return objectMetaRepository.sumSizeBytesByObjectIdAndStatus(objectId, ObjectStatus.PENDING);
+    }
+
     @Transactional
     public void commitVersion(String objectId, long version) {
         commitWithFencing(objectId, version, ObjectStatus.ACTIVE, null, null);
@@ -448,19 +494,24 @@ public class MetadataService {
     @Transactional
     public void rollbackVersion(String objectId, long version) {
         ObjectMetaId id = new ObjectMetaId(objectId, version);
-        objectMetaRepository.findById(id).ifPresent(meta -> {
-            metadataIntegrityService.verifyOrThrow(meta);
-            if (meta.getStatus() == ObjectStatus.PENDING) {
-                long reserved = meta.getQuotaReservedBytes();
-                meta.setQuotaReservedBytes(0L);
-                meta.setStatus(ObjectStatus.FAILED);
-                metadataIntegrityService.sign(meta);
-                objectMetaRepository.save(meta);
-                if (reserved > 0 && meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
-                    credentialQuotaService.releaseReservation(meta.getOwnerCredentialId(), reserved);
-                }
-            }
-        });
+        objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
+                .or(() -> objectMetaRepository.findById(id))
+                .ifPresent(meta -> {
+                    if (entityManager != null && entityManager.contains(meta)) {
+                        entityManager.refresh(meta);
+                    }
+                    metadataIntegrityService.verifyOrThrow(meta);
+                    if (meta.getStatus() == ObjectStatus.PENDING) {
+                        long reserved = meta.safeQuotaReservedBytes();
+                        meta.setQuotaReservedBytes(0L);
+                        meta.setStatus(ObjectStatus.FAILED);
+                        metadataIntegrityService.sign(meta);
+                        objectMetaRepository.save(meta);
+                        if (reserved > 0 && meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+                            credentialQuotaService.releaseReservation(meta.getOwnerCredentialId(), reserved);
+                        }
+                    }
+                });
     }
 
     @Transactional(readOnly = true)

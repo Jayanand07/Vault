@@ -134,8 +134,13 @@ class ChunkingAndCrashWindowIntegrationTest {
     @Autowired private S3CredentialService s3CredentialService;
     @Autowired private com.vault.node.service.LocalStorageService localStorageService;
     @Autowired private com.vault.node.service.UploadSpooler uploadSpooler;
+    @Autowired private com.vault.node.controller.InternalController internalController;
+    @Autowired private com.vault.node.service.MetadataService metadataService;
     @Autowired private com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
     @Autowired private JdbcTemplate jdbcTemplate;
+
+    @Value("${vault.cluster.node-secret}")
+    private String nodeSecret;
 
     @MockBean private HeartbeatService heartbeatService;
 
@@ -148,6 +153,7 @@ class ChunkingAndCrashWindowIntegrationTest {
         final ConcurrentHashMap<String, byte[]> store = new ConcurrentHashMap<>();
         final AtomicInteger replicateCallCount = new AtomicInteger(0);
         volatile boolean failReplicate = false;
+        volatile boolean failReplicateWith507 = false;
         volatile Runnable onChunkReplicate;
 
         PeerServerHandle(UUID peerId, HttpServer server) {
@@ -597,7 +603,8 @@ class ChunkingAndCrashWindowIntegrationTest {
 
     @Test
     void perKeyQuotaAndDiskHeadroomRejectWith507() {
-        // Test per-key limit (vault.storage.max-per-key-bytes = 524288 = 512 KiB)
+        // Test per-key limit (vault.storage.max-per-key-bytes = 524288 = 512 KiB).
+        // Overwriting an existing key with equal-size payload must succeed (no double-counting old version before GC).
         byte[] payload300k = deterministicBytes(300 * 1024);
         String key = "quota/capped-key.bin";
         HttpHeaders hdr = new HttpHeaders();
@@ -608,18 +615,74 @@ class ChunkingAndCrashWindowIntegrationTest {
                 "/api/v1/objects?key=" + key, HttpMethod.PUT, new HttpEntity<>(payload300k, hdr), Map.class);
         assertEquals(HttpStatus.CREATED, first.getStatusCode());
 
-        // Second overwrite on same key would total 600 KiB > 512 KiB retained quota -> 507 INSUFFICIENT_STORAGE
-        ResponseEntity<Map> second = restTemplate.exchange(
+        ResponseEntity<Map> overwrite = restTemplate.exchange(
                 "/api/v1/objects?key=" + key, HttpMethod.PUT, new HttpEntity<>(payload300k, hdr), Map.class);
-        assertEquals(HttpStatus.INSUFFICIENT_STORAGE, second.getStatusCode(),
-                "Exceeding per-key quota must reject with 507 INSUFFICIENT_STORAGE: " + second.getBody());
-        assertEquals("INSUFFICIENT_STORAGE", second.getBody().get("code"));
+        assertEquals(HttpStatus.CREATED, overwrite.getStatusCode(),
+                "Equal-size overwrite must not return 507 before GC removes superseded version: " + overwrite.getBody());
+
+        // A single incoming payload larger than vault.storage.max-per-key-bytes (600 KiB > 512 KiB) -> 507 INSUFFICIENT_STORAGE
+        byte[] payload600k = deterministicBytes(600 * 1024);
+        ResponseEntity<Map> oversized = restTemplate.exchange(
+                "/api/v1/objects?key=" + key, HttpMethod.PUT, new HttpEntity<>(payload600k, hdr), Map.class);
+        assertEquals(HttpStatus.INSUFFICIENT_STORAGE, oversized.getStatusCode(),
+                "Exceeding per-key quota must reject with 507 INSUFFICIENT_STORAGE: " + oversized.getBody());
+        assertEquals("INSUFFICIENT_STORAGE", oversized.getBody().get("code"));
 
         // Direct unit check on UploadSpooler disk-headroom guard
         com.vault.node.service.UploadSpooler strictHeadroom = new com.vault.node.service.UploadSpooler(
                 10_000_000L, 65536L, Long.MAX_VALUE / 2, 0L, dataDir);
         assertThrows(com.vault.node.service.UploadSpooler.StorageQuotaExceededException.class,
                 () -> strictHeadroom.validateDiskHeadroom(4096));
+    }
+
+    @Test
+    void replicaInsufficientDiskHeadroomReturns507() {
+        // Confirm LocalStorageService and InternalController both use vault.node.data-dir
+        assertEquals(dataDir, org.springframework.test.util.ReflectionTestUtils.getField(localStorageService, "dataDirStr"));
+        assertEquals(dataDir, org.springframework.test.util.ReflectionTestUtils.getField(internalController, "dataDirStr"));
+
+        // 1. Real InternalController on this node rejects /internal/replicate with 507 when minFreeDiskBytes exceeds usable disk
+        byte[] payload = deterministicBytes(4096);
+        String checksum = ChecksumUtil.sha256(payload);
+        long version = metadataService.claimVersion(
+                "disk/headroom-direct.bin", payload.length, checksum, nodeState.getCurrentTerm(),
+                DurabilityTier.STANDARD, 65536L, 1, null);
+        Object originalMinFree = org.springframework.test.util.ReflectionTestUtils.getField(
+                internalController, "minFreeDiskBytes");
+        try {
+            org.springframework.test.util.ReflectionTestUtils.setField(
+                    internalController, "minFreeDiskBytes", Long.MAX_VALUE / 4);
+            HttpHeaders replHeaders = new HttpHeaders();
+            replHeaders.set("X-Vault-Node-Secret", nodeSecret);
+            replHeaders.set("X-Vault-Object-Id", "disk/headroom-direct.bin");
+            replHeaders.set("X-Vault-Version", String.valueOf(version));
+            replHeaders.set("X-Vault-Checksum", checksum);
+            replHeaders.set("X-Vault-Term", String.valueOf(nodeState.getCurrentTerm()));
+            replHeaders.setContentLength(payload.length);
+            ResponseEntity<String> replResp = restTemplate.exchange(
+                    "/internal/replicate", HttpMethod.POST, new HttpEntity<>(payload, replHeaders), String.class);
+            assertEquals(HttpStatus.INSUFFICIENT_STORAGE, replResp.getStatusCode(),
+                    "Replica with huge min-free-disk-bytes must reject /internal/replicate with 507: " + replResp.getBody());
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.setField(
+                    internalController, "minFreeDiskBytes", originalMinFree);
+        }
+
+        // 2. End-to-end PUT: when a required replica (CRITICAL W=3) rejects with 507, client PUT receives 507
+        peer2.failReplicateWith507 = true;
+        try {
+            HttpHeaders putHdr = new HttpHeaders();
+            putHdr.set("X-API-Key", API_KEY);
+            putHdr.set("X-Vault-Durability", "CRITICAL");
+            putHdr.setContentType(MediaType.APPLICATION_OCTET_STREAM);
+            ResponseEntity<Map> putResp = restTemplate.exchange(
+                    "/api/v1/objects?key=disk/client-replica-507.bin",
+                    HttpMethod.PUT, new HttpEntity<>(payload, putHdr), Map.class);
+            assertEquals(HttpStatus.INSUFFICIENT_STORAGE, putResp.getStatusCode(),
+                    "Write failing quorum due to replica 507 must return 507 INSUFFICIENT_STORAGE: " + putResp.getBody());
+        } finally {
+            peer2.failReplicateWith507 = false;
+        }
     }
 
     @Test
@@ -704,6 +767,11 @@ class ChunkingAndCrashWindowIntegrationTest {
             if (handle.onChunkReplicate != null) {
                 handle.onChunkReplicate.run();
             }
+            if (handle.failReplicateWith507) {
+                ex.sendResponseHeaders(507, -1);
+                ex.close();
+                return;
+            }
             if (handle.failReplicate) {
                 ex.sendResponseHeaders(500, -1);
                 ex.close();
@@ -786,6 +854,7 @@ class ChunkingAndCrashWindowIntegrationTest {
             ex.sendResponseHeaders(200, -1);
             ex.close();
         });
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
         server.start();
         return handle;
     }

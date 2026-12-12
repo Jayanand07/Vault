@@ -66,8 +66,8 @@ public class InternalController {
     @Value("${vault.storage.min-free-disk-bytes:268435456}")
     private long minFreeDiskBytes = 268435456L;
 
-    @Value("${vault.node.data-dir:}")
-    private String dataDirStr = "";
+    @Value("${vault.node.data-dir:/tmp/vault-data}")
+    private String dataDirStr = "/tmp/vault-data";
 
     public InternalController(
             LocalStorageService localStorageService,
@@ -248,15 +248,23 @@ public class InternalController {
         if (declaredLength > maxObjectSizeBytes) {
             return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body("Payload exceeds size limit");
         }
-        if (minFreeDiskBytes > 0 && !repairPushMode && dataDirStr != null && !dataDirStr.isBlank()) {
+        if (minFreeDiskBytes > 0 && !repairPushMode) {
             try {
-                Path root = java.nio.file.Paths.get(dataDirStr);
-                if (Files.exists(root)) {
-                    long usable = Files.getFileStore(root).getUsableSpace();
-                    long incoming = declaredLength > 0 ? declaredLength : 0L;
-                    if (usable < minFreeDiskBytes || (usable - incoming) < minFreeDiskBytes) {
-                        return ResponseEntity.status(HttpStatus.INSUFFICIENT_STORAGE)
-                                .body("Insufficient disk headroom on replica node");
+                String effectiveDir = (dataDirStr != null && !dataDirStr.isBlank())
+                        ? dataDirStr
+                        : System.getProperty("java.io.tmpdir");
+                if (effectiveDir != null && !effectiveDir.isBlank()) {
+                    Path root = java.nio.file.Paths.get(effectiveDir).toAbsolutePath();
+                    while (root != null && !Files.exists(root)) {
+                        root = root.getParent();
+                    }
+                    if (root != null && Files.exists(root)) {
+                        long usable = Files.getFileStore(root).getUsableSpace();
+                        long incoming = declaredLength > 0 ? declaredLength : 0L;
+                        if (usable < minFreeDiskBytes || (usable - incoming) < minFreeDiskBytes) {
+                            return ResponseEntity.status(HttpStatus.INSUFFICIENT_STORAGE)
+                                    .body("Insufficient disk headroom on replica node");
+                        }
                     }
                 }
             } catch (Exception ignored) {}

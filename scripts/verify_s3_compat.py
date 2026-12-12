@@ -17,6 +17,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import boto3
@@ -369,6 +370,49 @@ def verify_aws_cli_suite(leader_port: int, access_key: str, secret_key: str):
         run_cmd([aws_bin, "--endpoint-url", endpoint, "s3", "rb", f"s3://{bucket}"], cwd=tmp, env=env)
 
 
+def verify_concurrent_single_credential_puts(repo_root: Path, leader_port: int, access_key: str, secret_key: str):
+    """
+    Fires 20 concurrent small PUTs under ONE S3 credential against the live 3-node Compose + PG15 cluster,
+    verifying zero 409/500 serialization failures on the hot credential_usage row.
+    """
+    print("[S3-Compat] Running 20 concurrent S3 PUTs under a single credential...")
+    bucket = f"vault-ci-conc20-{secrets.token_hex(3)}"
+    setup_client = make_s3_client(leader_port, access_key, secret_key, checksum_mode="when_required")
+    setup_client.create_bucket(Bucket=bucket)
+
+    payloads = {i: f"concurrent-quota-payload-{i:02d}-".encode("utf-8") + b"X" * 1024 for i in range(20)}
+
+    def do_put(idx: int):
+        client = make_s3_client(leader_port, access_key, secret_key, checksum_mode="when_required")
+        key = f"conc/obj-{idx:02d}.bin"
+        resp = client.put_object(Bucket=bucket, Key=key, Body=payloads[idx])
+        assert resp["ETag"].strip('"') == hashlib.md5(payloads[idx]).hexdigest()
+        return idx
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        results = list(pool.map(do_put, range(20)))
+    assert len(results) == 20
+
+    for idx, expected_body in payloads.items():
+        got = setup_client.get_object(Bucket=bucket, Key=f"conc/obj-{idx:02d}.bin")["Body"].read()
+        assert got == expected_body
+
+    assert all(ch.isalnum() or ch in ("_", "-") for ch in access_key), f"Unexpected access_key format: {access_key}"
+    usage_row = run_cmd(
+        [
+            "docker", "exec", "vault-postgres", "psql", "-U", "vault", "-d", "vault", "-t", "-A", "-c",
+            f"SELECT used_bytes || ',' || reserved_bytes FROM credential_usage WHERE credential_id = 's3:{access_key}';",
+        ],
+        cwd=repo_root,
+    ).stdout.strip()
+    assert usage_row and "," in usage_row, f"Missing credential_usage row for s3:{access_key}: {usage_row!r}"
+    used_b, reserved_b = (int(x) for x in usage_row.split(",", 1))
+    expected_min = sum(len(v) for v in payloads.values())
+    assert reserved_b == 0, f"Expected reserved_bytes == 0 after 20 concurrent PUTs, got {reserved_b}"
+    assert used_b >= expected_min, f"Expected used_bytes >= {expected_min}, got {used_b}"
+    print(f"[S3-Compat] 20/20 concurrent single-credential S3 PUTs succeeded & verified (used={used_b}, reserved={reserved_b}).")
+
+
 def verify_revocation(leader_port: int, admin_key: str, access_key: str, secret_key: str):
     status, _, _ = http_json(
         f"http://127.0.0.1:{leader_port}/api/v1/admin/s3-credentials/{access_key}",
@@ -409,6 +453,7 @@ def main():
         print(f"[S3-Compat] Cluster ready: leader_port={leader_port}, follower_port={follower_port}")
 
         access_key, secret_key = verify_boto3_suite(leader_port, follower_port, admin_key)
+        verify_concurrent_single_credential_puts(repo_root, leader_port, access_key, secret_key)
         if not args.skip_awscli:
             verify_aws_cli_suite(leader_port, access_key, secret_key)
         verify_revocation(leader_port, admin_key, access_key, secret_key)

@@ -81,7 +81,15 @@ def wait_for_leader(api_key, min_active=3, timeout_s=120, exclude_container=None
                         headers={"X-API-Key": api_key},
                         timeout=3,
                     )
-                    if lst == 200 and isinstance(ldata, dict) and ldata.get("isLeader"):
+                    if (
+                        lst == 200
+                        and isinstance(ldata, dict)
+                        and ldata.get("leaderAddress") == leader_addr
+                        and any(
+                            n.get("address") == leader_addr and n.get("isLeader")
+                            for n in ldata.get("nodes", [])
+                        )
+                    ):
                         return lp, lc
         time.sleep(2)
     raise RuntimeError(f"Could not find active leader (min_active={min_active}) within {timeout_s}s")

@@ -20,7 +20,9 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 
 @Service
 @Slf4j
@@ -122,6 +124,7 @@ public class ReplicationService {
         }
 
         final long perTargetTimeoutMs = effectiveTimeoutMs;
+        AtomicReference<String> replicaStorageQuotaError = new AtomicReference<>();
         List<CompletableFuture<Boolean>> futures = targets.stream()
                 .map(node -> {
                     if (node.getNodeId().equals(nodeRegistryService.getSelfNodeId())) {
@@ -161,6 +164,10 @@ public class ReplicationService {
                         return replicateToNodeAsync(node, objectId, version, chunkIndex, tempFile, checksum, term)
                                 .orTimeout(perTargetTimeoutMs, TimeUnit.MILLISECONDS)
                                 .exceptionally(ex -> {
+                                    if (isInsufficientStorageFailure(ex)) {
+                                        replicaStorageQuotaError.compareAndSet(null,
+                                                "Replica " + node.getAddress() + " rejected write: 507 Insufficient Storage");
+                                    }
                                     log.warn("Failed to replicate {} to {}", label, node.getAddress(), ex);
                                     return false;
                                 });
@@ -180,7 +187,24 @@ public class ReplicationService {
             return new ReplicationResult(objectId, version, checksum, acks);
         }
         vaultMetrics.incrementReplicationFailures();
+        if (replicaStorageQuotaError.get() != null) {
+            throw new UploadSpooler.StorageQuotaExceededException(replicaStorageQuotaError.get());
+        }
         throw new InsufficientQuorumException("Need " + w + " confirmations, got " + acks);
+    }
+
+    private static boolean isInsufficientStorageFailure(Throwable ex) {
+        Throwable cur = ex;
+        while (cur != null) {
+            if (cur instanceof WebClientResponseException wcre && wcre.getStatusCode().value() == 507) {
+                return true;
+            }
+            if (cur instanceof UploadSpooler.StorageQuotaExceededException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private CompletableFuture<Boolean> replicateToNodeAsync(Node target, String objectId, long version,

@@ -136,10 +136,12 @@ public class ObjectService {
         if (maxPerKey <= 0 || incomingBytes < 0) {
             return;
         }
-        long existing = metadataService.sumRetainedBytesForObject(objectId);
-        if (existing + incomingBytes > maxPerKey) {
+        // Overwriting an existing ACTIVE object replaces the live version cleanly; only in-flight PENDING
+        // bytes (not superseded/live historical versions awaiting GC) count alongside incomingBytes.
+        long inflightPending = metadataService.sumPendingBytesForObject(objectId);
+        if (inflightPending + incomingBytes > maxPerKey) {
             throw new UploadSpooler.StorageQuotaExceededException(
-                    "Per-key storage quota exceeded for '" + objectId + "': existing=" + existing
+                    "Per-key storage quota exceeded for '" + objectId + "': inflightPending=" + inflightPending
                             + ", incoming=" + incomingBytes + ", limit=" + maxPerKey + " bytes.");
         }
     }
@@ -319,8 +321,8 @@ public class ObjectService {
         java.util.concurrent.locks.Lock lock = objectLocks.get(objectId);
         lock.lock();
         long maxPerKey = uploadSpooler.getMaxPerKeyBytes();
-        long existingRetained = maxPerKey > 0 ? metadataService.sumRetainedBytesForObject(objectId) : 0L;
-        if (maxPerKey > 0 && existingRetained + firstChunk.sizeBytes() > maxPerKey) {
+        long inflightPending = maxPerKey > 0 ? metadataService.sumPendingBytesForObject(objectId) : 0L;
+        if (maxPerKey > 0 && inflightPending + firstChunk.sizeBytes() > maxPerKey) {
             lock.unlock();
             throw new UploadSpooler.StorageQuotaExceededException(
                     "Per-key storage quota exceeded for '" + objectId + "' (limit=" + maxPerKey + " bytes).");
@@ -356,7 +358,7 @@ public class ObjectService {
                 currentChunk = uploadSpooler.spoolNextChunk(
                         remainingInput, sharedBuffer, totalBytes, wholeDigest, "vault-chunk-");
                 totalBytes += currentChunk.sizeBytes();
-                if (maxPerKey > 0 && existingRetained + totalBytes > maxPerKey) {
+                if (maxPerKey > 0 && inflightPending + totalBytes > maxPerKey) {
                     throw new UploadSpooler.StorageQuotaExceededException(
                             "Per-key storage quota exceeded for '" + objectId + "': limit=" + maxPerKey + " bytes.");
                 }
@@ -416,7 +418,7 @@ public class ObjectService {
     private long claimVersionWithRetry(
             String objectId, long size, String checksum, long term, DurabilityTier tier,
             Long chunkSize, Integer chunkCount, String ownerCredentialId) {
-        int maxAttempts = 3;
+        int maxAttempts = 8;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
                 return metadataService.claimVersion(
@@ -428,6 +430,12 @@ public class ObjectService {
                     throw e;
                 }
                 log.warn("Version claim collision/serialization retry ({}/{}) for {}", attempt, maxAttempts, objectId);
+                try {
+                    Thread.sleep(java.util.concurrent.ThreadLocalRandom.current().nextInt(2, 10));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
             }
         }
         throw new IllegalStateException("Unreachable");
@@ -456,7 +464,7 @@ public class ObjectService {
     }
 
     private long claimVersionWithRetry(String objectId, long size, String checksum, long term, DurabilityTier tier) {
-        int maxAttempts = 3;
+        int maxAttempts = 8;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
                 return metadataService.claimVersion(objectId, size, checksum, term, tier);
@@ -467,6 +475,12 @@ public class ObjectService {
                     throw e;
                 }
                 log.warn("Version claim collision/serialization retry ({}/{}) for {}", attempt, maxAttempts, objectId);
+                try {
+                    Thread.sleep(java.util.concurrent.ThreadLocalRandom.current().nextInt(2, 10));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
             }
         }
         throw new IllegalStateException("Unreachable");
