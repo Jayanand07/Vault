@@ -59,7 +59,7 @@ def http_json(url, method="GET", headers=None, body=None, timeout=15):
         return 0, {}, None
 
 
-def wait_for_leader(api_key, min_active=3, timeout_s=120):
+def wait_for_leader(api_key, min_active=3, timeout_s=120, exclude_container=None):
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         for port in (8081, 8082, 8083):
@@ -70,8 +70,19 @@ def wait_for_leader(api_key, min_active=3, timeout_s=120):
             )
             if st == 200 and isinstance(data, dict):
                 leader_addr = data.get("leaderAddress")
-                if data.get("activeNodeCount", 0) >= min_active and leader_addr in PORT_MAP:
-                    return PORT_MAP[leader_addr]
+                if (
+                    data.get("activeNodeCount", 0) >= min_active
+                    and leader_addr in PORT_MAP
+                    and PORT_MAP[leader_addr][1] != exclude_container
+                ):
+                    lp, lc = PORT_MAP[leader_addr]
+                    lst, _, ldata = http_json(
+                        f"http://127.0.0.1:{lp}/api/v1/cluster/status",
+                        headers={"X-API-Key": api_key},
+                        timeout=3,
+                    )
+                    if lst == 200 and isinstance(ldata, dict) and ldata.get("isLeader"):
+                        return lp, lc
         time.sleep(2)
     raise RuntimeError(f"Could not find active leader (min_active={min_active}) within {timeout_s}s")
 
@@ -409,7 +420,9 @@ def run_suite(repo_root: Path, api_key: str):
     ))
     assert active_after_kill == 0, f"Incomplete multi-chunk upload committed ACTIVE rows: {active_after_kill}"
 
-    new_leader_port, _ = wait_for_leader(api_key, min_active=2, timeout_s=45)
+    new_leader_port, _ = wait_for_leader(
+        api_key, min_active=2, timeout_s=60, exclude_container=leader_container
+    )
     retry_hash = hashlib.sha256()
     retry_conn = http.client.HTTPConnection("127.0.0.1", new_leader_port, timeout=300)
     retry_conn.putrequest("PUT", f"/api/v1/objects?key={urllib.parse.quote(crash_key, safe='')}")
