@@ -19,10 +19,12 @@ import com.vault.node.repository.ObjectChunkReplicaRepository;
 import com.vault.node.repository.ObjectChunkRepository;
 import com.vault.node.repository.ObjectMetaRepository;
 import com.vault.node.repository.ReplicaRepository;
+import com.vault.node.repository.S3BucketRepository;
 import com.vault.node.security.MetadataIntegrityService;
 import com.vault.node.service.ApiKeyService;
 import com.vault.node.service.GarbageCollector;
 import com.vault.node.service.NodeRegistryService;
+import com.vault.node.service.S3CatalogService;
 import com.vault.node.service.S3CredentialService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -119,6 +121,8 @@ class CredentialQuotaIntegrationTest {
     @Autowired private CredentialUsageRepository credentialUsageRepository;
     @Autowired private ApiKeyService apiKeyService;
     @Autowired private S3CredentialService s3CredentialService;
+    @Autowired private S3CatalogService s3CatalogService;
+    @Autowired private S3BucketRepository s3BucketRepository;
     @Autowired private GarbageCollector garbageCollector;
     @Autowired private MetadataIntegrityService metadataIntegrityService;
     @Autowired private JdbcTemplate jdbcTemplate;
@@ -438,6 +442,50 @@ class CredentialQuotaIntegrationTest {
                     "Exact sum of 20 concurrent committed objects must be accounted");
             assertEquals(0L, usage.getReservedBytes(),
                     "No leaked reserved_bytes allowed after 20 concurrent PUTs commit");
+            assertTrue(s3BucketRepository.existsById("concurrent-20"),
+                    "Auto-registered bucket namespace must exist after concurrent PUTs");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentEnsureBucketNamespaceAndCreateBucketNeverThrowRollbackOnly() throws Exception {
+        int threads = 20;
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        try {
+            var ensureGate = new java.util.concurrent.CountDownLatch(1);
+            List<java.util.concurrent.Future<Void>> ensureFutures = new java.util.ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                ensureFutures.add(executor.submit(() -> {
+                    ensureGate.await();
+                    s3CatalogService.ensureBucketNamespace("race-ensure-bkt");
+                    return null;
+                }));
+            }
+            ensureGate.countDown();
+            for (var future : ensureFutures) {
+                future.get();
+            }
+            assertTrue(s3BucketRepository.existsById("race-ensure-bkt"));
+
+            var createGate = new java.util.concurrent.CountDownLatch(1);
+            List<java.util.concurrent.Future<S3CatalogService.BucketEntry>> createFutures = new java.util.ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                createFutures.add(executor.submit(() -> {
+                    createGate.await();
+                    return s3CatalogService.createBucket("race-create-bkt");
+                }));
+            }
+            createGate.countDown();
+            for (var future : createFutures) {
+                S3CatalogService.BucketEntry entry = future.get();
+                assertEquals("race-create-bkt", entry.name());
+                assertNotNull(entry.createdAt());
+            }
+            assertTrue(s3BucketRepository.existsById("race-create-bkt"));
+            assertEquals(1, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM s3_buckets WHERE name = 'race-create-bkt'", Integer.class));
         } finally {
             executor.shutdownNow();
         }
