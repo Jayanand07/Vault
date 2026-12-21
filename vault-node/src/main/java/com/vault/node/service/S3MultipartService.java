@@ -152,10 +152,10 @@ public class S3MultipartService {
         long version = metadataService.claimVersion(
                 objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term,
                 DurabilityTier.STANDARD, uploadSpooler.getChunkSizeBytes(), 0, ownerCredentialId);
-        return transactionTemplate.execute(status -> {
-            String uploadId = UUID.randomUUID().toString().replace("-", "");
+        String uploadId = transactionTemplate.execute(status -> {
+            String id = UUID.randomUUID().toString().replace("-", "");
             MultipartUpload entity = new MultipartUpload();
-            entity.setUploadId(uploadId);
+            entity.setUploadId(id);
             entity.setObjectId(objectId);
             entity.setBucket(bucket);
             entity.setContentType(contentType != null && !contentType.isBlank()
@@ -172,9 +172,10 @@ public class S3MultipartService {
             entity.setCreatedAt(now);
             entity.setUpdatedAt(now);
             uploadRepository.saveAndFlush(entity);
-            catalogService.ensureBucketNamespace(bucket);
-            return uploadId;
+            return id;
         });
+        catalogService.ensureBucketNamespace(bucket);
+        return uploadId;
     }
 
     public String stagePart(
@@ -421,8 +422,8 @@ public class S3MultipartService {
             current.setUpdatedAt(OffsetDateTime.now());
             uploadRepository.saveAndFlush(current);
             partRepository.deleteByUploadId(uploadId);
-            catalogService.ensureBucketNamespace(bucket);
         });
+        catalogService.ensureBucketNamespace(bucket);
         deleteDirectoryQuietly(resolveSafeUploadDir(uploadId));
 
         return new CompletedMultipartResult(bucket, key, multipartEtag);

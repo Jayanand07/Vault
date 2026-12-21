@@ -9,8 +9,13 @@ import com.vault.node.security.MetadataIntegrityService;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
@@ -22,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -53,38 +59,68 @@ public class S3CatalogService {
     @PersistenceContext
     private EntityManager entityManager;
 
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
     public static void validateBucketName(String bucket) {
         if (bucket == null || bucket.isBlank() || bucket.contains("..") || !VALID_BUCKET.matcher(bucket).matches()) {
             throw new IllegalArgumentException("Invalid S3 bucket name: " + bucket);
         }
     }
 
-    @Transactional
     public BucketEntry createBucket(String bucket) {
         validateBucketName(bucket);
         S3Bucket existing = bucketRepository.findById(bucket).orElse(null);
         if (existing != null) {
             return new BucketEntry(existing.getName(), existing.getCreatedAt());
         }
-        S3Bucket entity = new S3Bucket();
-        entity.setName(bucket);
-        entity.setCreatedAt(OffsetDateTime.now());
-        S3Bucket saved = bucketRepository.saveAndFlush(entity);
-        return new BucketEntry(saved.getName(), saved.getCreatedAt());
+        try {
+            S3Bucket saved = runInRequiresNew(() -> {
+                S3Bucket found = bucketRepository.findById(bucket).orElse(null);
+                if (found != null) {
+                    return found;
+                }
+                S3Bucket entity = new S3Bucket();
+                entity.setName(bucket);
+                entity.setCreatedAt(OffsetDateTime.now());
+                return bucketRepository.saveAndFlush(entity);
+            });
+            return new BucketEntry(saved.getName(), saved.getCreatedAt());
+        } catch (DataIntegrityViolationException ignored) {
+            S3Bucket winner = bucketRepository.findById(bucket)
+                    .orElseThrow(() -> new IllegalStateException("Bucket disappeared after concurrent create: " + bucket));
+            return new BucketEntry(winner.getName(), winner.getCreatedAt());
+        }
     }
 
-    @Transactional
     public void ensureBucketNamespace(String bucket) {
-        if (bucket != null && VALID_BUCKET.matcher(bucket).matches() && !bucketRepository.existsById(bucket)) {
-            S3Bucket entity = new S3Bucket();
-            entity.setName(bucket);
-            entity.setCreatedAt(OffsetDateTime.now());
-            try {
-                bucketRepository.saveAndFlush(entity);
-            } catch (Exception ignored) {
-                // Concurrent PutObject auto-registering the same bucket is benign
-            }
+        if (bucket == null || !VALID_BUCKET.matcher(bucket).matches() || bucketRepository.existsById(bucket)) {
+            return;
         }
+        try {
+            // Isolate insert in REQUIRES_NEW and catch PK violations outside the tx so neither
+            // this method nor any caller's transaction is ever marked rollback-only.
+            runInRequiresNew(() -> {
+                if (!bucketRepository.existsById(bucket)) {
+                    S3Bucket entity = new S3Bucket();
+                    entity.setName(bucket);
+                    entity.setCreatedAt(OffsetDateTime.now());
+                    bucketRepository.saveAndFlush(entity);
+                }
+                return null;
+            });
+        } catch (DataIntegrityViolationException ignored) {
+            // Concurrent PutObject / CreateBucket auto-registering the same bucket is benign.
+        }
+    }
+
+    private <T> T runInRequiresNew(Supplier<T> work) {
+        if (transactionManager == null) {
+            return work.get();
+        }
+        TransactionTemplate requiresNew = new TransactionTemplate(transactionManager);
+        requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return requiresNew.execute(status -> work.get());
     }
 
     @Transactional(readOnly = true)
