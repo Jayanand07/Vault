@@ -22,6 +22,7 @@ import com.vault.node.repository.ReplicaRepository;
 import com.vault.node.repository.S3BucketRepository;
 import com.vault.node.security.MetadataIntegrityService;
 import com.vault.node.service.ApiKeyService;
+import com.vault.node.service.CredentialQuotaService;
 import com.vault.node.service.GarbageCollector;
 import com.vault.node.service.NodeRegistryService;
 import com.vault.node.service.S3CatalogService;
@@ -123,6 +124,7 @@ class CredentialQuotaIntegrationTest {
     @Autowired private S3CredentialService s3CredentialService;
     @Autowired private S3CatalogService s3CatalogService;
     @Autowired private S3BucketRepository s3BucketRepository;
+    @Autowired private CredentialQuotaService credentialQuotaService;
     @Autowired private GarbageCollector garbageCollector;
     @Autowired private MetadataIntegrityService metadataIntegrityService;
     @Autowired private JdbcTemplate jdbcTemplate;
@@ -486,6 +488,33 @@ class CredentialQuotaIntegrationTest {
             assertTrue(s3BucketRepository.existsById("race-create-bkt"));
             assertEquals(1, jdbcTemplate.queryForObject(
                     "SELECT COUNT(*) FROM s3_buckets WHERE name = 'race-create-bkt'", Integer.class));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void coldCredentialReserveInsideActiveTransactionsNeverOpensSecondConnectionDeadlock() throws Exception {
+        String coldCred = "s3:COLD_ON_CONFLICT_" + UUID.randomUUID();
+        int threads = 10;
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        var gate = new java.util.concurrent.CountDownLatch(1);
+        try {
+            List<java.util.concurrent.Future<Void>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(executor.submit(() -> {
+                    gate.await();
+                    credentialQuotaService.reserve(coldCred, 1000L);
+                    return null;
+                }));
+            }
+            gate.countDown();
+            for (var f : futures) {
+                f.get();
+            }
+            CredentialUsage usage = credentialUsageRepository.findById(coldCred).orElseThrow();
+            assertEquals(10_000L, usage.getReservedBytes());
+            assertEquals(0L, usage.getUsedBytes());
         } finally {
             executor.shutdownNow();
         }

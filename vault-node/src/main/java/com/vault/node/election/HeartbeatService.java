@@ -3,18 +3,24 @@ package com.vault.node.election;
 import com.vault.node.model.Node;
 import com.vault.node.repository.ElectionRepository;
 import com.vault.node.service.NodeRegistryService;
-import lombok.RequiredArgsConstructor;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class HeartbeatService {
 
@@ -22,7 +28,20 @@ public class HeartbeatService {
     private final NodeRegistryService nodeRegistryService;
     private final NodeState nodeState;
     private final com.vault.node.service.FailurePredictionEngine failurePredictionEngine;
-    private final WebClient internalWebClient;
+    private final WebClient heartbeatWebClient;
+
+    public HeartbeatService(
+            ElectionRepository electionRepository,
+            NodeRegistryService nodeRegistryService,
+            NodeState nodeState,
+            com.vault.node.service.FailurePredictionEngine failurePredictionEngine,
+            @Qualifier("heartbeatWebClient") WebClient heartbeatWebClient) {
+        this.electionRepository = electionRepository;
+        this.nodeRegistryService = nodeRegistryService;
+        this.nodeState = nodeState;
+        this.failurePredictionEngine = failurePredictionEngine;
+        this.heartbeatWebClient = heartbeatWebClient;
+    }
 
     @Value("${vault.cluster.node-secret}")
     private String nodeSecret;
@@ -33,10 +52,24 @@ public class HeartbeatService {
     @Value("${vault.election.down-threshold:6}")
     private int downThreshold = 6;
 
-    private final java.util.Map<java.util.UUID, Integer> failureCounts = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<UUID, Integer> failureCounts = new ConcurrentHashMap<>();
+    private final Set<UUID> inFlightPeers = ConcurrentHashMap.newKeySet();
+
+    // Offload blocking JDBC status updates off Reactor Netty I/O event-loop threads.
+    private final ExecutorService dbExecutor = Executors.newFixedThreadPool(2, runnable -> {
+        Thread thread = new Thread(runnable, "vault-heartbeat-db");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    @PreDestroy
+    public void shutdown() {
+        dbExecutor.shutdownNow();
+    }
 
     public void clearFailureCounts() {
         failureCounts.clear();
+        inFlightPeers.clear();
     }
 
     @Scheduled(fixedRateString = "${vault.election.heartbeat-interval-ms:1000}")
@@ -79,45 +112,61 @@ public class HeartbeatService {
                 .toList();
 
         List<CompletableFuture<Void>> futures = others.stream().map(node -> {
+            UUID peerId = node.getNodeId();
+            if (!inFlightPeers.add(peerId)) {
+                log.debug("Skipping heartbeat to {} because a previous probe is still in flight", node.getAddress());
+                return CompletableFuture.<Void>completedFuture(null);
+            }
             long startTime = System.currentTimeMillis();
             CompletableFuture<Void> done = new CompletableFuture<>();
-            internalWebClient.post()
+            heartbeatWebClient.post()
                     .uri("http://" + node.getAddress() + "/internal/heartbeat?term=" + heartbeatTerm + "&leaderId=" + nodeRegistryService.getSelfNodeId())
                     .header("X-Vault-Node-Secret", nodeSecret)
                     .retrieve()
                     .toBodilessEntity()
                     .subscribe(
                             response -> {
-                                try {
-                                    long latency = System.currentTimeMillis() - startTime;
-                                    failurePredictionEngine.recordLatency(node.getNodeId().toString(), latency);
-
-                                    Integer failures = failureCounts.getOrDefault(node.getNodeId(), 0);
-                                    if (failures > 0 || node.getStatus() != com.vault.common.model.NodeStatus.UP) {
-                                        failureCounts.put(node.getNodeId(), 0);
-                                        nodeRegistryService.markNodeUp(node.getNodeId());
+                                long latency = System.currentTimeMillis() - startTime;
+                                runHeartbeatDbTask(peerId, done, () -> {
+                                    failurePredictionEngine.recordLatency(peerId.toString(), latency);
+                                    Integer previous = failureCounts.put(peerId, 0);
+                                    if ((previous != null && previous > 0)
+                                            || node.getStatus() != com.vault.common.model.NodeStatus.UP) {
+                                        nodeRegistryService.markNodeUp(peerId);
                                     }
-                                } finally {
-                                    done.complete(null);
-                                }
+                                });
                             },
-                            error -> {
-                                try {
-                                    int failures = failureCounts.getOrDefault(node.getNodeId(), 0) + 1;
-                                    failureCounts.put(node.getNodeId(), failures);
-                                    log.debug("Failed to send heartbeat to {}: {} (count: {})", node.getAddress(), error.getMessage(), failures);
-                                    if (failures >= downThreshold) {
-                                        nodeRegistryService.markNodeDown(node.getNodeId());
-                                    } else if (failures >= suspectThreshold) {
-                                        nodeRegistryService.markNodeSuspect(node.getNodeId());
-                                    }
-                                } finally {
-                                    done.complete(null);
+                            error -> runHeartbeatDbTask(peerId, done, () -> {
+                                int failures = failureCounts.merge(peerId, 1, Integer::sum);
+                                log.debug("Failed to send heartbeat to {}: {} (count: {})",
+                                        node.getAddress(), error.getMessage(), failures);
+                                if (failures >= downThreshold) {
+                                    nodeRegistryService.markNodeDown(peerId);
+                                } else if (failures >= suspectThreshold) {
+                                    nodeRegistryService.markNodeSuspect(peerId);
                                 }
-                            }
+                            })
                     );
             return done;
         }).toList();
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]));
+    }
+
+    private void runHeartbeatDbTask(UUID peerId, CompletableFuture<Void> done, Runnable dbTask) {
+        try {
+            dbExecutor.execute(() -> {
+                try {
+                    dbTask.run();
+                } catch (Exception e) {
+                    log.warn("Heartbeat DB update failed for peer {}: {}", peerId, e.getMessage());
+                } finally {
+                    inFlightPeers.remove(peerId);
+                    done.complete(null);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            inFlightPeers.remove(peerId);
+            done.complete(null);
+        }
     }
 }

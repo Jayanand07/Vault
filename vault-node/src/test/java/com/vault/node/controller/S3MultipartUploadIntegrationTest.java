@@ -128,6 +128,9 @@ class S3MultipartUploadIntegrationTest {
     private GarbageCollector garbageCollector;
 
     @Autowired
+    private com.vault.node.service.S3MultipartService s3MultipartService;
+
+    @Autowired
     private JdbcTemplate jdbcTemplate;
 
     @MockBean
@@ -457,6 +460,23 @@ class S3MultipartUploadIntegrationTest {
         assertEquals(HttpStatus.PAYLOAD_TOO_LARGE, overResp.getStatusCode(), overResp.getBody());
         assertNotNull(overResp.getBody());
         assertTrue(overResp.getBody().contains("<Code>EntityTooLarge</Code>"), overResp.getBody());
+    }
+
+    @Test
+    void forwardedMultipartPartComputesTrueMd5WithoutPostEofSupplier() throws Exception {
+        String objectId = "mp-bucket/forwarded-md5.bin";
+        String uploadId = s3MultipartService.initiateUpload("mp-bucket", objectId, "application/octet-stream", null);
+        byte[] payload = "forwarded-multipart-part-bytes-spanning-checksum".getBytes(StandardCharsets.UTF_8);
+        String expectedMd5 = java.util.HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(payload));
+
+        // Follower-forwarded uploads pass null postEofDigestSupplier; partMd5 must hash the stream itself
+        String actualEtag = s3MultipartService.stagePartStreaming(
+                objectId, uploadId, 1, new java.io.ByteArrayInputStream(payload), null);
+
+        assertNotEquals("d41d8cd98f00b204e9800998ecf8427e", actualEtag,
+                "Forwarded multipart part ETag must never be the empty-string MD5");
+        assertEquals(expectedMd5, actualEtag);
+        s3MultipartService.abortUpload(objectId, uploadId);
     }
 
     private String uploadPart(

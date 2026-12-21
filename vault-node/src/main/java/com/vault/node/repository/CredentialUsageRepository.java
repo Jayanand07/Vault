@@ -19,6 +19,30 @@ public interface CredentialUsageRepository extends JpaRepository<CredentialUsage
     @Query("SELECT c FROM CredentialUsage c WHERE c.credentialId = :credentialId")
     Optional<CredentialUsage> findByCredentialIdForUpdate(@Param("credentialId") String credentialId);
 
+    @Modifying
+    @Query(value = """
+            INSERT INTO credential_usage (credential_id, used_bytes, reserved_bytes, updated_at)
+            VALUES (:credentialId, 0, 0, :now)
+            ON CONFLICT (credential_id) DO NOTHING
+            """, nativeQuery = true)
+    int insertIfAbsentPostgres(
+            @Param("credentialId") String credentialId,
+            @Param("now") OffsetDateTime now);
+
+    @Modifying
+    @Query(value = """
+            MERGE INTO credential_usage t
+            USING (SELECT CAST(:credentialId AS VARCHAR(255)) AS credential_id,
+                          CAST(:now AS TIMESTAMP WITH TIME ZONE) AS updated_at) s
+            ON t.credential_id = s.credential_id
+            WHEN NOT MATCHED THEN
+                INSERT (credential_id, used_bytes, reserved_bytes, updated_at)
+                VALUES (s.credential_id, 0, 0, s.updated_at)
+            """, nativeQuery = true)
+    int insertIfAbsentMerge(
+            @Param("credentialId") String credentialId,
+            @Param("now") OffsetDateTime now);
+
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("""
             UPDATE CredentialUsage c
