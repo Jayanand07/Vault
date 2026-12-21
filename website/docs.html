@@ -105,20 +105,17 @@
         </div>
 
         <div class="docs-section" id="api">
-            <h2>S3-Compatible API Reference (Experimental)</h2>
-            <p>Vault includes an experimental S3-style path adapter for testing alongside standard native REST endpoints. AWS SigV4 is not implemented; clients must supply <code>X-API-Key</code>.</p>
+            <h2>S3-Compatible API Reference (AWS SigV4)</h2>
+            <p>Vault exposes a path-style S3-compatible endpoint verified against unmodified <code>boto3</code> and <code>aws-cli</code> using AWS Signature Version 4 (header and presigned URLs). Legacy <code>X-API-Key</code> fallback on <code>/s3/*</code> is disabled outside the <code>dev</code> profile.</p>
 
             <h3>Upload an Object</h3>
             <div class="api-endpoint">
                 <span class="method post">PUT</span>
                 <span>/s3/{bucket}/{key}</span>
             </div>
-            <p>Accepts raw binary payloads up to 128 MiB (multipart forms return HTTP 415) and replicates via cluster quorum.</p>
-            <div class="code-block">curl -X PUT http://localhost:8081/s3/my-bucket/folder/image.png \
-  -H "X-API-Key: $VAULT_API_KEY" \
-  -H "Content-Type: application/octet-stream" \
-  --data-binary @local-image.png</div>
-            <p><strong>Note:</strong> All <code>/api/*</code> and <code>/s3/*</code> routes enforce <code>X-API-Key</code> authentication configured via <code>VAULT_API_KEYS</code>.</p>
+            <p>Accepts raw binary payloads up to 5 GiB (streamed into 64 MiB replicated chunks; multipart forms return HTTP 415) and replicates via cluster quorum.</p>
+            <div class="code-block">aws --endpoint-url http://localhost:8081/s3 s3 cp ./local-image.png s3://my-bucket/folder/image.png</div>
+            <p><strong>Note:</strong> <code>/api/*</code> routes enforce <code>X-API-Key</code> authentication (DB-backed scoped keys or bootstrap <code>VAULT_API_KEYS</code>); <code>/s3/*</code> routes enforce AWS SigV4 credentials issued via <code>/api/v1/admin/s3-credentials</code>.</p>
 
             <h3>Download an Object</h3>
             <div class="api-endpoint">
@@ -126,8 +123,7 @@
                 <span>/s3/{bucket}/{key}</span>
             </div>
             <p>Streams the verified object from storage.</p>
-            <div class="code-block">curl -H "X-API-Key: $VAULT_API_KEY" \
-  http://localhost:8081/s3/my-bucket/folder/image.png -o downloaded-image.png</div>
+            <div class="code-block">aws --endpoint-url http://localhost:8081/s3 s3 cp s3://my-bucket/folder/image.png ./downloaded-image.png</div>
 
             <h3>Delete an Object</h3>
             <div class="api-endpoint">
@@ -135,8 +131,7 @@
                 <span>/s3/{bucket}/{key}</span>
             </div>
             <p>Creates a tombstone version marked for asynchronous garbage collection.</p>
-            <div class="code-block">curl -X DELETE -H "X-API-Key: $VAULT_API_KEY" \
-  http://localhost:8081/s3/my-bucket/folder/image.png</div>
+            <div class="code-block">aws --endpoint-url http://localhost:8081/s3 s3 rm s3://my-bucket/folder/image.png</div>
         </div>
 
         <div class="docs-section" id="architecture">

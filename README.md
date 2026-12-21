@@ -246,5 +246,10 @@ vault/
 
 ---
 
+## 👥 Contributors
+Jay Anand · Gaurav Nayyar · Anshuman Raj · Yashraj Yadav · Aradhya Bhardwaj · Kushagra Agarwal
+
+---
+
 ## 📄 License
 Vault is distributed under the [MIT License](LICENSE).

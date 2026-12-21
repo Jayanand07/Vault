@@ -20,7 +20,7 @@
 
 ## 2. Benchmark Workloads & Empirical Results
 
-All tests conducted using [`scripts/benchmark.py`](file:///c:/Users/anand/OneDrive/Desktop/Capstone%20Project/vault/scripts/benchmark.py) on local NVMe SSD storage with a 3-node cluster.
+All tests conducted using [`scripts/benchmark.py`](../scripts/benchmark.py) on local NVMe SSD storage with a 3-node cluster.
 
 ### Test A: Throughput & Latency by Durability Tier
 *Workload: 100 requests of 64 KB payloads, 4 concurrent workers.*
@@ -61,6 +61,18 @@ JVM Memory Profile During 128MB File Transfer:
 | **Corrupted Read (Read-Repair)** | 14.6 ms | 28.1 ms | Detects hash mismatch, queries peer, heals disk, streams |
 
 *Even with automatic fault detection, read repair completes in under 30ms, preventing user-facing HTTP 500 errors.*
+
+---
+
+### Test D: CI-Verified 1 GiB Multi-Chunk Streaming & 5-Minute Chaos Soak
+Measured on GitHub Actions (`ubuntu-latest`, 3-node Docker Compose + PostgreSQL 15) on `phase2-chunking`:
+
+| Run | 128 MiB PUT+GET | 1024 MiB PUT+GET | Peak JVM Heap (Limit 384 MiB) | 5-min Soak p50 / p95 / p99 | Breakdown (`PUT` / `GET` / `DELETE` p99) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| [`48967134849`](https://github.com/Jayanand07/Vault/actions/runs/48967134849) | 5.7 s | 40.3 s | 167.3 / 183.9 MiB | 20.7 / 91.3 / 205.8 ms | 79.9 / 74.7 / 304.8 ms |
+| [`48967150871`](https://github.com/Jayanand07/Vault/actions/runs/48967150871) | 3.5 s | 32.2 s | 159.4 / 155.0 MiB | 13.3 / 54.4 / 91.7 ms | 49.6 / 35.6 / 190.0 ms |
+| [`48968477782`](https://github.com/Jayanand07/Vault/actions/runs/48968477782) | 3.7 s | 32.0 s | 167.0 / 196.3 MiB | 12.5 / 52.3 / 97.6 ms | 45.0 / 34.1 / 335.3 ms |
+| [`50768973693`](https://github.com/Jayanand07/Vault/actions/runs/50768973693) | 4.7 s | 23.6 s | 156.0 / 165.7 MiB | 17.5 / 79.3 / 154.3 ms | 69.3 / 57.7 / 296.7 ms |
 
 ---
 

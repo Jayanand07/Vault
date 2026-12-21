@@ -1,6 +1,9 @@
 services:
   vault-node-1:
-    build: .
+    image: vault-node:local
+    build:
+      context: .
+      target: ${VAULT_DOCKER_TARGET:-build-from-source}
     container_name: vault-node-1
     environment:
       VAULT_NODE_ID: "11111111-1111-1111-1111-111111111111"
@@ -36,7 +39,10 @@ services:
       retries: 3
 
   vault-node-2:
-    build: .
+    image: vault-node:local
+    build:
+      context: .
+      target: ${VAULT_DOCKER_TARGET:-build-from-source}
     container_name: vault-node-2
     environment:
       VAULT_NODE_ID: "22222222-2222-2222-2222-222222222222"
@@ -72,7 +78,10 @@ services:
       retries: 3
 
   vault-node-3:
-    build: .
+    image: vault-node:local
+    build:
+      context: .
+      target: ${VAULT_DOCKER_TARGET:-build-from-source}
     container_name: vault-node-3
     environment:
       VAULT_NODE_ID: "33333333-3333-3333-3333-333333333333"
