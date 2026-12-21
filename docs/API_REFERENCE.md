@@ -13,18 +13,18 @@ Vault exposes a path-style Amazon S3-compatible endpoint at `/s3` authenticated 
     *   `GET /api/v1/admin/s3-credentials`: lists active/revoked credential metadata (never exposes secrets).
     *   `DELETE /api/v1/admin/s3-credentials/{accessKeyId}`: immediately revokes the credential.
 *   **Legacy Header Flag:** `vault.s3.legacy-api-key-auth` controls `X-API-Key` fallback on `/s3/**` (defaults to `false` outside the `dev` profile; rejected with `403 AccessDenied` XML in production).
-*   **S3 Error Contract:** Errors under `/s3` return standard S3 XML `<Error>` payloads (`SignatureDoesNotMatch`, `InvalidAccessKeyId`, `RequestTimeTooSkewed`, `AccessDenied`, `EntityTooLarge`, `NoSuchKey`, `NoSuchBucket`, `NoSuchUpload`, `InvalidPart`, `InvalidPartOrder`) with `<RequestId>` matching `X-Request-Id`.
+*   **S3 Error Contract:** Errors under `/s3` return standard S3 XML `<Error>` payloads (`SignatureDoesNotMatch`, `InvalidAccessKeyId`, `RequestTimeTooSkewed`, `AccessDenied`, `EntityTooLarge`, `InsufficientStorage`, `NoSuchKey`, `NoSuchBucket`, `NoSuchUpload`, `InvalidPart`, `InvalidPartOrder`) with `<RequestId>` matching `X-Request-Id`.
 
 | Operation / Feature | S3 Protocol Command | Vault Support | Notes |
 | :--- | :--- | :---: | :--- |
 | **Bucket Operations** | `CreateBucket`, `HeadBucket`, `ListBuckets`, `DeleteBucket` | ✅ Supported | Backed by `s3_buckets` (`V12`); `DeleteBucket` requires empty bucket |
-| **Put Object** | `PUT /s3/{bucket}/{key}` | ✅ Supported | Supports `x-amz-content-sha256` hex SHA-256, `UNSIGNED-PAYLOAD`, and `aws-chunked` (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`) with `CRC32`/`CRC32C`/`SHA256`/`CRC64NVME` trailer verification; `ETag` is MD5 hex; up to `vault.storage.max-object-size-bytes` (128 MiB default, `413 EntityTooLarge` over limit) |
-| **Get Object & Range** | `GET /s3/{bucket}/{key}` | ✅ Supported | SHA-256 pre-verified streaming download; supports `Range: bytes=...` (`206 Partial Content` + `Content-Range`, `416` on invalid range) |
+| **Put Object** | `PUT /s3/{bucket}/{key}` | ✅ Supported | Supports `x-amz-content-sha256` hex SHA-256, `UNSIGNED-PAYLOAD`, and `aws-chunked` (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`) with `CRC32`/`CRC32C`/`SHA256`/`CRC64NVME` trailer verification; `ETag` is MD5 hex; streams into 64 MiB chunks (`V14`) up to `vault.storage.max-object-size-bytes` (**5 GiB** default, `413 EntityTooLarge` over limit, `507 InsufficientStorage` on disk-headroom/quota breach) |
+| **Get Object & Range** | `GET /s3/{bucket}/{key}` | ✅ Supported | Per-chunk SHA-256 pre-verified streaming download; supports `Range: bytes=...` across chunk boundaries (`206 Partial Content` + `Content-Range`, `416` on invalid range) |
 | **Head Object** | `HEAD /s3/{bucket}/{key}` | ✅ Supported | Returns `Content-Length`, `Content-Type`, `ETag`, `Last-Modified`, and `x-amz-meta-sha256` |
 | **Delete Object** | `DELETE /s3/{bucket}/{key}` | ✅ Supported | Fenced tombstone version creation across quorum |
 | **Copy Object** | `PUT /s3/{bucket}/{key}` (`x-amz-copy-source`) | ✅ Supported | Server-side verified copy across/within buckets |
 | **List Objects V2** | `GET /s3/{bucket}?list-type=2` | ✅ Supported | Supports `prefix`, `delimiter` (`CommonPrefixes`), `max-keys`, `continuation-token` |
-| **Multipart Uploads** | `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts` | ✅ Supported | Parts staged on leader (`V13`), validated ascending part order + ETag, composite `"<md5>-<N>"` ETag; returns `413 EntityTooLarge` XML if assembled size exceeds `vault.storage.max-object-size-bytes`; abandoned uploads cleaned up by GC |
+| **Multipart Uploads** | `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts` | ✅ Supported | Parts stream directly into quorum-replicated `object_chunks` (`V14`); `CompleteMultipartUpload` is a metadata-only commit (`chunk_order`, zero byte reassembly), validated ascending part order + ETag, composite `"<md5>-<N>"` ETag; `AbortMultipartUpload` and abandoned-upload GC immediately purge staged chunks and release quota reservations; returns `413 EntityTooLarge` XML over `vault.storage.max-object-size-bytes` (**5 GiB** default) |
 | **AWS Signature V4** | Header Auth & Presigned URLs | ✅ Supported | Constant-time signature verification; transparent follower-to-leader forwarding for writes & multipart calls |
 
 ---
@@ -42,9 +42,13 @@ Slash-containing object keys (e.g., `reports/q3-summary.pdf`) are supported both
     *   `X-Vault-Durability`: `STANDARD` | `CRITICAL` | `TEMPORARY` (default: `STANDARD`)
     *   `X-Idempotency-Key`: Optional UUID/string for safe retries (24h TTL; leader atomically claims after `307` redirect checks, replays cached `201` responses, and releases transient `409`/`507`/`500` claims so retries succeed)
     *   `Content-Type`: Binary media type (e.g., `application/octet-stream`); `multipart/form-data` and `application/x-www-form-urlencoded` are rejected with `415 Unsupported Media Type`
-*   **Body**: Raw binary payload up to 128 MiB (`vault.storage.max-object-size-bytes`; oversized bodies return `413 Payload Too Large`)
+*   **Body**: Raw binary payload up to **5 GiB** (`vault.storage.max-object-size-bytes`, streamed in `vault.storage.chunk-size-bytes` = 64 MiB chunks via an 8 KB read buffer; oversized bodies return `413 Payload Too Large`)
+*   **Storage Guards & Quotas (`507 Insufficient Storage`)**:
+    *   `vault.storage.min-free-disk-bytes` (default `268435456` / 256 MiB): checked against `vault.node.data-dir` (walking to nearest existing parent, falling back to `java.io.tmpdir` if blank) on both leader and replicas (`/internal/replicate`, returning `507` if breached).
+    *   `vault.storage.max-per-key-bytes` (default `10737418240` / 10 GiB): caps `inflightPending + incomingBytes` for a single object key so equal-size overwrites do not return `507` while superseded versions await GC.
+    *   `vault.storage.max-per-credential-bytes` (default `21474836480` / 20 GiB): enforced via PostgreSQL `credential_usage` (`V15`), tracking committed `used_bytes` plus in-flight `reserved_bytes` across all keys owned by an API key or `s3:<accessKeyId>`. Reservations release immediately on rollback/abort and `used_bytes` decrements when GC purges superseded or tombstoned `ACTIVE` versions.
 *   **Response (201 Created)**:
-    *   JSON body with `objectId`, `checksum`, `size` (`409 Conflict` if the leader lease expires or is superseded before commit, `507` on insufficient replication quorum)
+    *   JSON body with `objectId`, `checksum`, `size` (`409 Conflict` if the leader lease expires or is superseded before commit, `507` on insufficient replication quorum or quota/disk-headroom exhaustion)
 
 #### 2. Download Object
 *   **Method**: `GET /api/v1/objects?key={objectId}` or `GET /api/v1/objects/{objectId...}`
