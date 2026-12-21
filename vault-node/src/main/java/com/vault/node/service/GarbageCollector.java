@@ -47,6 +47,16 @@ public class GarbageCollector {
     @Autowired(required = false)
     private ObjectChunkRepository objectChunkRepository;
 
+    @Autowired(required = false)
+    private CredentialQuotaService credentialQuotaService;
+
+    @Autowired(required = false)
+    private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
+    public void setCredentialQuotaService(CredentialQuotaService credentialQuotaService) {
+        this.credentialQuotaService = credentialQuotaService;
+    }
+
     public GarbageCollector(
             ObjectMetaRepository objectMetaRepository,
             com.vault.node.repository.ReplicaRepository replicaRepository,
@@ -110,6 +120,30 @@ public class GarbageCollector {
         log.info("Queueing removal for extra chunk replica on node {}: {} v{} c{}",
                 chunkReplica.getNodeId(), chunkReplica.getObjectId(), chunkReplica.getVersion(), chunkReplica.getChunkIndex());
         deleteChunkReplicaAndFile(chunkReplica);
+    }
+
+    /**
+     * Synchronously purges physical chunk/replica files and metadata for a single FAILED/TOMBSTONED version.
+     * Used by abort/expired multipart upload paths so staged chunks are deleted immediately.
+     */
+    public boolean purgeVersionNow(String objectId, long version) {
+        ObjectMeta meta = objectMetaRepository.findById(new com.vault.node.model.ObjectMetaId(objectId, version))
+                .orElse(null);
+        if (meta == null) {
+            return true;
+        }
+        if (meta.getStatus() == ObjectStatus.ACTIVE) {
+            return false;
+        }
+        if (!verifyMetadataSafely(meta)) {
+            return false;
+        }
+        if (purgeReplicasForVersion(meta)) {
+            deleteVersionMetadata(meta);
+            log.info("GC: Immediately purged {} v{} replicas, chunks, and metadata.", objectId, version);
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -201,6 +235,9 @@ public class GarbageCollector {
                 if (purgeReplicasForVersion(oldVer)) {
                     deleteVersionMetadata(oldVer);
                     log.info("GC: Purged superseded version {} v{}.", oldVer.getObjectId(), oldVer.getVersion());
+                } else {
+                    log.warn("GC: Deferring deletion of superseded {} v{}; replicas still remain.",
+                            oldVer.getObjectId(), oldVer.getVersion());
                 }
             } catch (Exception e) {
                 recordGcFailure();
@@ -267,13 +304,29 @@ public class GarbageCollector {
     }
 
     private void deleteVersionMetadata(ObjectMeta meta) {
-        if (objectChunkRepository != null) {
-            List<ObjectChunk> chunks = objectChunkRepository.findOrderedChunks(meta.getObjectId(), meta.getVersion());
-            if (!chunks.isEmpty()) {
-                objectChunkRepository.deleteAll(chunks);
+        Runnable deleteTask = () -> {
+            if (objectChunkRepository != null) {
+                List<ObjectChunk> chunks = objectChunkRepository.findOrderedChunks(meta.getObjectId(), meta.getVersion());
+                if (!chunks.isEmpty()) {
+                    objectChunkRepository.deleteAll(chunks);
+                }
             }
+            if (credentialQuotaService != null && meta.getOwnerCredentialId() != null) {
+                if (meta.getStatus() == ObjectStatus.ACTIVE) {
+                    long bytes = meta.getSizeBytes() != null ? meta.getSizeBytes() : 0L;
+                    credentialQuotaService.releaseCommittedOnGc(meta.getOwnerCredentialId(), bytes);
+                } else if (meta.safeQuotaReservedBytes() > 0L) {
+                    credentialQuotaService.releaseReservation(meta.getOwnerCredentialId(), meta.safeQuotaReservedBytes());
+                }
+            }
+            objectMetaRepository.delete(meta);
+        };
+        if (transactionManager != null) {
+            new org.springframework.transaction.support.TransactionTemplate(transactionManager)
+                    .executeWithoutResult(status -> deleteTask.run());
+        } else {
+            deleteTask.run();
         }
-        objectMetaRepository.delete(meta);
     }
 
     private boolean purgeReplicasForVersion(ObjectMeta meta) {

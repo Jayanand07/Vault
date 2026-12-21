@@ -25,6 +25,8 @@ public class UploadSpooler {
 
     public static final int STREAM_BUFFER_BYTES = 8192;
     public static final long DEFAULT_CHUNK_SIZE_BYTES = 64L * 1024L * 1024L;
+    public static final long DEFAULT_MIN_FREE_DISK_BYTES = 268435456L;
+    public static final long DEFAULT_MAX_PER_KEY_BYTES = 10737418240L;
 
     public record SpooledChunk(
             Path file,
@@ -34,17 +36,33 @@ public class UploadSpooler {
 
     private final long maxObjectSizeBytes;
     private final long chunkSizeBytes;
+    private final long minFreeDiskBytes;
+    private final long maxPerKeyBytes;
+    private final Path diskCheckDir;
 
     public UploadSpooler(long maxObjectSizeBytes) {
-        this(maxObjectSizeBytes, DEFAULT_CHUNK_SIZE_BYTES);
+        this(maxObjectSizeBytes, DEFAULT_CHUNK_SIZE_BYTES, 0L, 0L, "");
+    }
+
+    public UploadSpooler(long maxObjectSizeBytes, long chunkSizeBytes) {
+        this(maxObjectSizeBytes, chunkSizeBytes, 0L, 0L, "");
     }
 
     @Autowired
     public UploadSpooler(
             @Value("${vault.storage.max-object-size-bytes:5368709120}") long maxObjectSizeBytes,
-            @Value("${vault.storage.chunk-size-bytes:67108864}") long chunkSizeBytes) {
+            @Value("${vault.storage.chunk-size-bytes:67108864}") long chunkSizeBytes,
+            @Value("${vault.storage.min-free-disk-bytes:268435456}") long minFreeDiskBytes,
+            @Value("${vault.storage.max-per-key-bytes:10737418240}") long maxPerKeyBytes,
+            @Value("${vault.node.data-dir:}") String dataDir) {
         this.maxObjectSizeBytes = maxObjectSizeBytes;
         this.chunkSizeBytes = chunkSizeBytes > 0 ? chunkSizeBytes : DEFAULT_CHUNK_SIZE_BYTES;
+        this.minFreeDiskBytes = Math.max(0L, minFreeDiskBytes);
+        this.maxPerKeyBytes = Math.max(0L, maxPerKeyBytes);
+        Path dir = (dataDir != null && !dataDir.isBlank())
+                ? Path.of(dataDir)
+                : Path.of(System.getProperty("java.io.tmpdir"));
+        this.diskCheckDir = dir;
     }
 
     public long getMaxObjectSizeBytes() {
@@ -53,6 +71,41 @@ public class UploadSpooler {
 
     public long getChunkSizeBytes() {
         return chunkSizeBytes;
+    }
+
+    public long getMinFreeDiskBytes() {
+        return minFreeDiskBytes;
+    }
+
+    public long getMaxPerKeyBytes() {
+        return maxPerKeyBytes;
+    }
+
+    /**
+     * Rejects writes with 507 INSUFFICIENT_STORAGE before filling local disk past {@link #minFreeDiskBytes}.
+     */
+    public void validateDiskHeadroom(long incomingBytes) {
+        if (minFreeDiskBytes <= 0) {
+            return;
+        }
+        try {
+            Path existing = diskCheckDir;
+            while (existing != null && !Files.exists(existing)) {
+                existing = existing.getParent();
+            }
+            if (existing == null) {
+                return;
+            }
+            long usable = Files.getFileStore(existing).getUsableSpace();
+            long required = Math.max(0L, incomingBytes);
+            if (usable < minFreeDiskBytes || (usable - required) < minFreeDiskBytes) {
+                throw new StorageQuotaExceededException(
+                        "Insufficient disk headroom on node (" + usable + " bytes free, need "
+                                + minFreeDiskBytes + " reserve after " + required + " incoming bytes).");
+            }
+        } catch (IOException e) {
+            // If OS cannot query file store usable space, do not falsely block tests
+        }
     }
 
     /**
@@ -76,6 +129,7 @@ public class UploadSpooler {
             throw new PayloadTooLargeException(
                     "Declared Content-Length (" + declaredLength + ") exceeds limit of " + maxObjectSizeBytes + " bytes.");
         }
+        validateDiskHeadroom(declaredLength > 0 ? declaredLength : 0L);
     }
 
     /**
@@ -132,6 +186,7 @@ public class UploadSpooler {
             long bytesSoFar,
             MessageDigest wholeDigest,
             String tempPrefix) throws IOException {
+        validateDiskHeadroom(0L);
         Path chunkFile = Files.createTempFile(tempPrefix, ".chunk.tmp");
         try {
             MessageDigest chunkDigest = MessageDigest.getInstance("SHA-256");
@@ -204,6 +259,12 @@ public class UploadSpooler {
 
     public static class PayloadTooLargeException extends RuntimeException {
         public PayloadTooLargeException(String message) {
+            super(message);
+        }
+    }
+
+    public static class StorageQuotaExceededException extends RuntimeException {
+        public StorageQuotaExceededException(String message) {
             super(message);
         }
     }

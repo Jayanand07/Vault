@@ -402,6 +402,9 @@ public class MetadataIntegrityService {
                 writeBoxedLong(dos, meta.getChunkSize());
                 writeBoxedInteger(dos, meta.getChunkCount());
             }
+            if (meta.getOwnerCredentialId() != null) {
+                writeString(dos, meta.getOwnerCredentialId());
+            }
             dos.flush();
             return baos.toByteArray();
         } catch (IOException e) {

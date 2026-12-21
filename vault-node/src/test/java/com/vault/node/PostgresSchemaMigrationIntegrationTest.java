@@ -170,6 +170,9 @@ class PostgresSchemaMigrationIntegrationTest {
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.S3Bucket.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.MultipartUpload.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.MultipartPart.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ObjectChunk.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ObjectChunkReplica.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.CredentialUsage.class));
             } finally {
                 emf.close();
             }
@@ -281,6 +284,55 @@ class PostgresSchemaMigrationIntegrationTest {
                 EntityManager em = emf.createEntityManager();
                 assertEquals(1L, em.createQuery("SELECT COUNT(m) FROM ObjectMeta m WHERE m.objectId = 'legacy/pre-v14.bin'", Long.class).getSingleResult());
                 assertEquals(0L, em.createQuery("SELECT COUNT(c) FROM ObjectChunk c", Long.class).getSingleResult());
+                em.close();
+            } finally {
+                emf.close();
+            }
+        });
+    }
+
+    @Test
+    void upgradeFromV14ToV15AddsCredentialQuotaTablePreservesLegacyObjectsAndPassesHibernateValidation() throws Exception {
+        String digest = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        postgres.withFreshDatabase("upgrade_v15", ds -> {
+            Flyway.configure()
+                    .dataSource(ds)
+                    .locations("classpath:db/migration")
+                    .target("14")
+                    .load()
+                    .migrate();
+
+            try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+                stmt.execute("INSERT INTO objects (object_id, version, size_bytes, checksum_sha256, durability_tier, term, status) " +
+                        "VALUES ('legacy/pre-v15.bin', 1, 1024, '" + digest + "', 'STANDARD', 1, 'ACTIVE')");
+            }
+
+            Flyway.configure()
+                    .dataSource(ds)
+                    .locations("classpath:db/migration")
+                    .load()
+                    .migrate();
+
+            assertEquals("character varying", columnDataType(ds, "credential_usage", "credential_id"));
+            assertEquals("bigint", columnDataType(ds, "credential_usage", "used_bytes"));
+            assertEquals("bigint", columnDataType(ds, "credential_usage", "reserved_bytes"));
+            assertEquals("bigint", columnDataType(ds, "objects", "quota_reserved_bytes"));
+
+            try (Connection conn = ds.getConnection();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "SELECT owner_credential_id, quota_reserved_bytes FROM objects WHERE object_id = 'legacy/pre-v15.bin' AND version = 1");
+                 ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                assertNull(rs.getString("owner_credential_id"));
+                assertEquals(0L, rs.getLong("quota_reserved_bytes"));
+            }
+
+            EntityManagerFactory emf = validateHibernateEntities(ds);
+            try {
+                EntityManager em = emf.createEntityManager();
+                assertEquals(1L, em.createQuery("SELECT COUNT(m) FROM ObjectMeta m WHERE m.objectId = 'legacy/pre-v15.bin'", Long.class).getSingleResult());
+                assertEquals(0L, em.createQuery("SELECT COUNT(u) FROM CredentialUsage u", Long.class).getSingleResult());
                 em.close();
             } finally {
                 emf.close();

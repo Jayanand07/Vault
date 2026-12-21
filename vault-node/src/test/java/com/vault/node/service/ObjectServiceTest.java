@@ -63,4 +63,26 @@ class ObjectServiceTest {
         
         Files.deleteIfExists(tempFile);
     }
+
+    @Test
+    void testPutStreamingSingleChunkResolvesEtagSupplierFromWriteContext() throws Exception {
+        String objectId = "s3-bkt/forwarded-small.txt";
+        byte[] data = "hello".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String expectedMd5 = "5d41402abc4b2a76b9719d911017c592";
+        when(nodeState.getCurrentTerm()).thenReturn(3L);
+        when(metadataService.claimVersion(
+                eq(objectId), eq((long) data.length), anyString(), eq(3L), eq(DurabilityTier.STANDARD),
+                eq(null), eq(null), eq("s3:AKIATEST"))).thenReturn(1L);
+
+        WriteResult res = ObjectService.withWriteContext(
+                "text/plain",
+                null,
+                () -> expectedMd5,
+                "s3:AKIATEST",
+                () -> objectService.putStreaming(
+                        objectId, new java.io.ByteArrayInputStream(data), DurabilityTier.STANDARD, "text/plain", null));
+
+        assertEquals(data.length, res.getSizeBytes());
+        verify(metadataService).commitVersion(objectId, 1L, "text/plain", expectedMd5);
+    }
 }

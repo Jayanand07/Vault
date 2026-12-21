@@ -471,7 +471,7 @@
                 <div class="upload-icon">☁️</div>
                 <h3>Drag & Drop files here, or click to browse</h3>
                 <p style="color: var(--text-secondary); font-size: 0.85rem; margin-top: 0.5rem;">
-                    Payload streams directly to local disk with on-the-fly SHA-256 verification (Max 128MB).
+                    Payload streams directly into 64 MiB replicated chunks with on-the-fly SHA-256 verification (Max 5 GiB).
                 </p>
                 <div class="upload-options" onclick="event.stopPropagation()">
                     <div class="input-group">
@@ -982,32 +982,29 @@
             const codeEl = document.getElementById('snippetCode');
 
             if (currentSnippetLang === 'awscli') {
-                codeEl.textContent = `# NOTE: Vault /s3 is an experimental adapter authenticated by X-API-Key (no AWS SigV4).
-# Prefer the Native REST curl snippet below, or send X-API-Key via HTTP/Boto3 hooks:
-curl -X PUT -L "${endpoint}/s3/my-bucket/${obj}" \\
-  -H "X-API-Key: $VAULT_API_KEY" \\
-  -H "Content-Type: application/octet-stream" \\
-  --data-binary "@local-${obj}"
+                codeEl.textContent = `# Authenticate with AWS SigV4 credentials from POST /api/v1/admin/s3-credentials
+export AWS_ACCESS_KEY_ID="<your-s3-access-key>"
+export AWS_SECRET_ACCESS_KEY="<your-s3-secret-key>"
+export AWS_DEFAULT_REGION="us-east-1"
 
-curl -L "${endpoint}/s3/my-bucket/${obj}" \\
-  -H "X-API-Key: $VAULT_API_KEY" -o "./downloaded-${obj}"`;
+aws --endpoint-url ${endpoint}/s3 s3 cp ./local-${obj} s3://my-bucket/${obj}
+aws --endpoint-url ${endpoint}/s3 s3 cp s3://my-bucket/${obj} ./downloaded-${obj}`;
             } else if (currentSnippetLang === 'python') {
                 codeEl.textContent = `import boto3
 
-# Experimental /s3 adapter requires X-API-Key header (no AWS SigV4 validation)
+# Authenticate with AWS SigV4 credentials from POST /api/v1/admin/s3-credentials
 s3 = boto3.client(
     's3',
     endpoint_url='${endpoint}/s3',
-    aws_access_key_id='placeholder',
-    aws_secret_access_key='placeholder',
+    aws_access_key_id='<your-s3-access-key>',
+    aws_secret_access_key='<your-s3-secret-key>',
     region_name='us-east-1'
 )
-s3.meta.events.register('before-sign.s3', lambda request, **kw: request.headers.add_header('X-API-Key', '<your-vault-api-key>'))
 
 s3.put_object(Bucket='my-bucket', Key='${obj}', Body=open('./${obj}', 'rb'))
 data = s3.get_object(Bucket='my-bucket', Key='${obj}')['Body'].read()`;
             } else if (currentSnippetLang === 'curl') {
-                codeEl.textContent = `# Upload raw binary payload via Native REST API (max 128 MiB; multipart rejected with 415)
+                codeEl.textContent = `# Upload raw binary payload via Native REST API (max 5 GiB; multipart rejected with 415)
 curl -X PUT "${endpoint}/api/v1/objects?key=${encodeURIComponent('reports/' + obj)}" \\
   -H "X-API-Key: $VAULT_API_KEY" \\
   -H "X-Vault-Durability: STANDARD" \\
@@ -1024,7 +1021,7 @@ import fs from "fs";
 const client = new S3Client({
   endpoint: "${endpoint}/s3",
   region: "us-east-1",
-  credentials: { accessKeyId: "<your-vault-api-key>", secretAccessKey: "<unused-with-x-api-key>" },
+  credentials: { accessKeyId: "<your-s3-access-key>", secretAccessKey: "<your-s3-secret-key>" },
   forcePathStyle: true,
 });
 

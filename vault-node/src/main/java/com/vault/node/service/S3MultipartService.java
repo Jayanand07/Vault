@@ -8,6 +8,7 @@ import com.vault.node.model.MultipartUpload;
 import com.vault.node.repository.MultipartPartRepository;
 import com.vault.node.repository.MultipartUploadRepository;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -104,6 +105,14 @@ public class S3MultipartService {
     private final Path multipartRoot;
     private final long abortTtlHours;
 
+    @Autowired(required = false)
+    private ObjectProvider<GarbageCollector> garbageCollectorProvider;
+
+    @jakarta.persistence.PersistenceContext
+    private jakarta.persistence.EntityManager entityManager;
+
+    private final TransactionTemplate requiresNewTransactionTemplate;
+
     @Autowired
     public S3MultipartService(
             MultipartUploadRepository uploadRepository,
@@ -126,16 +135,23 @@ public class S3MultipartService {
         this.replicationService = replicationService;
         this.nodeState = nodeState;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.requiresNewTransactionTemplate = new TransactionTemplate(transactionManager);
+        this.requiresNewTransactionTemplate.setPropagationBehavior(
+                org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.multipartRoot = Paths.get(dataDir, "multipart").toAbsolutePath().normalize();
         Files.createDirectories(this.multipartRoot);
         this.abortTtlHours = Math.max(1L, abortTtlHours);
     }
 
     public String initiateUpload(String bucket, String objectId, String contentType) {
+        return initiateUpload(bucket, objectId, contentType, null);
+    }
+
+    public String initiateUpload(String bucket, String objectId, String contentType, String ownerCredentialId) {
         long term = nodeState.getCurrentTerm();
         long version = metadataService.claimVersion(
                 objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term,
-                DurabilityTier.STANDARD, uploadSpooler.getChunkSizeBytes(), 0);
+                DurabilityTier.STANDARD, uploadSpooler.getChunkSizeBytes(), 0, ownerCredentialId);
         return transactionTemplate.execute(status -> {
             String uploadId = UUID.randomUUID().toString().replace("-", "");
             MultipartUpload entity = new MultipartUpload();
@@ -149,6 +165,9 @@ public class S3MultipartService {
             entity.setVersion(version);
             entity.setTerm(term);
             entity.setNextChunkIndex(0);
+            if (ownerCredentialId != null && !ownerCredentialId.isBlank()) {
+                entity.setOwnerCredentialId(ownerCredentialId);
+            }
             OffsetDateTime now = OffsetDateTime.now();
             entity.setCreatedAt(now);
             entity.setUpdatedAt(now);
@@ -191,6 +210,9 @@ public class S3MultipartService {
             throw new IllegalStateException("Multipart upload " + uploadId + " is missing claimed object version");
         }
         long targetVersion = upload.getVersion();
+        if (entityManager != null && entityManager.contains(upload)) {
+            entityManager.detach(upload);
+        }
         long term = nodeState.getCurrentTerm();
 
         byte[] sharedBuffer = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
@@ -211,16 +233,15 @@ public class S3MultipartService {
                 metadataService.recordChunk(
                         objectId, targetVersion, chunkIdx,
                         currentChunk.sizeBytes(), currentChunk.sha256Hex(), term, chunkIdx);
-                replicationService.replicateChunk(
+                boolean hasMore = currentChunk.hasMoreBytes();
+                Path chunkFile = currentChunk.file();
+                String chunkSha = currentChunk.sha256Hex();
+                currentChunk = null;
+                replicationService.replicateChunkAndCleanup(
                         objectId, targetVersion, chunkIdx, DurabilityTier.STANDARD,
-                        currentChunk.file(), currentChunk.sha256Hex(), term);
+                        chunkFile, chunkSha, term);
                 chunkIndices.add(chunkIdx);
 
-                boolean hasMore = currentChunk.hasMoreBytes();
-                try {
-                    Files.deleteIfExists(currentChunk.file());
-                } catch (IOException ignored) {}
-                currentChunk = null;
                 if (!hasMore) {
                     break;
                 }
@@ -256,17 +277,19 @@ public class S3MultipartService {
             part.setCreatedAt(OffsetDateTime.now());
             partRepository.saveAndFlush(part);
 
-            currentUpload.setUpdatedAt(OffsetDateTime.now());
-            uploadRepository.saveAndFlush(currentUpload);
+            uploadRepository.touchUpdatedAt(uploadId, OffsetDateTime.now());
         });
         return finalMd5;
     }
 
     private int allocateNextChunkIndex(String uploadId, String objectId) {
-        Integer allocated = transactionTemplate.execute(status -> {
+        Integer allocated = requiresNewTransactionTemplate.execute(status -> {
             MultipartUpload locked = uploadRepository.findByUploadIdForUpdate(uploadId)
                     .orElseThrow(() -> new MultipartException(
                             HttpStatus.NOT_FOUND, "NoSuchUpload", "The specified upload does not exist."));
+            if (entityManager != null && entityManager.contains(locked)) {
+                entityManager.refresh(locked);
+            }
             if (!locked.getObjectId().equals(objectId) || !"IN_PROGRESS".equals(locked.getStatus())) {
                 throw new MultipartException(
                         HttpStatus.NOT_FOUND, "NoSuchUpload", "The specified upload does not exist.");
@@ -306,6 +329,9 @@ public class S3MultipartService {
     public CompletedMultipartResult completeUpload(
             String bucket, String key, String objectId, String uploadId, byte[] xmlBody) throws Exception {
         MultipartUpload upload = requireActiveUpload(uploadId, objectId);
+        if (entityManager != null && entityManager.contains(upload)) {
+            entityManager.detach(upload);
+        }
         List<CompletedPartSpec> requested = parseCompleteXml(xmlBody);
         if (requested.isEmpty()) {
             throw new MultipartException(HttpStatus.BAD_REQUEST, "MalformedXML",
@@ -366,6 +392,7 @@ public class S3MultipartService {
         String manifestSha256 = HexFormat.of().formatHex(wholeShaDigest.digest());
 
         long term = nodeState.getCurrentTerm();
+        objectService.validateQuotaForKey(objectId, assembledTotalSize);
         metadataService.commitMultipartChunkedVersion(
                 objectId,
                 upload.getVersion(),
@@ -378,7 +405,18 @@ public class S3MultipartService {
                 term);
 
         transactionTemplate.executeWithoutResult(status -> {
-            MultipartUpload current = requireActiveUpload(uploadId, objectId);
+            MultipartUpload current = uploadRepository.findByUploadIdForUpdate(uploadId)
+                    .orElseThrow(() -> new MultipartException(
+                            HttpStatus.NOT_FOUND, "NoSuchUpload",
+                            "The specified multipart upload does not exist or has already completed/aborted."));
+            if (entityManager != null && entityManager.contains(current)) {
+                entityManager.refresh(current);
+            }
+            if (!"IN_PROGRESS".equals(current.getStatus()) || !current.getObjectId().equals(objectId)) {
+                throw new MultipartException(
+                        HttpStatus.NOT_FOUND, "NoSuchUpload",
+                        "The specified multipart upload does not exist or has already completed/aborted.");
+            }
             current.setStatus("COMPLETED");
             current.setUpdatedAt(OffsetDateTime.now());
             uploadRepository.saveAndFlush(current);
@@ -390,46 +428,67 @@ public class S3MultipartService {
         return new CompletedMultipartResult(bucket, key, multipartEtag);
     }
 
-    @Transactional
     public void abortUpload(String objectId, String uploadId) {
-        MultipartUpload upload = requireActiveUpload(uploadId, objectId);
-        upload.setStatus("ABORTED");
-        upload.setUpdatedAt(OffsetDateTime.now());
-        uploadRepository.saveAndFlush(upload);
-        partRepository.deleteByUploadId(uploadId);
-        if (upload.getVersion() != null) {
-            metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+        Long rolledBackVersion = transactionTemplate.execute(status -> {
+            MultipartUpload upload = requireActiveUpload(uploadId, objectId);
+            upload.setStatus("ABORTED");
+            upload.setUpdatedAt(OffsetDateTime.now());
+            uploadRepository.saveAndFlush(upload);
+            partRepository.deleteByUploadId(uploadId);
+            if (upload.getVersion() != null) {
+                metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+            }
+            return upload.getVersion();
+        });
+        if (rolledBackVersion != null) {
+            purgeMultipartChunksQuietly(objectId, rolledBackVersion);
         }
         deleteDirectoryQuietly(resolveSafeUploadDir(uploadId));
     }
 
     /**
-     * Marks abandoned IN_PROGRESS multipart uploads as ABORTED and marks their PENDING object version
-     * FAILED so {@link GarbageCollector} sweeps all replicated part chunks.
+     * Marks abandoned IN_PROGRESS multipart uploads as ABORTED, marks their PENDING object version
+     * FAILED, and immediately purges staged physical chunks + metadata rows.
      */
-    @Transactional
     public int cleanupAbandonedUploads() {
         OffsetDateTime cutoff = OffsetDateTime.now().minusHours(abortTtlHours);
         List<MultipartUpload> expired = uploadRepository.findByStatusAndUpdatedAtBefore("IN_PROGRESS", cutoff);
         int cleaned = 0;
         for (MultipartUpload upload : expired) {
             try {
-                upload.setStatus("ABORTED");
-                upload.setUpdatedAt(OffsetDateTime.now());
-                uploadRepository.saveAndFlush(upload);
-                partRepository.deleteByUploadId(upload.getUploadId());
+                transactionTemplate.executeWithoutResult(status -> {
+                    upload.setStatus("ABORTED");
+                    upload.setUpdatedAt(OffsetDateTime.now());
+                    uploadRepository.saveAndFlush(upload);
+                    partRepository.deleteByUploadId(upload.getUploadId());
+                    if (upload.getVersion() != null) {
+                        metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+                    }
+                });
                 if (upload.getVersion() != null) {
-                    metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+                    purgeMultipartChunksQuietly(upload.getObjectId(), upload.getVersion());
                 }
                 deleteDirectoryQuietly(resolveSafeUploadDir(upload.getUploadId()));
                 cleaned++;
-                log.info("GC: Aborted expired multipart upload {} (v{}) for {}",
+                log.info("GC: Aborted and cleaned expired multipart upload {} (v{}) for {}",
                         upload.getUploadId(), upload.getVersion(), upload.getObjectId());
             } catch (Exception e) {
                 log.error("GC: Failed to clean expired multipart upload {}: {}", upload.getUploadId(), e.getMessage());
             }
         }
         return cleaned;
+    }
+
+    private void purgeMultipartChunksQuietly(String objectId, long version) {
+        GarbageCollector gc = garbageCollectorProvider != null ? garbageCollectorProvider.getIfAvailable() : null;
+        if (gc != null) {
+            try {
+                gc.purgeVersionNow(objectId, version);
+            } catch (Exception e) {
+                log.warn("Immediate chunk purge failed after multipart abort for {} v{}; GC sweep will retry: {}",
+                        objectId, version, e.getMessage());
+            }
+        }
     }
 
     private static MessageDigest newDigest(String algorithm) {

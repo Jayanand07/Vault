@@ -63,6 +63,9 @@ public class ObjectController {
     private final com.vault.node.repository.ReplicaRepository replicaRepository;
     private final ObjectChunkReplicaRepository objectChunkReplicaRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vault.node.service.CredentialQuotaService credentialQuotaService;
+
     @org.springframework.beans.factory.annotation.Value("${vault.cluster.node-secret}")
     private String nodeSecret;
 
@@ -200,6 +203,8 @@ public class ObjectController {
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", e.getMessage());
         } catch (UploadSpooler.PayloadTooLargeException e) {
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", e.getMessage());
+        } catch (UploadSpooler.StorageQuotaExceededException e) {
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.INSUFFICIENT_STORAGE, "INSUFFICIENT_STORAGE", e.getMessage());
         } catch (Exception e) {
             log.error("Failed to spool upload", e);
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to process upload");
@@ -248,6 +253,15 @@ public class ObjectController {
             objectIdValidator.validateOrThrow(objectId);
             if (!nodeState.isLeader()) {
                 return nonLeaderWriteResponse(objectId);
+            }
+            if (declaredLength > 0) {
+                uploadSpooler.validateDiskHeadroom(declaredLength);
+                if (idempotencyKey == null || idempotencyKey.isBlank()) {
+                    objectService.validateQuotaForKey(objectId, declaredLength);
+                    if (credentialQuotaService != null) {
+                        credentialQuotaService.checkAvailable(apiKeyId, declaredLength);
+                    }
+                }
             }
 
             MessageDigest wholeDigest = MessageDigest.getInstance("SHA-256");
@@ -338,10 +352,13 @@ public class ObjectController {
             }
 
             final UploadSpooler.SpooledChunk chunk0 = firstChunk;
+            firstChunk = null;
             return executeWriteWithIdempotencyLease(
                     objectId, tier, idempotencyClaimed, claimedScopedKey, claimedOwnerToken,
-                    () -> objectService.putMultiChunkFromFirstChunk(
-                            objectId, chunk0, pushback, sharedBuffer, wholeDigest, tier, contentType, etag));
+                    () -> ObjectService.withWriteContext(
+                            contentType, etag, null, apiKeyId,
+                            () -> objectService.putMultiChunkFromFirstChunk(
+                                    objectId, chunk0, pushback, sharedBuffer, wholeDigest, tier, contentType, etag)));
         } catch (Exception e) {
             return mapWriteException(e, objectId, idempotencyClaimed, claimedScopedKey, claimedOwnerToken);
         } finally {
@@ -462,10 +479,9 @@ public class ObjectController {
 
             return executeWriteWithIdempotencyLease(
                     objectId, tier, idempotencyClaimed, claimedScopedKey, claimedOwnerToken,
-                    () -> (contentType == null && etag == null)
-                            ? objectService.put(objectId, tempFile, tier)
-                            : ObjectService.withWriteMetadata(contentType, etag,
-                                    () -> objectService.put(objectId, tempFile, tier)));
+                    () -> ObjectService.withWriteContext(
+                            contentType, etag, null, apiKeyId,
+                            () -> objectService.put(objectId, tempFile, tier)));
 
         } catch (Exception e) {
             return mapWriteException(e, objectId, idempotencyClaimed, claimedScopedKey, claimedOwnerToken);
@@ -565,6 +581,9 @@ public class ObjectController {
         }
         if (e instanceof UploadSpooler.PayloadTooLargeException) {
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", e.getMessage());
+        }
+        if (e instanceof UploadSpooler.StorageQuotaExceededException) {
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.INSUFFICIENT_STORAGE, "INSUFFICIENT_STORAGE", e.getMessage());
         }
         if (e instanceof com.vault.common.exception.StaleLeaderException) {
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.CONFLICT, "STALE_LEADER", e.getMessage());

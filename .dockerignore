@@ -1,0 +1,23 @@
+.git
+.github
+.gitignore
+.gitattributes
+.env
+.env.*
+secrets/
+data/
+tombstones/
+docs/
+grafana/
+scripts/
+website/
+*.md
+*.log
+*.tmp
+
+# Exclude build artifacts except the repackaged vault-node fat jar (used by prebuilt CI target)
+target/
+vault-common/target/
+vault-node/target/*
+!vault-node/target/vault-node-*.jar
+vault-node/target/*.jar.original

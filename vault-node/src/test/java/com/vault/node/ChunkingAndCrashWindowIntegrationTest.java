@@ -97,6 +97,8 @@ import static org.junit.jupiter.api.Assertions.*;
                 "vault.security.api-keys=chunking-test-key-0123456789abcdef",
                 "vault.storage.chunk-size-bytes=65536",
                 "vault.storage.max-object-size-bytes=10485760",
+                "vault.storage.max-per-key-bytes=524288",
+                "vault.storage.min-free-disk-bytes=1024",
                 "vault.repair.orphan-grace-seconds=0"
         }
 )
@@ -130,8 +132,15 @@ class ChunkingAndCrashWindowIntegrationTest {
     @Autowired private BackgroundScrubber backgroundScrubber;
     @Autowired private RebalanceService rebalanceService;
     @Autowired private S3CredentialService s3CredentialService;
+    @Autowired private com.vault.node.service.LocalStorageService localStorageService;
+    @Autowired private com.vault.node.service.UploadSpooler uploadSpooler;
+    @Autowired private com.vault.node.controller.InternalController internalController;
+    @Autowired private com.vault.node.service.MetadataService metadataService;
     @Autowired private com.vault.node.security.MetadataIntegrityService metadataIntegrityService;
     @Autowired private JdbcTemplate jdbcTemplate;
+
+    @Value("${vault.cluster.node-secret}")
+    private String nodeSecret;
 
     @MockBean private HeartbeatService heartbeatService;
 
@@ -144,6 +153,7 @@ class ChunkingAndCrashWindowIntegrationTest {
         final ConcurrentHashMap<String, byte[]> store = new ConcurrentHashMap<>();
         final AtomicInteger replicateCallCount = new AtomicInteger(0);
         volatile boolean failReplicate = false;
+        volatile boolean failReplicateWith507 = false;
         volatile Runnable onChunkReplicate;
 
         PeerServerHandle(UUID peerId, HttpServer server) {
@@ -243,12 +253,22 @@ class ChunkingAndCrashWindowIntegrationTest {
         assertEquals(HttpStatus.OK, healedGet.getStatusCode());
         assertArrayEquals(payload, healedGet.getBody());
 
-        // Confirm ZERO uncleaned chunk spool temp files remain inside java.io.tmpdir
+        // Confirm ZERO uncleaned chunk spool temp files remain inside java.io.tmpdir once async 3rd-peer cleanup finishes
         Path tmpRoot = Path.of(System.getProperty("java.io.tmpdir"));
+        long tmpDeadline = System.currentTimeMillis() + 3000;
+        while (System.currentTimeMillis() < tmpDeadline) {
+            try (var check = Files.list(tmpRoot)) {
+                if (check.noneMatch(p -> p.getFileName().toString().startsWith("vault-chunk-")
+                        || p.getFileName().toString().startsWith("vault-upload-"))) {
+                    break;
+                }
+            }
+            Thread.sleep(25);
+        }
         try (var leftover = Files.list(tmpRoot)) {
             assertEquals(0L, leftover.filter(p -> p.getFileName().toString().startsWith("vault-chunk-")
                     || p.getFileName().toString().startsWith("vault-upload-")).count(),
-                    "Chunk spool files must be deleted immediately as each chunk replicates");
+                    "Chunk spool files must be deleted cleanly once replication completes");
         }
 
         // Test legacy single-file write (<= 64 KiB) remains readable alongside chunked objects
@@ -504,6 +524,235 @@ class ChunkingAndCrashWindowIntegrationTest {
         assertArrayEquals(expectedMp.toByteArray(), mpGet.getBody());
     }
 
+    @Test
+    void legacyPreV14SingleFileObjectReadsAndRepairsAfterMigration() throws Exception {
+        byte[] legacyBytes = deterministicBytes(32 * 1024);
+        String legacySha = ChecksumUtil.sha256(legacyBytes);
+        String key = "legacy/pre-v14-repaired.bin";
+
+        // Seed pre-V14 legacy single-file metadata (chunkSize=null, chunkCount=null) + disk payload
+        ObjectMeta legacyMeta = new ObjectMeta();
+        legacyMeta.setObjectId(key);
+        legacyMeta.setVersion(1L);
+        legacyMeta.setSizeBytes((long) legacyBytes.length);
+        legacyMeta.setChecksumSha256(legacySha);
+        legacyMeta.setDurabilityTier(DurabilityTier.STANDARD);
+        legacyMeta.setTerm(1L);
+        legacyMeta.setStatus(ObjectStatus.ACTIVE);
+        legacyMeta.normalizeCreatedAt();
+        metadataIntegrityService.sign(legacyMeta);
+        legacyMeta.markNew();
+        objectMetaRepository.saveAndFlush(legacyMeta);
+
+        UUID node1 = nodeRegistryService.getSelfNodeId();
+        localStorageService.store(key, 1L, new java.io.ByteArrayInputStream(legacyBytes));
+        Replica r1 = new Replica();
+        r1.setObjectId(key);
+        r1.setVersion(1L);
+        r1.setNodeId(node1);
+        r1.setChecksumSha256(legacySha);
+        r1.setStatus(ReplicaStatus.HEALTHY);
+        replicaRepository.saveAndFlush(r1);
+
+        peer2.store.put(key + ":v1", legacyBytes);
+        Replica r2 = new Replica();
+        r2.setObjectId(key);
+        r2.setVersion(1L);
+        r2.setNodeId(peer2.peerId);
+        r2.setChecksumSha256(legacySha);
+        r2.setStatus(ReplicaStatus.HEALTHY);
+        replicaRepository.saveAndFlush(r2);
+
+        peer3.store.put(key + ":v1", legacyBytes);
+        Replica r3 = new Replica();
+        r3.setObjectId(key);
+        r3.setVersion(1L);
+        r3.setNodeId(peer3.peerId);
+        r3.setChecksumSha256(legacySha);
+        r3.setStatus(ReplicaStatus.HEALTHY);
+        replicaRepository.saveAndFlush(r3);
+
+        // Corrupt local legacy .v1.dat
+        Path legacyPath = localStorageService.getFilePath(key, 1L);
+        byte[] bad = Files.readAllBytes(legacyPath);
+        bad[42] ^= 0x3C;
+        Files.write(legacyPath, bad);
+
+        // Read transparently falls back to peer2, scrubber repairs & quarantines corrupt legacy file
+        HttpHeaders hdr = new HttpHeaders();
+        hdr.set("X-API-Key", API_KEY);
+        ResponseEntity<byte[]> readResp = restTemplate.exchange(
+                "/api/v1/objects?key=" + key, HttpMethod.GET, new HttpEntity<>(hdr), byte[].class);
+        assertEquals(HttpStatus.OK, readResp.getStatusCode());
+        assertArrayEquals(legacyBytes, readResp.getBody());
+
+        backgroundScrubber.scrub();
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            if (legacySha.equals(ChecksumUtil.sha256File(legacyPath))) {
+                break;
+            }
+            Thread.sleep(50);
+        }
+        assertEquals(legacySha, ChecksumUtil.sha256File(legacyPath), "Legacy .v1.dat must repair to exact checksum");
+        try (var q = Files.list(Path.of(dataDir, "quarantine"))) {
+            assertTrue(q.anyMatch(p -> p.getFileName().toString().contains(".v1.")),
+                    "Corrupt legacy .v1.dat must be quarantined");
+        }
+    }
+
+    @Test
+    void perKeyQuotaAndDiskHeadroomRejectWith507() {
+        // Test per-key limit (vault.storage.max-per-key-bytes = 524288 = 512 KiB).
+        // Overwriting an existing key with equal-size payload must succeed (no double-counting old version before GC).
+        byte[] payload300k = deterministicBytes(300 * 1024);
+        String key = "quota/capped-key.bin";
+        HttpHeaders hdr = new HttpHeaders();
+        hdr.set("X-API-Key", API_KEY);
+        hdr.setContentType(MediaType.APPLICATION_OCTET_STREAM);
+
+        ResponseEntity<Map> first = restTemplate.exchange(
+                "/api/v1/objects?key=" + key, HttpMethod.PUT, new HttpEntity<>(payload300k, hdr), Map.class);
+        assertEquals(HttpStatus.CREATED, first.getStatusCode());
+
+        ResponseEntity<Map> overwrite = restTemplate.exchange(
+                "/api/v1/objects?key=" + key, HttpMethod.PUT, new HttpEntity<>(payload300k, hdr), Map.class);
+        assertEquals(HttpStatus.CREATED, overwrite.getStatusCode(),
+                "Equal-size overwrite must not return 507 before GC removes superseded version: " + overwrite.getBody());
+
+        // A single incoming payload larger than vault.storage.max-per-key-bytes (600 KiB > 512 KiB) -> 507 INSUFFICIENT_STORAGE
+        byte[] payload600k = deterministicBytes(600 * 1024);
+        ResponseEntity<Map> oversized = restTemplate.exchange(
+                "/api/v1/objects?key=" + key, HttpMethod.PUT, new HttpEntity<>(payload600k, hdr), Map.class);
+        assertEquals(HttpStatus.INSUFFICIENT_STORAGE, oversized.getStatusCode(),
+                "Exceeding per-key quota must reject with 507 INSUFFICIENT_STORAGE: " + oversized.getBody());
+        assertEquals("INSUFFICIENT_STORAGE", oversized.getBody().get("code"));
+
+        // Direct unit check on UploadSpooler disk-headroom guard
+        com.vault.node.service.UploadSpooler strictHeadroom = new com.vault.node.service.UploadSpooler(
+                10_000_000L, 65536L, Long.MAX_VALUE / 2, 0L, dataDir);
+        assertThrows(com.vault.node.service.UploadSpooler.StorageQuotaExceededException.class,
+                () -> strictHeadroom.validateDiskHeadroom(4096));
+    }
+
+    @Test
+    void replicaInsufficientDiskHeadroomReturns507() {
+        // Confirm LocalStorageService and InternalController both use vault.node.data-dir
+        assertEquals(dataDir, org.springframework.test.util.ReflectionTestUtils.getField(localStorageService, "dataDirStr"));
+        assertEquals(dataDir, org.springframework.test.util.ReflectionTestUtils.getField(internalController, "dataDirStr"));
+
+        // 1. Real InternalController on this node rejects /internal/replicate with 507 when minFreeDiskBytes exceeds usable disk
+        byte[] payload = deterministicBytes(4096);
+        String checksum = ChecksumUtil.sha256(payload);
+        long version = metadataService.claimVersion(
+                "disk/headroom-direct.bin", payload.length, checksum, nodeState.getCurrentTerm(),
+                DurabilityTier.STANDARD, 65536L, 1, null);
+        Object originalMinFree = org.springframework.test.util.ReflectionTestUtils.getField(
+                internalController, "minFreeDiskBytes");
+        try {
+            org.springframework.test.util.ReflectionTestUtils.setField(
+                    internalController, "minFreeDiskBytes", Long.MAX_VALUE / 4);
+            HttpHeaders replHeaders = new HttpHeaders();
+            replHeaders.set("X-Vault-Node-Secret", nodeSecret);
+            replHeaders.set("X-Vault-Object-Id", "disk/headroom-direct.bin");
+            replHeaders.set("X-Vault-Version", String.valueOf(version));
+            replHeaders.set("X-Vault-Checksum", checksum);
+            replHeaders.set("X-Vault-Term", String.valueOf(nodeState.getCurrentTerm()));
+            replHeaders.setContentLength(payload.length);
+            ResponseEntity<String> replResp = restTemplate.exchange(
+                    "/internal/replicate", HttpMethod.POST, new HttpEntity<>(payload, replHeaders), String.class);
+            assertEquals(HttpStatus.INSUFFICIENT_STORAGE, replResp.getStatusCode(),
+                    "Replica with huge min-free-disk-bytes must reject /internal/replicate with 507: " + replResp.getBody());
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.setField(
+                    internalController, "minFreeDiskBytes", originalMinFree);
+        }
+
+        // 2. End-to-end PUT: when a required replica (CRITICAL W=3) rejects with 507, client PUT receives 507
+        peer2.failReplicateWith507 = true;
+        try {
+            HttpHeaders putHdr = new HttpHeaders();
+            putHdr.set("X-API-Key", API_KEY);
+            putHdr.set("X-Vault-Durability", "CRITICAL");
+            putHdr.setContentType(MediaType.APPLICATION_OCTET_STREAM);
+            ResponseEntity<Map> putResp = restTemplate.exchange(
+                    "/api/v1/objects?key=disk/client-replica-507.bin",
+                    HttpMethod.PUT, new HttpEntity<>(payload, putHdr), Map.class);
+            assertEquals(HttpStatus.INSUFFICIENT_STORAGE, putResp.getStatusCode(),
+                    "Write failing quorum due to replica 507 must return 507 INSUFFICIENT_STORAGE: " + putResp.getBody());
+        } finally {
+            peer2.failReplicateWith507 = false;
+        }
+    }
+
+    @Test
+    void concurrentMultipartPartsExceedingChunkSizeReplicateCleanlyWithFullQuorum() throws Exception {
+        var cred = s3CredentialService.createCredential("concurrent-mp", List.of("write", "read"));
+        String path = "/s3/mp-concurrent/six-parts.bin";
+        String host = "localhost:" + port;
+
+        HttpHeaders initHdr = sign("POST", path, "uploads=", host, EMPTY_SHA256,
+                cred.accessKeyId(), cred.secretAccessKey(), Instant.now(), MediaType.APPLICATION_OCTET_STREAM_VALUE);
+        ResponseEntity<String> initResp = restTemplate.exchange(
+                URI.create("http://" + host + path + "?uploads="),
+                HttpMethod.POST, new HttpEntity<>(new byte[0], initHdr), String.class);
+        assertEquals(HttpStatus.OK, initResp.getStatusCode());
+        String uploadId = extractTag(initResp.getBody(), "UploadId");
+        assertNotNull(uploadId);
+
+        // Upload 6 parts concurrently across multiple chunks each (70 KiB -> 2 chunks/part => 12 chunks, total 420 KiB < 512 KiB cap)
+        int partCount = 6;
+        byte[][] partBytes = new byte[partCount][];
+        for (int i = 0; i < partCount; i++) {
+            partBytes[i] = deterministicBytes(70 * 1024);
+        }
+
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(partCount);
+        try {
+            List<java.util.concurrent.Future<String>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < partCount; i++) {
+                final int partNum = i + 1;
+                final byte[] data = partBytes[i];
+                futures.add(executor.submit(() -> uploadPart(
+                        path, host, cred.accessKeyId(), cred.secretAccessKey(), Instant.now(),
+                        partNum, uploadId, data)));
+            }
+            StringBuilder completeXml = new StringBuilder("<CompleteMultipartUpload>");
+            for (int i = 0; i < partCount; i++) {
+                String etag = futures.get(i).get();
+                completeXml.append("<Part><PartNumber>").append(i + 1).append("</PartNumber><ETag>")
+                        .append(etag).append("</ETag></Part>");
+            }
+            completeXml.append("</CompleteMultipartUpload>");
+
+            String completeQ = "uploadId=" + uploadId;
+            byte[] xmlBytes = completeXml.toString().getBytes(StandardCharsets.UTF_8);
+            HttpHeaders compHdr = sign("POST", path, completeQ, host, ChecksumUtil.sha256(xmlBytes),
+                    cred.accessKeyId(), cred.secretAccessKey(), Instant.now(), MediaType.APPLICATION_XML_VALUE);
+            ResponseEntity<String> compResp = restTemplate.exchange(
+                    URI.create("http://" + host + path + "?" + completeQ),
+                    HttpMethod.POST, new HttpEntity<>(xmlBytes, compHdr), String.class);
+            assertEquals(HttpStatus.OK, compResp.getStatusCode(), "Complete failed: " + compResp.getBody());
+
+            List<ObjectChunk> chunks = objectChunkRepository.findOrderedChunks("mp-concurrent/six-parts.bin", 1L);
+            assertEquals(12, chunks.size());
+            assertEquals(12, chunks.stream().map(ObjectChunk::getChunkIndex).distinct().count());
+
+            HttpHeaders getHdr = sign("GET", path, "", host, EMPTY_SHA256,
+                    cred.accessKeyId(), cred.secretAccessKey(), Instant.now(), null);
+            ResponseEntity<byte[]> getResp = restTemplate.exchange(
+                    URI.create("http://" + host + path), HttpMethod.GET, new HttpEntity<>(getHdr), byte[].class);
+            assertEquals(HttpStatus.OK, getResp.getStatusCode());
+            ByteArrayOutputStream expectedFull = new ByteArrayOutputStream();
+            for (byte[] p : partBytes) {
+                expectedFull.writeBytes(p);
+            }
+            assertArrayEquals(expectedFull.toByteArray(), getResp.getBody());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     private PeerServerHandle startPeerServer(UUID peerId) throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         PeerServerHandle handle = new PeerServerHandle(peerId, server);
@@ -517,6 +766,11 @@ class ChunkingAndCrashWindowIntegrationTest {
             handle.replicateCallCount.incrementAndGet();
             if (handle.onChunkReplicate != null) {
                 handle.onChunkReplicate.run();
+            }
+            if (handle.failReplicateWith507) {
+                ex.sendResponseHeaders(507, -1);
+                ex.close();
+                return;
             }
             if (handle.failReplicate) {
                 ex.sendResponseHeaders(500, -1);
@@ -600,6 +854,7 @@ class ChunkingAndCrashWindowIntegrationTest {
             ex.sendResponseHeaders(200, -1);
             ex.close();
         });
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
         server.start();
         return handle;
     }

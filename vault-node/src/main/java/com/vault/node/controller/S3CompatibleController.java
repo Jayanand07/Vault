@@ -210,9 +210,10 @@ public class S3CompatibleController {
             if (request.getParameter("uploads") != null) {
                 S3MultipartService mp = requireMultipart();
                 S3LeaderForwarder forwarder = s3LeaderForwarderProvider.getIfAvailable();
+                String apiKeyId = (String) request.getAttribute(com.vault.node.security.ApiKeyFilter.REQUEST_API_KEY_ID_ATTR);
                 String uploadId = (forwarder != null && !forwarder.isLeader())
-                        ? forwarder.forwardMultipartCreate(request, bucket, objectId, request.getContentType())
-                        : mp.initiateUpload(bucket, objectId, request.getContentType());
+                        ? forwarder.forwardMultipartCreate(request, bucket, objectId, request.getContentType(), apiKeyId)
+                        : mp.initiateUpload(bucket, objectId, request.getContentType(), apiKeyId);
 
                 String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
                         + "<InitiateMultipartUploadResult xmlns=\"" + S3_XML_NS + "\">"
@@ -256,6 +257,8 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (com.vault.node.service.UploadSpooler.PayloadTooLargeException e) {
             return ErrorResponses.entity(request, HttpStatus.PAYLOAD_TOO_LARGE, "EntityTooLarge", e.getMessage());
+        } catch (com.vault.node.service.UploadSpooler.StorageQuotaExceededException e) {
+            return ErrorResponses.entity(request, HttpStatus.INSUFFICIENT_STORAGE, "InsufficientStorage", e.getMessage());
         } catch (Exception e) {
             log.error("S3 POST failed for {}", rawKey, e);
             return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
@@ -312,6 +315,8 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.UNSUPPORTED_MEDIA_TYPE, "InvalidArgument", e.getMessage());
         } catch (com.vault.node.service.UploadSpooler.PayloadTooLargeException e) {
             return ErrorResponses.entity(request, HttpStatus.PAYLOAD_TOO_LARGE, "EntityTooLarge", e.getMessage());
+        } catch (com.vault.node.service.UploadSpooler.StorageQuotaExceededException e) {
+            return ErrorResponses.entity(request, HttpStatus.INSUFFICIENT_STORAGE, "InsufficientStorage", e.getMessage());
         } catch (Exception e) {
             log.error("S3 PUT failed", e);
             return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
@@ -644,6 +649,8 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (com.vault.node.service.UploadSpooler.PayloadTooLargeException e) {
             return ErrorResponses.entity(request, HttpStatus.PAYLOAD_TOO_LARGE, "EntityTooLarge", e.getMessage());
+        } catch (com.vault.node.service.UploadSpooler.StorageQuotaExceededException e) {
+            return ErrorResponses.entity(request, HttpStatus.INSUFFICIENT_STORAGE, "InsufficientStorage", e.getMessage());
         } catch (Exception e) {
             log.error("S3 UploadPart failed", e);
             return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());

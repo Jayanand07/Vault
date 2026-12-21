@@ -19,7 +19,6 @@ import com.vault.node.repository.ReplicaRepository;
 import com.vault.node.security.MetadataIntegrityService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
@@ -42,6 +41,23 @@ public class MetadataService {
     private final ObjectChunkRepository objectChunkRepository;
     private final ObjectChunkReplicaRepository objectChunkReplicaRepository;
     private final ReplicaRepository replicaRepository;
+
+    @Autowired(required = false)
+    private CredentialQuotaService credentialQuotaService;
+
+    @Autowired(required = false)
+    private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
+    @jakarta.persistence.PersistenceContext
+    private jakarta.persistence.EntityManager entityManager;
+
+    public void setCredentialQuotaService(CredentialQuotaService credentialQuotaService) {
+        this.credentialQuotaService = credentialQuotaService;
+    }
+
+    public void setTransactionManager(org.springframework.transaction.PlatformTransactionManager transactionManager) {
+        this.transactionManager = transactionManager;
+    }
 
     public MetadataService(
             ObjectMetaRepository objectMetaRepository,
@@ -70,12 +86,10 @@ public class MetadataService {
         this.replicaRepository = replicaRepository;
     }
 
-    @Transactional(isolation = Isolation.SERIALIZABLE)
     public long claimVersion(String objectId, long size, String checksum, long term, DurabilityTier tier) {
         return claimVersion(objectId, size, checksum, term, tier, null, null);
     }
 
-    @Transactional(isolation = Isolation.SERIALIZABLE)
     public long claimVersion(
             String objectId,
             long size,
@@ -84,6 +98,63 @@ public class MetadataService {
             DurabilityTier tier,
             Long chunkSize,
             Integer chunkCount) {
+        return claimVersion(objectId, size, checksum, term, tier, chunkSize, chunkCount, null);
+    }
+
+    public long claimVersion(
+            String objectId,
+            long size,
+            String checksum,
+            long term,
+            DurabilityTier tier,
+            Long chunkSize,
+            Integer chunkCount,
+            String ownerCredentialId) {
+        long initialReserved = 0L;
+        if (ownerCredentialId != null && !ownerCredentialId.isBlank() && credentialQuotaService != null) {
+            if (size > 0) {
+                credentialQuotaService.reserve(ownerCredentialId, size);
+                initialReserved = size;
+            } else {
+                credentialQuotaService.ensureInitialized(ownerCredentialId);
+            }
+        }
+
+        final long reservedAmount = initialReserved;
+        try {
+            if (transactionManager != null) {
+                org.springframework.transaction.support.TransactionTemplate claimTx =
+                        new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+                claimTx.setIsolationLevel(
+                        org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+                Long claimed = claimTx.execute(status -> claimVersionCore(
+                        objectId, size, checksum, term, tier, chunkSize, chunkCount, ownerCredentialId, reservedAmount));
+                return claimed != null ? claimed : 0L;
+            }
+            return claimVersionCore(
+                    objectId, size, checksum, term, tier, chunkSize, chunkCount, ownerCredentialId, reservedAmount);
+        } catch (Throwable t) {
+            if (reservedAmount > 0 && credentialQuotaService != null) {
+                try {
+                    credentialQuotaService.releaseReservation(ownerCredentialId, reservedAmount);
+                } catch (Exception releaseEx) {
+                    t.addSuppressed(releaseEx);
+                }
+            }
+            throw t;
+        }
+    }
+
+    private long claimVersionCore(
+            String objectId,
+            long size,
+            String checksum,
+            long term,
+            DurabilityTier tier,
+            Long chunkSize,
+            Integer chunkCount,
+            String ownerCredentialId,
+            long initialReserved) {
         UUID selfId = nodeRegistryService.getSelfNodeId();
         if (!electionRepository.verifyAndFenceLeaderLease(selfId, term)) {
             throw new StaleLeaderException(
@@ -105,6 +176,10 @@ public class MetadataService {
         meta.setDurabilityTier(tier);
         meta.setChunkSize(chunkSize);
         meta.setChunkCount(chunkCount);
+        if (ownerCredentialId != null && !ownerCredentialId.isBlank()) {
+            meta.setOwnerCredentialId(ownerCredentialId);
+        }
+        meta.setQuotaReservedBytes(initialReserved);
         meta.setStatus(ObjectStatus.PENDING);
         meta.normalizeCreatedAt();
         metadataIntegrityService.sign(meta);
@@ -112,7 +187,6 @@ public class MetadataService {
 
         objectMetaRepository.save(meta);
         objectMetaRepository.flush();
-
         return newVersion;
     }
 
@@ -129,8 +203,12 @@ public class MetadataService {
             String sha256,
             long expectedTerm,
             Integer chunkOrder) {
-        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version))
-                .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
+        ObjectMeta meta = objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
+                .orElseGet(() -> objectMetaRepository.findById(new ObjectMetaId(objectId, version))
+                        .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version)));
+        if (entityManager != null && entityManager.contains(meta)) {
+            entityManager.refresh(meta);
+        }
         metadataIntegrityService.verifyOrThrow(meta);
         if (meta.getStatus() != ObjectStatus.PENDING) {
             throw new IllegalStateException("ObjectMeta " + objectId + " v" + version + " is not PENDING");
@@ -148,14 +226,23 @@ public class MetadataService {
         }
 
         ObjectChunkId chunkId = new ObjectChunkId(objectId, version, chunkIndex);
-        ObjectChunk chunk = objectChunkRepository.findById(chunkId).orElseGet(() -> {
-            ObjectChunk c = new ObjectChunk();
-            c.setObjectId(objectId);
-            c.setVersion(version);
-            c.setChunkIndex(chunkIndex);
-            c.markNew();
-            return c;
-        });
+        ObjectChunk existingChunk = objectChunkRepository.findById(chunkId).orElse(null);
+        long deltaBytes = existingChunk == null
+                ? sizeBytes
+                : Math.max(0L, sizeBytes - existingChunk.getSizeBytes());
+        if (deltaBytes > 0 && meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+            credentialQuotaService.reserve(meta.getOwnerCredentialId(), deltaBytes);
+            meta.setQuotaReservedBytes(meta.safeQuotaReservedBytes() + deltaBytes);
+            objectMetaRepository.saveAndFlush(meta);
+        }
+
+        ObjectChunk chunk = existingChunk != null ? existingChunk : new ObjectChunk();
+        if (existingChunk == null) {
+            chunk.setObjectId(objectId);
+            chunk.setVersion(version);
+            chunk.setChunkIndex(chunkIndex);
+            chunk.markNew();
+        }
         chunk.setSizeBytes(sizeBytes);
         chunk.setSha256(sha256);
         chunk.setChunkOrder(chunkOrder != null ? chunkOrder : chunkIndex);
@@ -172,8 +259,12 @@ public class MetadataService {
             int chunkCount,
             String contentType,
             String etag) {
-        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version))
-                .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
+        ObjectMeta meta = objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
+                .orElseGet(() -> objectMetaRepository.findById(new ObjectMetaId(objectId, version))
+                        .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version)));
+        if (entityManager != null && entityManager.contains(meta)) {
+            entityManager.refresh(meta);
+        }
         metadataIntegrityService.verifyOrThrow(meta);
         if (meta.getStatus() != ObjectStatus.PENDING) {
             throw new IllegalStateException(
@@ -194,6 +285,11 @@ public class MetadataService {
         }
         if (etag != null && !etag.isBlank()) {
             meta.setEtag(etag);
+        }
+        long reserved = meta.safeQuotaReservedBytes();
+        meta.setQuotaReservedBytes(0L);
+        if (meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+            credentialQuotaService.commitUsage(meta.getOwnerCredentialId(), reserved, totalSizeBytes);
         }
         meta.setStatus(ObjectStatus.ACTIVE);
         metadataIntegrityService.sign(meta);
@@ -219,8 +315,12 @@ public class MetadataService {
             String contentType,
             String etag,
             long expectedTerm) {
-        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version))
-                .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version));
+        ObjectMeta meta = objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
+                .orElseGet(() -> objectMetaRepository.findById(new ObjectMetaId(objectId, version))
+                        .orElseThrow(() -> new IllegalStateException("ObjectMeta not found for " + objectId + " v" + version)));
+        if (entityManager != null && entityManager.contains(meta)) {
+            entityManager.refresh(meta);
+        }
         metadataIntegrityService.verifyOrThrow(meta);
         if (meta.getStatus() != ObjectStatus.PENDING) {
             throw new IllegalStateException(
@@ -276,6 +376,11 @@ public class MetadataService {
         if (etag != null && !etag.isBlank()) {
             meta.setEtag(etag);
         }
+        long reserved = meta.safeQuotaReservedBytes();
+        meta.setQuotaReservedBytes(0L);
+        if (meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+            credentialQuotaService.commitUsage(meta.getOwnerCredentialId(), reserved, totalSizeBytes);
+        }
         meta.setStatus(ObjectStatus.ACTIVE);
         metadataIntegrityService.sign(meta);
         objectMetaRepository.saveAndFlush(meta);
@@ -323,6 +428,17 @@ public class MetadataService {
         return objectChunkRepository.findOrderedChunks(objectId, version);
     }
 
+    @Transactional(readOnly = true)
+    public long sumRetainedBytesForObject(String objectId) {
+        return objectMetaRepository.sumSizeBytesByObjectIdAndStatusIn(
+                objectId, List.of(ObjectStatus.ACTIVE, ObjectStatus.PENDING));
+    }
+
+    @Transactional(readOnly = true)
+    public long sumPendingBytesForObject(String objectId) {
+        return objectMetaRepository.sumSizeBytesByObjectIdAndStatus(objectId, ObjectStatus.PENDING);
+    }
+
     @Transactional
     public void commitVersion(String objectId, long version) {
         commitWithFencing(objectId, version, ObjectStatus.ACTIVE, null, null);
@@ -360,6 +476,16 @@ public class MetadataService {
         if (etag != null && !etag.isBlank()) {
             meta.setEtag(etag);
         }
+        long reserved = meta.safeQuotaReservedBytes();
+        meta.setQuotaReservedBytes(0L);
+        if (targetStatus == ObjectStatus.ACTIVE) {
+            long committedBytes = meta.getSizeBytes() != null ? meta.getSizeBytes() : 0L;
+            if (meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+                credentialQuotaService.commitUsage(meta.getOwnerCredentialId(), reserved, committedBytes);
+            }
+        } else if (reserved > 0 && meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+            credentialQuotaService.releaseReservation(meta.getOwnerCredentialId(), reserved);
+        }
         meta.setStatus(targetStatus);
         metadataIntegrityService.sign(meta);
         objectMetaRepository.save(meta);
@@ -368,14 +494,24 @@ public class MetadataService {
     @Transactional
     public void rollbackVersion(String objectId, long version) {
         ObjectMetaId id = new ObjectMetaId(objectId, version);
-        objectMetaRepository.findById(id).ifPresent(meta -> {
-            metadataIntegrityService.verifyOrThrow(meta);
-            if (meta.getStatus() == ObjectStatus.PENDING) {
-                meta.setStatus(ObjectStatus.FAILED);
-                metadataIntegrityService.sign(meta);
-                objectMetaRepository.save(meta);
-            }
-        });
+        objectMetaRepository.findByObjectIdAndVersionForUpdate(objectId, version)
+                .or(() -> objectMetaRepository.findById(id))
+                .ifPresent(meta -> {
+                    if (entityManager != null && entityManager.contains(meta)) {
+                        entityManager.refresh(meta);
+                    }
+                    metadataIntegrityService.verifyOrThrow(meta);
+                    if (meta.getStatus() == ObjectStatus.PENDING) {
+                        long reserved = meta.safeQuotaReservedBytes();
+                        meta.setQuotaReservedBytes(0L);
+                        meta.setStatus(ObjectStatus.FAILED);
+                        metadataIntegrityService.sign(meta);
+                        objectMetaRepository.save(meta);
+                        if (reserved > 0 && meta.getOwnerCredentialId() != null && credentialQuotaService != null) {
+                            credentialQuotaService.releaseReservation(meta.getOwnerCredentialId(), reserved);
+                        }
+                    }
+                });
     }
 
     @Transactional(readOnly = true)

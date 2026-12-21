@@ -10,6 +10,9 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    env:
+      # Reuse the fat JAR built by Maven with GitHub Actions cache to avoid redundant Maven Central 429s in Docker
+      VAULT_DOCKER_TARGET: prebuilt
 
     steps:
     - uses: actions/checkout@v4

@@ -57,7 +57,11 @@ public class ObjectService {
 
     private final com.google.common.util.concurrent.Striped<java.util.concurrent.locks.Lock> objectLocks = com.google.common.util.concurrent.Striped.lock(256);
 
-    public record S3WriteMetadata(String contentType, String etag, Supplier<String> etagSupplier) {}
+    public record S3WriteMetadata(String contentType, String etag, Supplier<String> etagSupplier, String ownerCredentialId) {
+        public S3WriteMetadata(String contentType, String etag, Supplier<String> etagSupplier) {
+            this(contentType, etag, etagSupplier, null);
+        }
+    }
 
     private static final ThreadLocal<S3WriteMetadata> PENDING_WRITE_META = new ThreadLocal<>();
 
@@ -67,11 +71,24 @@ public class ObjectService {
     }
 
     public static <T> T withWriteMetadata(String contentType, String etag, WriteCallable<T> action) throws Exception {
-        return withWriteMetadata(contentType, etag, null, action);
+        return withWriteContext(contentType, etag, null, null, action);
     }
 
     public static <T> T withWriteMetadata(
             String contentType, String etag, Supplier<String> etagSupplier, WriteCallable<T> action) throws Exception {
+        return withWriteContext(contentType, etag, etagSupplier, null, action);
+    }
+
+    public static <T> T withCredential(String ownerCredentialId, WriteCallable<T> action) throws Exception {
+        return withWriteContext(null, null, null, ownerCredentialId, action);
+    }
+
+    public static <T> T withWriteContext(
+            String contentType,
+            String etag,
+            Supplier<String> etagSupplier,
+            String ownerCredentialId,
+            WriteCallable<T> action) throws Exception {
         S3WriteMetadata prev = PENDING_WRITE_META.get();
         String effContentType = (contentType != null && !contentType.isBlank())
                 ? contentType
@@ -82,7 +99,10 @@ public class ObjectService {
         Supplier<String> effSupplier = etagSupplier != null
                 ? etagSupplier
                 : (prev != null ? prev.etagSupplier() : null);
-        PENDING_WRITE_META.set(new S3WriteMetadata(effContentType, effEtag, effSupplier));
+        String effCred = (ownerCredentialId != null && !ownerCredentialId.isBlank())
+                ? ownerCredentialId
+                : (prev != null ? prev.ownerCredentialId() : null);
+        PENDING_WRITE_META.set(new S3WriteMetadata(effContentType, effEtag, effSupplier, effCred));
         try {
             return action.call();
         } finally {
@@ -111,6 +131,21 @@ public class ObjectService {
         return etagSupplier != null ? etagSupplier.get() : null;
     }
 
+    public void validateQuotaForKey(String objectId, long incomingBytes) {
+        long maxPerKey = uploadSpooler.getMaxPerKeyBytes();
+        if (maxPerKey <= 0 || incomingBytes < 0) {
+            return;
+        }
+        // Overwriting an existing ACTIVE object replaces the live version cleanly; only in-flight PENDING
+        // bytes (not superseded/live historical versions awaiting GC) count alongside incomingBytes.
+        long inflightPending = metadataService.sumPendingBytesForObject(objectId);
+        if (inflightPending + incomingBytes > maxPerKey) {
+            throw new UploadSpooler.StorageQuotaExceededException(
+                    "Per-key storage quota exceeded for '" + objectId + "': inflightPending=" + inflightPending
+                            + ", incoming=" + incomingBytes + ", limit=" + maxPerKey + " bytes.");
+        }
+    }
+
     public WriteResult put(
             String objectId, Path tempFile, DurabilityTier tier, String contentType, String etag) throws IOException {
         java.util.concurrent.locks.Lock lock = objectLocks.get(objectId);
@@ -119,9 +154,15 @@ public class ObjectService {
             String checksum = ChecksumUtil.sha256File(tempFile);
             long term = nodeState.getCurrentTerm();
             long fileSize = Files.size(tempFile);
+            uploadSpooler.validateDiskHeadroom(fileSize);
+            validateQuotaForKey(objectId, fileSize);
+            S3WriteMetadata writeCtx = PENDING_WRITE_META.get();
+            String ownerCredentialId = writeCtx != null ? writeCtx.ownerCredentialId() : null;
 
-            // 1. Claim a version number with bounded retry on concurrent version collision
-            long version = claimVersionWithRetry(objectId, fileSize, checksum, term, tier);
+            // 1. Claim a version number (reserving per-credential quota) with bounded retry on concurrency
+            long version = (ownerCredentialId == null || ownerCredentialId.isBlank())
+                    ? claimVersionWithRetry(objectId, fileSize, checksum, term, tier)
+                    : claimVersionWithRetry(objectId, fileSize, checksum, term, tier, null, null, ownerCredentialId);
 
             try {
                 // 2. Replicate to target nodes
@@ -131,11 +172,20 @@ public class ObjectService {
                     throw new IllegalStateException("Upload aborted before commit due to lost lease or interruption");
                 }
 
+                String effectiveContentType = (contentType != null && !contentType.isBlank())
+                        ? contentType
+                        : (writeCtx != null ? writeCtx.contentType() : null);
+                String explicitOrCtxEtag = (etag != null && !etag.isBlank())
+                        ? etag
+                        : (writeCtx != null ? writeCtx.etag() : null);
+                String effectiveEtag = resolveWriteEtag(
+                        explicitOrCtxEtag, writeCtx != null ? writeCtx.etagSupplier() : null);
+
                 // 3. Quorum met -> fenced commit with optional contentType and S3 ETag
-                if (contentType == null && etag == null) {
+                if (effectiveContentType == null && effectiveEtag == null) {
                     metadataService.commitVersion(objectId, version);
                 } else {
-                    metadataService.commitVersion(objectId, version, contentType, etag);
+                    metadataService.commitVersion(objectId, version, effectiveContentType, effectiveEtag);
                 }
 
                 return new WriteResult(checksum, fileSize);
@@ -156,6 +206,9 @@ public class ObjectService {
                 }
                 if (e instanceof StaleLeaderException sl) {
                     throw sl;
+                }
+                if (e instanceof UploadSpooler.StorageQuotaExceededException sqe) {
+                    throw sqe;
                 }
                 throw new RuntimeException("Replication failed for " + objectId, e);
             }
@@ -201,6 +254,9 @@ public class ObjectService {
                 if (e instanceof StaleLeaderException sl) {
                     throw sl;
                 }
+                if (e instanceof UploadSpooler.StorageQuotaExceededException sqe) {
+                    throw sqe;
+                }
                 throw new RuntimeException("Tombstone replication failed for " + objectId, e);
             }
 
@@ -232,16 +288,20 @@ public class ObjectService {
         PushbackInputStream pushback = new PushbackInputStream(rawInput, 1);
         UploadSpooler.SpooledChunk firstChunk =
                 uploadSpooler.spoolNextChunk(pushback, sharedBuffer, 0L, wholeDigest, "vault-chunk-");
+        boolean ownershipTransferred = false;
         try {
             if (!firstChunk.hasMoreBytes()) {
                 return put(objectId, firstChunk.file(), tier, contentType, etag);
             }
+            ownershipTransferred = true;
             return putMultiChunkFromFirstChunk(
                     objectId, firstChunk, pushback, sharedBuffer, wholeDigest, tier, contentType, etag);
         } finally {
-            try {
-                Files.deleteIfExists(firstChunk.file());
-            } catch (IOException ignored) {}
+            if (!ownershipTransferred) {
+                try {
+                    Files.deleteIfExists(firstChunk.file());
+                } catch (IOException ignored) {}
+            }
         }
     }
 
@@ -260,12 +320,21 @@ public class ObjectService {
             String etag) throws IOException {
         java.util.concurrent.locks.Lock lock = objectLocks.get(objectId);
         lock.lock();
+        long maxPerKey = uploadSpooler.getMaxPerKeyBytes();
+        long inflightPending = maxPerKey > 0 ? metadataService.sumPendingBytesForObject(objectId) : 0L;
+        if (maxPerKey > 0 && inflightPending + firstChunk.sizeBytes() > maxPerKey) {
+            lock.unlock();
+            throw new UploadSpooler.StorageQuotaExceededException(
+                    "Per-key storage quota exceeded for '" + objectId + "' (limit=" + maxPerKey + " bytes).");
+        }
         UploadSpooler.SpooledChunk currentChunk = firstChunk;
         long totalBytes = firstChunk.sizeBytes();
         long term = nodeState.getCurrentTerm();
         long chunkSize = uploadSpooler.getChunkSizeBytes();
+        S3WriteMetadata initialMetaCtx = PENDING_WRITE_META.get();
+        String ownerCredentialId = initialMetaCtx != null ? initialMetaCtx.ownerCredentialId() : null;
         long version = claimVersionWithRetry(
-                objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term, tier, chunkSize, 0);
+                objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term, tier, chunkSize, 0, ownerCredentialId);
         try {
             int chunkIndex = 0;
             while (true) {
@@ -275,15 +344,12 @@ public class ObjectService {
                 metadataService.recordChunk(
                         objectId, version, chunkIndex,
                         currentChunk.sizeBytes(), currentChunk.sha256Hex(), term, chunkIndex);
-                replicationService.replicateChunk(
-                        objectId, version, chunkIndex, tier,
-                        currentChunk.file(), currentChunk.sha256Hex(), term);
-
                 boolean hasMore = currentChunk.hasMoreBytes();
-                try {
-                    Files.deleteIfExists(currentChunk.file());
-                } catch (IOException ignored) {}
+                Path chunkFile = currentChunk.file();
+                String chunkSha = currentChunk.sha256Hex();
                 currentChunk = null;
+                replicationService.replicateChunkAndCleanup(
+                        objectId, version, chunkIndex, tier, chunkFile, chunkSha, term);
 
                 chunkIndex++;
                 if (!hasMore) {
@@ -292,6 +358,10 @@ public class ObjectService {
                 currentChunk = uploadSpooler.spoolNextChunk(
                         remainingInput, sharedBuffer, totalBytes, wholeDigest, "vault-chunk-");
                 totalBytes += currentChunk.sizeBytes();
+                if (maxPerKey > 0 && inflightPending + totalBytes > maxPerKey) {
+                    throw new UploadSpooler.StorageQuotaExceededException(
+                            "Per-key storage quota exceeded for '" + objectId + "': limit=" + maxPerKey + " bytes.");
+                }
             }
 
             if (Thread.currentThread().isInterrupted()) {
@@ -328,6 +398,9 @@ public class ObjectService {
             if (e instanceof UploadSpooler.PayloadTooLargeException ptl) {
                 throw ptl;
             }
+            if (e instanceof UploadSpooler.StorageQuotaExceededException sqe) {
+                throw sqe;
+            }
             if (e instanceof RuntimeException re) {
                 throw re;
             }
@@ -344,11 +417,12 @@ public class ObjectService {
 
     private long claimVersionWithRetry(
             String objectId, long size, String checksum, long term, DurabilityTier tier,
-            Long chunkSize, Integer chunkCount) {
-        int maxAttempts = 3;
+            Long chunkSize, Integer chunkCount, String ownerCredentialId) {
+        int maxAttempts = 8;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                return metadataService.claimVersion(objectId, size, checksum, term, tier, chunkSize, chunkCount);
+                return metadataService.claimVersion(
+                        objectId, size, checksum, term, tier, chunkSize, chunkCount, ownerCredentialId);
             } catch (StaleLeaderException sl) {
                 throw sl;
             } catch (DataAccessException e) {
@@ -356,9 +430,21 @@ public class ObjectService {
                     throw e;
                 }
                 log.warn("Version claim collision/serialization retry ({}/{}) for {}", attempt, maxAttempts, objectId);
+                try {
+                    Thread.sleep(java.util.concurrent.ThreadLocalRandom.current().nextInt(2, 10));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
             }
         }
         throw new IllegalStateException("Unreachable");
+    }
+
+    private long claimVersionWithRetry(
+            String objectId, long size, String checksum, long term, DurabilityTier tier,
+            Long chunkSize, Integer chunkCount) {
+        return claimVersionWithRetry(objectId, size, checksum, term, tier, chunkSize, chunkCount, null);
     }
 
     private static MessageDigest newSha256() {
@@ -378,7 +464,7 @@ public class ObjectService {
     }
 
     private long claimVersionWithRetry(String objectId, long size, String checksum, long term, DurabilityTier tier) {
-        int maxAttempts = 3;
+        int maxAttempts = 8;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
                 return metadataService.claimVersion(objectId, size, checksum, term, tier);
@@ -389,6 +475,12 @@ public class ObjectService {
                     throw e;
                 }
                 log.warn("Version claim collision/serialization retry ({}/{}) for {}", attempt, maxAttempts, objectId);
+                try {
+                    Thread.sleep(java.util.concurrent.ThreadLocalRandom.current().nextInt(2, 10));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
             }
         }
         throw new IllegalStateException("Unreachable");

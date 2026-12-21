@@ -20,7 +20,7 @@ Modern applications that store files (images, PDFs, machine learning models) usu
 
 **Vault solves this by decoupling metadata from binary storage:**
 * 🧠 **The Brain (PostgreSQL)**: Manages metadata, versions, SHA-256 checksums, durability tiers, replica placements, and lease-based leader elections with atomic row locks.
-* 💪 **The Muscle (Local Disks)**: Heavy binary payloads stream in bounded 8 KB chunks to local disk storage across cluster nodes with SHA-256 pre-verification on reads.
+* 💪 **The Muscle (Local Disks)**: Heavy binary payloads stream via an 8 KB read buffer into 64 MiB fixed replicated chunks (`object_chunks`) on local disk storage with per-chunk SHA-256 pre-verification on reads.
 * 🔌 **The Interface (S3 SigV4 + REST + Web Console)**: Interact via unmodified `aws-cli` and `boto3` on `/s3/{bucket}/{key}` (AWS SigV4, presigned URLs, multipart uploads), the native REST API (`/api/v1/objects`), the **Web Management Console**, or the zero-dependency **Python CLI**.
 
 ```sql
@@ -84,7 +84,7 @@ flowchart TD
    - `STANDARD` ($N=3, W=2, R=1$): Early-quorum durability for application files (Default — returns once $W$ acks arrive without blocking on stragglers).
    - `TEMPORARY` ($N=1, W=1, R=1$): Maximum speed for ephemeral caches & video transcodes.
 3. **Pre-Verified Reads & Peer Fallback Self-Healing**: Local and internal reads validate full-file SHA-256 and expected size on the pinned `FileChannel` **before** committing HTTP `200 OK` (corrupt bytes are never served). Missing or corrupt local replicas fall back transparently to healthy peers streamed via temp staging (`Flux<DataBuffer>`) before serving and triggering background repair.
-4. **Collision-Free Disk Storage & Bounded Uploads**: Objects are keyed on disk via `objects/<h0..2>/<h2..4>/<sha256(key)>.v<version>.dat` (`ObjectKey`, with `fsync` before atomic rename — recreate dev volumes if upgrading from an older version). Raw binary `PUT` bodies are bounded by `vault.storage.max-object-size-bytes` (128 MiB default; HTTP `413`), and multipart form bodies are rejected with `415`.
+4. **Collision-Free Disk Storage, 5 GiB Chunked Uploads & Quotas**: Objects are stored on disk via `objects/<h0..2>/<h2..4>/<sha256(key)>.v<version>.dat` (legacy single-file) or `.v<version>.c<chunk>.dat` (multi-chunk, `ObjectKey`, with `fsync` before atomic rename — recreate dev volumes if upgrading from an older version). Raw binary `PUT` bodies stream into 64 MiB chunks (`vault.storage.chunk-size-bytes`) up to `vault.storage.max-object-size-bytes` (**5 GiB** default; HTTP `413`). Disk headroom (`vault.storage.min-free-disk-bytes`, 256 MiB default on leader and replicas), per-key in-flight cap (`vault.storage.max-per-key-bytes`, 10 GiB default), and PostgreSQL per-credential quota (`vault.storage.max-per-credential-bytes`, 20 GiB default in `credential_usage`) reject excess writes with HTTP `507`. Multipart form bodies are rejected with `415`.
 5. **Interactive Web Console & Object Health Inspector**: Manage files via the console (`website/console.html` / `/console.html`), inspect replica placements, and copy REST examples.
 6. **PostgreSQL-Coordinated Leader Lease & Fencing**: Uses PostgreSQL atomic row locks with 5-second leases and monotonic election terms.
 
@@ -189,11 +189,12 @@ curl -H "X-API-Key: $VAULT_API_KEY" "http://localhost:8081/api/v1/objects?key=re
 
 | Tool | Command | Description |
 | :--- | :--- | :--- |
-| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V13`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
+| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V15`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
 | **3-Node Compose Smoke** | `bash scripts/smoke_compose.sh` | Boots 3 Vault nodes + PostgreSQL 15 via Docker Compose and verifies PUT, idempotency replay, GET, `/inspect`, container disk bit-rot fallback, and DELETE -> 404. |
 | **Benchmark Suite** | `python scripts/benchmark.py -c 4 -n 100 -s 64` | Measures throughput (ops/sec, MB/s) and latency percentiles (p50, p95, p99). |
 | **Chaos Harness** | `python scripts/chaos_test.py` | Injects 1-bit corruption on disk and asserts transparent read-repair. |
-| **S3 SDK & CLI Verifier**| `python scripts/verify_s3_compat.py` | End-to-end 3-node verification using unmodified `boto3` (header & presigned SigV4, `aws-chunked` checksums, `Range`, `CopyObject`, `ListObjectsV2`, 100 MB multipart) and `aws` CLI. |
+| **S3 SDK & CLI Verifier**| `python scripts/verify_s3_compat.py` | End-to-end 3-node verification using unmodified `boto3` (header & presigned SigV4, `aws-chunked` checksums, `Range`, `CopyObject`, `ListObjectsV2`, 100 MB multipart, 20 concurrent single-credential PUTs) and `aws` CLI. |
+| **1 GiB Chunking Verifier**| `python scripts/verify_chunking_compose.py` | Streams 128 MiB and 1 GiB (16 × 64 MiB chunks) objects while asserting peak JVM heap < 384 MiB, cross-chunk Range `206`, chunk bit-rot repair, multi-chunk multipart, and leader `SIGKILL` idempotent retry. |
 | **Disaster Recovery** | `python scripts/vault_dr_audit.py` | Scans disk directories, audits integrity against PostgreSQL, and identifies orphans. |
 
 ---
@@ -240,8 +241,13 @@ vault/
 | [**DEMO_SCRIPT.md**](docs/DEMO_SCRIPT.md) | 5-minute capstone presentation walkthrough and viva defense cheat sheet (top 5 tough questions). |
 | [**SECRETS_REMEDIATION.md**](docs/SECRETS_REMEDIATION.md) | Secret rotation, credential hygiene, and Git history cleanup procedure. |
 | [**SECURITY_THREATS_AND_MITIGATIONS.md**](docs/SECURITY_THREATS_AND_MITIGATIONS.md) | Threat model and recommended safeguards for metadata and storage boundaries. |
-| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V13`) and Phase/batch readiness status. |
+| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V15`) and Phase/batch readiness status. |
 | [**FUTURE_SCOPE.md**](docs/FUTURE_SCOPE.md) | Security, local encryption-at-rest, multi-tenancy, dual dashboards, and commercial roadmap. |
+
+---
+
+## 👥 Contributors
+Jay Anand · Gaurav Nayyar · Anshuman Raj · Yashraj Yadav · Aradhya Bhardwaj · Kushagra Agarwal
 
 ---
 
