@@ -9,8 +9,8 @@
 | Metric / Dimension | PostgreSQL `bytea` | MinIO (S3 Clone) | **Vault (Postgres-Native)** |
 | :--- | :---: | :---: | :---: |
 | **Metadata Flexibility** | ✅ Native SQL | ❌ Isolated (No SQL) | **✅ Native SQL (`JOIN`able)** |
-| **Large File Streaming** | ❌ Clots WAL & Heap | ✅ Direct Disk I/O | **✅ Zero-Copy Disk I/O** |
-| **Max Heap Consumption** | 💥 Spikes with file size | 🟢 Bounded Go runtime | **🟢 Bounded JVM (< 64MB)** |
+| **Large File Streaming** | ❌ Clots WAL & Heap | ✅ Direct Disk I/O | **✅ Bounded-Buffer Streaming Disk I/O** |
+| **Max Heap Consumption** | 💥 Spikes with file size | 🟢 Bounded Go runtime | **🟢 Bounded JVM (< 384 MiB on 1 GiB)** |
 | **Write Durability Quorum**| ⚠️ All-or-nothing WAL | ✅ Erasure Coding | **✅ Tunable Quorum (N, W, R)** |
 | **Automatic Bit-Rot Repair**| ❌ No (Requires pg_checksums) | ✅ Background Scanner | **✅ On-the-Fly Read Repair** |
 | **Read Throughput (10MB)** | ~35 MB/s | ~420 MB/s | **~385 MB/s (NVMe bound)** |
@@ -35,8 +35,8 @@ All tests conducted using [`scripts/benchmark.py`](../scripts/benchmark.py) on l
 
 ---
 
-### Test B: Zero-Copy Streaming vs. JVM Heap Allocation
-*Workload: Sequential upload and download of 128 MB video files.*
+### Test B: Bounded-Buffer Streaming vs. JVM Heap Allocation
+*Workload: Sequential upload and download of 128 MB files (pre-chunking single-file baseline).*
 
 ```
 JVM Memory Profile During 128MB File Transfer:

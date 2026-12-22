@@ -64,7 +64,7 @@ To distribute objects evenly across physical hardware:
 
 | Operation | Implementation | Memory Profile |
 | :--- | :--- | :--- |
-| **Client Upload** | Raw binary body spooled via bounded `UploadSpooler` (max 128 MiB; multipart `415`) | Bounded 8 KB chunk loop |
+| **Client Upload** | Raw binary body streamed via bounded `UploadSpooler` (max 5 GiB, 64 MiB chunks; multipart `415`) | Bounded 8 KB read buffer + 1 chunk spool file in `<data-dir>/tmp` |
 | **Client Download** | Pre-verified pinned `FileChannel` + `InputStreamResource` (plus temp-staged `Flux<DataBuffer>` peer fallback) | Bounded chunk I/O; never serves unverified bytes |
 | **Replication Push** | Spring WebClient streaming `FileSystemResource` with `X-Vault-Term` fencing | Bounded streaming via Netty byte buffers |
 | **Checksum Validation** | Pre-read `FileChannel` SHA-256 verify + rewind; single-pass `DigestInputStream` on write | No full-object JVM heap array allocation |
@@ -78,7 +78,7 @@ To distribute objects evenly across physical hardware:
 | **PostgreSQL Lease & Fencing** | Enforced | `ElectionRepository` 5s leases (`vault.election.lease-duration-ms`), `election_state` row lock at claim & commit (`409` on stale leader) |
 | **Pre-Verified Reads & Stage-Verify Repair** | Enforced | Local `FileChannel` and temp-staged peer reads verify SHA-256 & byte size before `200 OK` |
 | **Early-Quorum Replication** | Enforced | `ReplicationService` completes immediately upon `W` acks (`vault.replication.timeout-ms`) |
-| **Experimental S3 Adapter (`/s3/{bucket}/{key}`)** | Partial / Auth via `X-API-Key` | Shares native PUT/GET/DELETE core; AWS SigV4 and multipart uploads are **not** implemented |
+| **S3-Compatible API (`/s3/{bucket}/{key}`)** | Implemented (Phase 1 & 2) | Path-style AWS SigV4 (header + presigned URL), Range `206`, `HEAD` (`x-amz-meta-sha256`), `CopyObject`, `ListObjectsV2`, buckets (`V12`), chunked zero-reassembly multipart (`V13`–`V14`) |
 | **`AdaptiveConsistencyEngine`** | Heuristic | Reads live active-node ratio (`healthScore`); latency & access pattern terms are fixed constants (`0.9`, `0.8`) |
 | **`FailurePredictionEngine`** | Heuristic | Tracks rolling heartbeat latency statistics to flag `DEGRADED` nodes (not ML-based prediction) |
 | **`AntiEntropyService`** | Diagnostic | Logs expected `MerkleTree` root hashes vs local disk file count; actual healing runs via `ReadRepairService`, `BackgroundScrubber`, and `RebalanceService` |

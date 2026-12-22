@@ -1,16 +1,12 @@
 #!/usr/bin/env python3
 """
-Vault Distributed Object Storage - AWS S3 & Boto3 Interoperability Verifier
-Validates that standard Amazon S3 SDKs and tools interact seamlessly with Vault's /s3 endpoint.
+Legacy dev-profile S3 adapter smoke script (requires vault.s3.legacy-api-key-auth=true).
+For production AWS SigV4 verification against unmodified boto3 and aws-cli, use scripts/verify_s3_compat.py.
 """
 
 import argparse
-import hashlib
-import io
 import os
 import sys
-import urllib.error
-import urllib.parse
 import urllib.request
 
 DEFAULT_ENDPOINT = os.environ.get("VAULT_ENDPOINT", "http://localhost:8080")
@@ -30,9 +26,9 @@ def verify_with_boto3(s3_endpoint, api_key):
     print("[*] Running Experimental /s3 Adapter Boto3 Client Tests (X-API-Key header)...")
     s3 = boto3.client(
         "s3",
-        endpoint_url=f"{s3_endpoint}/s3",
-        aws_access_key_id="placeholder",
-        aws_secret_access_key="placeholder",
+        endpoint_url=f"{s3_endpoint.rstrip('/')}/s3",
+        aws_access_key_id="legacy-dev",
+        aws_secret_access_key="legacy-dev",
         region_name="us-east-1",
         config=Config(s3={"addressing_style": "path"})
     )
@@ -44,7 +40,6 @@ def verify_with_boto3(s3_endpoint, api_key):
     bucket = "test-bucket"
     key = "boto3-verified.txt"
     payload = b"Hello from AWS Boto3 SDK! Vault S3-compatibility verified."
-    expected_hash = hashlib.sha256(payload).hexdigest()
 
     try:
         # 1. Put Object
@@ -144,10 +139,10 @@ def main():
     print(f"Endpoint: {args.endpoint}")
     print("-" * 65)
 
-    if not verify_with_boto3(args.endpoint, args.key):
-        verify_raw_s3_protocol(args.endpoint, args.key)
+    ok = verify_with_boto3(args.endpoint, args.key) or verify_raw_s3_protocol(args.endpoint, args.key)
 
     print("=" * 65 + "\n")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

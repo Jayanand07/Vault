@@ -1,41 +1,36 @@
-#!/bin/bash
-# Vault Benchmark Script
+#!/usr/bin/env bash
+set -euo pipefail
+# Vault Sequential Benchmark Script (for latency percentiles & integrity checks, use scripts/benchmark.py)
 API_KEY="${VAULT_API_KEY:?Set VAULT_API_KEY before running benchmark.sh}"
+ENDPOINT="${VAULT_ENDPOINT:-http://localhost:8081}"
+TMP_FILE="$(mktemp)"
+cleanup() {
+  rm -f "${TMP_FILE}"
+  for i in $(seq 1 100); do
+    curl -fsS -X DELETE -H "X-API-Key: ${API_KEY}" "${ENDPOINT}/api/v1/objects?key=bench/sh-test-${i}.dat" >/dev/null 2>&1 || true
+  done
+}
+trap cleanup EXIT
 
-echo "Generating random payload (1MB)..."
-dd if=/dev/urandom of=test_1mb.dat bs=1M count=1 2>/dev/null
+dd if=/dev/urandom of="${TMP_FILE}" bs=1M count=1 2>/dev/null
 
-echo "Running sequential write benchmark (100 objects)..."
 START_TIME=$(date +%s)
-for i in {1..100}; do
-    curl -s -L -X PUT http://localhost:8081/api/v1/objects/bench-test-$i.dat \
-        -H "X-API-Key: ${API_KEY}" \
-        -H "X-Vault-Durability: STANDARD" \
-        -H "Content-Type: application/octet-stream" \
-        --data-binary @test_1mb.dat > /dev/null
-    echo -n "."
+for i in $(seq 1 100); do
+  curl -fsS -X PUT "${ENDPOINT}/api/v1/objects?key=bench/sh-test-${i}.dat" \
+    -H "X-API-Key: ${API_KEY}" \
+    -H "X-Vault-Durability: STANDARD" \
+    -H "Content-Type: application/octet-stream" \
+    --data-binary "@${TMP_FILE}" > /dev/null
 done
 END_TIME=$(date +%s)
 DURATION=$((END_TIME - START_TIME))
+echo "Sequential write 100x 1MB completed in ${DURATION}s."
 
-echo -e "\nSequential write 100x 1MB completed in ${DURATION}s."
-if [ $DURATION -gt 0 ]; then
-    echo "Throughput: $((100 / DURATION)) objects/sec"
-fi
-
-echo "Running sequential read benchmark (100 objects)..."
 START_TIME=$(date +%s)
-for i in {1..100}; do
-    curl -s -H "X-API-Key: ${API_KEY}" http://localhost:8081/api/v1/objects/bench-test-$i.dat > /dev/null
-    echo -n "."
+for i in $(seq 1 100); do
+  curl -fsS -H "X-API-Key: ${API_KEY}" "${ENDPOINT}/api/v1/objects?key=bench/sh-test-${i}.dat" > /dev/null
 done
 END_TIME=$(date +%s)
 DURATION=$((END_TIME - START_TIME))
-
-echo -e "\nSequential read 100x 1MB completed in ${DURATION}s."
-if [ $DURATION -gt 0 ]; then
-    echo "Throughput: $((100 / DURATION)) objects/sec"
-fi
-
-rm test_1mb.dat
+echo "Sequential read 100x 1MB completed in ${DURATION}s."
 echo "Benchmark Complete."

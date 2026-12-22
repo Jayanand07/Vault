@@ -49,7 +49,7 @@ def test_quorum_write_and_read(endpoint, key):
         "Content-Length": str(len(payload))
     }
 
-    url = f"{endpoint}/api/v1/objects?key={urllib.parse.quote(test_id, safe='')}"
+    url = f"{endpoint.rstrip('/')}/api/v1/objects?key={urllib.parse.quote(test_id, safe='')}"
     status, resp_headers, _ = make_request(url, method="PUT", headers=headers, data=payload)
 
     if status not in (200, 201):
@@ -72,7 +72,7 @@ def test_bit_rot_and_read_repair(endpoint, key, test_id, payload, data_dir):
     print("\n[2/3] Testing Bit-Rot Fault Injection & Automatic Read-Repair...")
     if not data_dir or not os.path.isdir(data_dir):
         print("  [SKIP] Local data directory not specified or not accessible. Skipping disk mutation.")
-        return
+        return True
 
     key_hash = hashlib.sha256(test_id.encode("utf-8")).hexdigest()
 
@@ -88,7 +88,7 @@ def test_bit_rot_and_read_repair(endpoint, key, test_id, payload, data_dir):
 
     if not target_file:
         print(f"  [WARN] Physical file for {test_id} not found in {data_dir}. Skipping disk mutation.")
-        return
+        return True
 
     print(f"  Found physical disk file: {target_file}")
     print("  Mutating 1 byte on disk to simulate bit-rot corruption...")
@@ -100,25 +100,27 @@ def test_bit_rot_and_read_repair(endpoint, key, test_id, payload, data_dir):
         f.write(b"X" if original_byte != b"X" else b"Y")
 
     print("  Byte mutated. Requesting file from Vault to trigger Read-Repair...")
-    url = f"{endpoint}/api/v1/objects?key={urllib.parse.quote(test_id, safe='')}"
+    url = f"{endpoint.rstrip('/')}/api/v1/objects?key={urllib.parse.quote(test_id, safe='')}"
     status, headers, read_data = make_request(url, method="GET", headers={"X-API-Key": key})
 
     if status == 200 and read_data == payload:
         print("  [PASS] Read Repair SUCCESSFUL!")
         print("         Vault caught the SHA-256 mismatch, fetched an uncorrupted replica from a peer,")
         print("         and transparently returned the healthy payload with zero client error!")
+        return True
     else:
         print(f"  [FAIL] Read Repair did not return clean payload. Status: {status}")
+        return False
 
 
 def test_cluster_topology(endpoint, key):
     print("\n[3/3] Testing Cluster Topology & Heartbeat Liveness...")
-    url = f"{endpoint}/api/v1/cluster/status"
+    url = f"{endpoint.rstrip('/')}/api/v1/cluster/status"
     status, _, body = make_request(url, headers={"X-API-Key": key})
 
     if status != 200:
         print(f"  [FAIL] Could not query cluster status (HTTP {status})")
-        return
+        return False
 
     data = json.loads(body.decode("utf-8"))
     leader = data.get("leaderAddress", "UNKNOWN")
@@ -131,6 +133,7 @@ def test_cluster_topology(endpoint, key):
         badge = "LEADER" if n.get("isLeader") else "FOLLOWER"
         print(f"    - {n.get('address')} [{badge}]")
     print("  [PASS] Topology state confirmed healthy.")
+    return True
 
 
 def main():
@@ -147,14 +150,18 @@ def main():
     print("        VAULT DISTRIBUTED CHAOS & INTEGRITY HARNESS        ")
     print("=" * 65)
 
+    ok = True
     test_id, payload = test_quorum_write_and_read(args.endpoint, args.key)
     if test_id:
-        test_bit_rot_and_read_repair(args.endpoint, args.key, test_id, payload, args.data_dir)
-    test_cluster_topology(args.endpoint, args.key)
+        ok = test_bit_rot_and_read_repair(args.endpoint, args.key, test_id, payload, args.data_dir) and ok
+    else:
+        ok = False
+    ok = test_cluster_topology(args.endpoint, args.key) and ok
 
     print("\n" + "=" * 65)
     print("                    CHAOS SUITE FINISHED                   ")
     print("=" * 65 + "\n")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

@@ -20,9 +20,11 @@ Real secrets (`.env`, `secrets/db_password.txt`) are gitignored and must never b
    openssl rand -base64 32 | tr -d '\n' > secrets/db_password.txt
    cp .env.example .env
    ```
-   Update `.env` with strong random values for:
-   - `VAULT_NODE_SECRET` (`openssl rand -hex 32`)
+   Update `.env` with strong random values (`>= 16` chars for DB/node/API keys; `>= 256`-bit hex/base64 for HMAC/S3 master keys):
+   - `VAULT_NODE_SECRET` (`openssl rand -hex 32`) — during zero-downtime rotation, keep the old value temporarily in `VAULT_NODE_SECRET_PREVIOUS` until all nodes restart, then clear it
    - `VAULT_API_KEYS` (`openssl rand -hex 24`)
+   - `VAULT_METADATA_HMAC_KEY` + `VAULT_METADATA_HMAC_KEY_ID` (keep old `keyId=key` entries in `VAULT_METADATA_HMAC_VERIFICATION_KEYS` while rotating/backfilling)
+   - `VAULT_S3_MASTER_KEY` + `VAULT_S3_MASTER_KEY_ID` (keep old `keyId=key` entries in `VAULT_S3_MASTER_VERIFICATION_KEYS` to decrypt existing `s3_credentials` rows during rotation)
    - `GF_SECURITY_ADMIN_PASSWORD` (`openssl rand -base64 24`)
 3. Recreate containers so Compose picks up the rotated secret and `.env`:
    ```bash

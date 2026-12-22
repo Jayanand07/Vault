@@ -7,8 +7,8 @@ Vault uses a quorum-based replication system governed by tunable Durability Tier
 Vault replication is coordinated by a Leader node, managing writes and ensuring strong or eventual consistency based on the Durability Tier specified per object.
 
 Vault provides three default Durability Tiers:
-- **Critical:** 5 replicas, wait for 3 ACKs ($N=5, W=3, R=2$). Strong consistency ($W + R > N$). Requires $\ge 5$ eligible non-degraded nodes for full redundancy; fails fast (`507`) if fewer than 3 non-degraded targets exist.
-- **Standard:** 3 replicas, wait for 2 ACKs ($N=3, W=2, R=1$). Balanced latency and quorum durability (default).
+- **Critical:** 5 replicas, wait for 3 ACKs ($N=5, W=3$). Base read setting is $R=2$, upgraded to $R = \lfloor N/2 \rfloor + 1 = 3$ on `STRONG` reads ($W + R = 6 > N$). Requires $\ge 5$ eligible non-degraded nodes for full redundancy; fails fast (`507`) if fewer than 3 non-degraded targets exist.
+- **Standard:** 3 replicas, wait for 2 ACKs ($N=3, W=2$). Base read setting is $R=1$, upgraded to $R = \lfloor N/2 \rfloor + 1 = 2$ on `STRONG` reads ($W + R = 4 > N$). Balanced latency and quorum durability (default).
 - **Temporary:** 1 replica, wait for 1 ACK ($N=1, W=1, R=1$). Weak/single-node durability, minimum latency.
 
 ## Consistency Guarantees

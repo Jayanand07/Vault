@@ -104,6 +104,7 @@ cp .env.example .env
 docker compose up -d --build
 
 # 3. Issue an S3 credential pair (admin key), then use unmodified AWS CLI / Boto3
+export VAULT_API_KEY="<your-admin-vault-api-key>"
 curl -s -X POST "http://localhost:8081/api/v1/admin/s3-credentials" \
   -H "X-API-Key: $VAULT_API_KEY" -H "Content-Type: application/json" \
   -d '{"name":"quickstart","scopes":["read","write"]}'
@@ -189,7 +190,7 @@ curl -H "X-API-Key: $VAULT_API_KEY" "http://localhost:8081/api/v1/objects?key=re
 
 | Tool | Command | Description |
 | :--- | :--- | :--- |
-| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V15`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
+| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V16`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
 | **3-Node Compose Smoke** | `bash scripts/smoke_compose.sh` | Boots 3 Vault nodes + PostgreSQL 15 via Docker Compose and verifies PUT, idempotency replay, GET, `/inspect`, container disk bit-rot fallback, and DELETE -> 404. |
 | **Benchmark Suite** | `python scripts/benchmark.py -c 4 -n 100 -s 64` | Measures throughput (ops/sec, MB/s) and latency percentiles (p50, p95, p99). |
 | **Chaos Harness** | `python scripts/chaos_test.py` | Injects 1-bit corruption on disk and asserts transparent read-repair. |
@@ -239,10 +240,14 @@ vault/
 | [**API_REFERENCE.md**](docs/API_REFERENCE.md) | Full S3 compatibility matrix (supported vs. planned) and native REST endpoints. |
 | [**BENCHMARKS.md**](docs/BENCHMARKS.md) | Empirical throughput/latency analysis and comparison against MinIO and PostgreSQL `bytea`. |
 | [**DEMO_SCRIPT.md**](docs/DEMO_SCRIPT.md) | 5-minute capstone presentation walkthrough and viva defense cheat sheet (top 5 tough questions). |
+| [**consistency-model.md**](docs/consistency-model.md) | Consistency semantics, read/write quorum guarantees, and leader-fencing invariants. |
 | [**SECRETS_REMEDIATION.md**](docs/SECRETS_REMEDIATION.md) | Secret rotation, credential hygiene, and Git history cleanup procedure. |
+| [**MTLS_PLAN.md**](docs/MTLS_PLAN.md) | Planned internal node-to-node mTLS migration guide for port `8090`. |
+| [**RUNBOOK.md**](docs/RUNBOOK.md) | Operational alert triage, backup/restore, rolling upgrades (`V1..V16`), and capacity baseline. |
+| [**SECURITY.md**](SECURITY.md) | Vulnerability reporting policy and deployment security checklist. |
 | [**SECURITY_THREATS_AND_MITIGATIONS.md**](docs/SECURITY_THREATS_AND_MITIGATIONS.md) | Threat model and recommended safeguards for metadata and storage boundaries. |
-| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V15`) and Phase/batch readiness status. |
-| [**FUTURE_SCOPE.md**](docs/FUTURE_SCOPE.md) | Security, local encryption-at-rest, multi-tenancy, dual dashboards, and commercial roadmap. |
+| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V16`) and Phase/batch readiness status. |
+| [**FUTURE_SCOPE.md**](docs/FUTURE_SCOPE.md) | Remaining security, encryption-at-rest, multi-tenancy, and scale-out roadmap. |
 
 ---
 

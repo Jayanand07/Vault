@@ -1,7 +1,7 @@
 # Vault — Future Scope Roadmap
 
 > **Scope:** Planned security, storage, UI, and commercial upgrades beyond [`PROJECT_STATUS.md`](PROJECT_STATUS.md).  
-> **Prerequisite Gate:** Complete **Batches B–F** (`P0-02`–`P0-06`, `P1-02`–`P1-16`) on core replication, GC, and idempotency **before** adding these features. None of the items below are implemented yet.
+> **Note:** Phase 1 S3 parity (SigV4, Multipart, Range, `ListObjectsV2`, `V11`–`V13`), Phase 2 5 GiB chunking (`V14`), per-credential quotas (`V15`), hashed/revocable API keys (`V10`), and the rebuilt XSS-free ops console (`website/console.html`) are already implemented on `main`. The items below remain unimplemented.
 
 ---
 
@@ -28,11 +28,11 @@ Currently, replicas are stored as plaintext `.dat` files on node disks.
 
 ---
 
-## Stage 3 — Multi-Tenancy, Identity & RBAC
-Prerequisite for selling Vault as a multi-user SaaS or multi-team platform:
+## Stage 3 — Multi-Tenancy, Bucket ACLs & SSO
+Prerequisite for selling Vault as a multi-user SaaS or multi-team platform (note: hashed/revocable scoped API keys `V10` and encrypted S3 credentials `V11` are already shipped):
 
-- **Namespace Isolation:** Add `tenants` and `buckets`, scoping `objects`, `replicas`, `idempotency_keys`, quotas, and rate limits by `tenant_id`.
-- **Auth & Scoped Keys:** Add OIDC/OAuth2 SSO for web login plus hashed, revocable, scoped API keys (`bucket:read`, `bucket:write`, `tenant:admin`, `platform:superadmin`).
+- **Namespace & Bucket Isolation:** Enforce tenant/bucket ACLs so `objects`, `replicas`, `idempotency_keys`, quotas, and rate limits isolate tenants beyond `owner_credential_id` quota accounting.
+- **Enterprise Auth:** Add OIDC/OAuth2 SSO for web login and fine-grained bucket policies (`bucket:read`, `bucket:write`, `tenant:admin`, `platform:superadmin`).
 - **Audit Trail:** Immutable log of auth, object, key, bucket policy, and admin events (queryable + webhook/SIEM export).
 
 ---
@@ -52,9 +52,9 @@ Prerequisite for selling Vault as a multi-user SaaS or multi-team platform:
 
 ---
 
-## Stage 5 — Commercial S3 Parity, Scaling & Monetization
-- **Full S3 Compatibility (`S3CompatibleController`):** AWS **SigV4** signing, **Multipart Upload**, `Range` downloads, `ListObjectsV2` pagination, and standard S3 ETag/XML behavior for `aws-cli`/`boto3`/SDK drop-in use.
-- **Storage Efficiency & Scale:** Multi-block chunking for multi-GB objects, optional Reed-Solomon erasure coding for cold tiers, webhooks on object/integrity events, and PostgreSQL table partitioning + read replicas.
+## Stage 5 — Horizontal Scale, Storage Efficiency & Packaging
+- **Storage Efficiency & Multi-Leader Scale:** Multi-leader placement groups (replacing the single `election_state(id=1)` mutex), sharded quota counters, optional Reed-Solomon erasure coding (`RS(8,4)`) for cold tiers, segment packing for 100M+ small objects, webhooks on object/integrity events, and PostgreSQL table partitioning + read replicas.
+- **Streaming & Platform Upgrades:** `/internal/verify-digest` + `FileChannel` seeks, distributed gateway rate limiting, Spring Boot 3.3+/3.4+ upgrade.
 - **Product Delivery:** Usage metering hooks (GB-month, requests, egress) for billing, Kubernetes Helm chart / enterprise self-hosted packaging, and one-click GDPR cryptographic erasure (tenant KEK destruction + GC purge).
 
 ---
@@ -63,9 +63,8 @@ Prerequisite for selling Vault as a multi-user SaaS or multi-team platform:
 
 | Stage | Deliverable |
 | :--- | :--- |
-| **Pre-Req** | Close **Batches B–F** (`P0` durability/GC/idempotency & `P1` hardening) |
-| **Stage 1** | Threat model + fixed Metadata HMAC + KMS + WAL/PITR + TLS/mTLS |
+| **Stage 1** | KMS, `replicas`/audit HMAC, WAL/PITR, TLS/mTLS (`docs/MTLS_PLAN.md`) |
 | **Stage 2** | AES-256-GCM envelope encryption at rest in `LocalStorageService` |
-| **Stage 3** | Multi-tenancy, buckets, OIDC, scoped keys, quotas & audit log |
+| **Stage 3** | Multi-tenancy, bucket ACLs, OIDC SSO & immutable audit log |
 | **Stage 4** | Dedicated **Vendor Admin Dashboard** + **Customer User Dashboard** & Settings |
-| **Stage 5** | Full S3 (SigV4/Multipart), erasure coding, Helm packaging & billing metering |
+| **Stage 5** | Multi-leader placement groups, erasure coding, Helm packaging & billing metering |
