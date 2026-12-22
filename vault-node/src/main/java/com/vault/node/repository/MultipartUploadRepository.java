@@ -15,6 +15,8 @@ public interface MultipartUploadRepository extends JpaRepository<MultipartUpload
 
     List<MultipartUpload> findByStatusAndUpdatedAtBefore(String status, OffsetDateTime cutoff);
 
+    boolean existsByObjectIdAndVersionAndStatus(String objectId, Long version, String status);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT u FROM MultipartUpload u WHERE u.uploadId = :uploadId")
     Optional<MultipartUpload> findByUploadIdForUpdate(@Param("uploadId") String uploadId);

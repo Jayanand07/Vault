@@ -41,14 +41,27 @@ public class PeerObjectClient {
     private final WebClient internalWebClient;
     private final String nodeSecret;
     private final long maxObjectSizeBytes;
+    private final Path tmpDir;
 
     public PeerObjectClient(
             WebClient internalWebClient,
             @Value("${vault.cluster.node-secret}") String nodeSecret,
             @Value("${vault.storage.max-object-size-bytes:5368709120}") long maxObjectSizeBytes) {
+        this(internalWebClient, nodeSecret, maxObjectSizeBytes, "");
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public PeerObjectClient(
+            WebClient internalWebClient,
+            @Value("${vault.cluster.node-secret}") String nodeSecret,
+            @Value("${vault.storage.max-object-size-bytes:5368709120}") long maxObjectSizeBytes,
+            @Value("${vault.node.data-dir:}") String dataDir) {
         this.internalWebClient = internalWebClient;
         this.nodeSecret = nodeSecret;
         this.maxObjectSizeBytes = maxObjectSizeBytes;
+        this.tmpDir = (dataDir != null && !dataDir.isBlank())
+                ? Path.of(dataDir, "tmp")
+                : Path.of(System.getProperty("java.io.tmpdir"));
     }
 
     /**
@@ -122,7 +135,8 @@ public class PeerObjectClient {
         Path stagedFile = null;
         try {
             if (keepTempFile) {
-                stagedFile = Files.createTempFile("vault-peer-fetch-", ".tmp");
+                Files.createDirectories(tmpDir);
+                stagedFile = Files.createTempFile(tmpDir, "vault-peer-fetch-", ".tmp");
             }
 
             MessageDigest md = MessageDigest.getInstance("SHA-256");

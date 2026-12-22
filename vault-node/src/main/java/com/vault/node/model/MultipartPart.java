@@ -35,7 +35,7 @@ public class MultipartPart {
     @Column(name = "sha256_hex", nullable = false, length = 64)
     private String sha256Hex;
 
-    @Column(name = "chunk_indices", length = 4096)
+    @Column(name = "chunk_indices", columnDefinition = "TEXT")
     private String chunkIndices;
 
     @Column(name = "created_at", nullable = false)

@@ -53,6 +53,12 @@ public class GarbageCollector {
     @Autowired(required = false)
     private org.springframework.transaction.PlatformTransactionManager transactionManager;
 
+    @Autowired(required = false)
+    private com.vault.node.repository.IdempotencyKeyRepository idempotencyKeyRepository;
+
+    @Autowired(required = false)
+    private com.vault.node.repository.MultipartUploadRepository multipartUploadRepository;
+
     public void setCredentialQuotaService(CredentialQuotaService credentialQuotaService) {
         this.credentialQuotaService = credentialQuotaService;
     }
@@ -106,6 +112,9 @@ public class GarbageCollector {
 
     @Value("${vault.gc.superseded-version-ttl-hours:24}")
     private long supersededVersionTtlHours = 24;
+
+    @Value("${vault.gc.pending-version-ttl-hours:6}")
+    private long pendingVersionTtlHours = 6;
 
     /**
      * Deletes the extra replica DB row first, then removes its physical file locally or on the target peer.
@@ -176,6 +185,7 @@ public class GarbageCollector {
         OffsetDateTime tombstoneThreshold = OffsetDateTime.now().minus(tombstoneTtlHours, ChronoUnit.HOURS);
         OffsetDateTime failedThreshold = OffsetDateTime.now().minus(failedVersionTtlHours, ChronoUnit.HOURS);
         OffsetDateTime supersededThreshold = OffsetDateTime.now().minus(supersededVersionTtlHours, ChronoUnit.HOURS);
+        OffsetDateTime pendingThreshold = OffsetDateTime.now().minus(pendingVersionTtlHours, ChronoUnit.HOURS);
 
         // 1. & 2. Purge aged TOMBSTONED and FAILED rows per version (replicas + disk files BEFORE objects row)
         List<ObjectMeta> toDelete = objectMetaRepository.findGcCandidates(
@@ -243,6 +253,46 @@ public class GarbageCollector {
                 recordGcFailure();
                 log.error("GC sweep failed for superseded candidate {} v{}; continuing with next candidate",
                         oldVer.getObjectId(), oldVer.getVersion(), e);
+            }
+        }
+
+        // 2c. Purge orphaned PENDING versions left behind by leader crashes (skip active multipart uploads)
+        List<ObjectMeta> expiredPending = objectMetaRepository.findExpiredPendingVersions(
+                ObjectStatus.PENDING, pendingThreshold);
+        for (ObjectMeta pending : expiredPending) {
+            try {
+                if (multipartUploadRepository != null
+                        && multipartUploadRepository.existsByObjectIdAndVersionAndStatus(
+                                pending.getObjectId(), pending.getVersion(), "IN_PROGRESS")) {
+                    continue;
+                }
+                if (!verifyMetadataSafely(pending)) {
+                    continue;
+                }
+                if (purgeReplicasForVersion(pending)) {
+                    deleteVersionMetadata(pending);
+                    log.info("GC: Purged expired PENDING version {} v{}.", pending.getObjectId(), pending.getVersion());
+                } else {
+                    log.warn("GC: Deferring deletion of expired PENDING {} v{}; replicas still remain.",
+                            pending.getObjectId(), pending.getVersion());
+                }
+            } catch (Exception e) {
+                recordGcFailure();
+                log.error("GC sweep failed for expired PENDING candidate {} v{}; continuing with next candidate",
+                        pending.getObjectId(), pending.getVersion(), e);
+            }
+        }
+
+        // 2d. Purge expired idempotency_keys rows so the table stays bounded
+        if (idempotencyKeyRepository != null) {
+            try {
+                int deletedKeys = runInGcTransaction(() -> idempotencyKeyRepository.deleteExpired(OffsetDateTime.now()));
+                if (deletedKeys > 0) {
+                    log.info("GC: Deleted {} expired idempotency_keys rows.", deletedKeys);
+                }
+            } catch (Exception e) {
+                recordGcFailure();
+                log.error("GC sweep failed while deleting expired idempotency_keys", e);
             }
         }
 
@@ -361,6 +411,54 @@ public class GarbageCollector {
         return allCleaned
                 && chunksEmpty
                 && replicaRepository.findByObjectIdAndVersion(meta.getObjectId(), meta.getVersion()).isEmpty();
+    }
+
+    /**
+     * Best-effort cleanup of physical chunk files whose DB tracking rows were pruned on multipart retry commit.
+     */
+    public void purgeOrphanedChunkFiles(List<ObjectChunkReplica> orphanedReplicas) {
+        if (orphanedReplicas == null || orphanedReplicas.isEmpty()) {
+            return;
+        }
+        java.util.UUID selfId = nodeRegistryService.getSelfNodeId();
+        for (ObjectChunkReplica cr : orphanedReplicas) {
+            try {
+                if (cr.getNodeId().equals(selfId)) {
+                    localStorageService.deleteChunkFile(cr.getObjectId(), cr.getVersion(), cr.getChunkIndex());
+                    continue;
+                }
+                com.vault.node.model.Node targetNode = nodeRepository.findById(cr.getNodeId()).orElse(null);
+                if (targetNode == null) {
+                    continue;
+                }
+                java.net.URI gcUri = org.springframework.web.util.UriComponentsBuilder
+                        .fromHttpUrl("http://" + targetNode.getAddress() + "/internal/gc")
+                        .queryParam("key", cr.getObjectId())
+                        .queryParam("version", cr.getVersion())
+                        .queryParam("chunkIndex", cr.getChunkIndex())
+                        .build()
+                        .encode()
+                        .toUri();
+                internalWebClient.delete()
+                        .uri(gcUri)
+                        .header("X-Vault-Node-Secret", nodeSecret)
+                        .retrieve()
+                        .toBodilessEntity()
+                        .block();
+            } catch (Exception e) {
+                recordGcFailure();
+                log.warn("GC: Failed removing orphaned multipart retry chunk {} v{} c{} on node {}: {}",
+                        cr.getObjectId(), cr.getVersion(), cr.getChunkIndex(), cr.getNodeId(), e.getMessage());
+            }
+        }
+    }
+
+    private <T> T runInGcTransaction(java.util.function.Supplier<T> work) {
+        if (transactionManager != null) {
+            return new org.springframework.transaction.support.TransactionTemplate(transactionManager)
+                    .execute(status -> work.get());
+        }
+        return work.get();
     }
 
     private void recordGcFailure() {

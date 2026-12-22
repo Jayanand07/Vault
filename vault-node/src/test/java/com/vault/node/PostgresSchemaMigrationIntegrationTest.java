@@ -337,6 +337,32 @@ class PostgresSchemaMigrationIntegrationTest {
             } finally {
                 emf.close();
             }
+
+            // V16 checks: chunk_indices upgraded to TEXT and operational indexes created
+            assertEquals("text", columnDataType(ds, "multipart_parts", "chunk_indices"));
+            try (Connection conn = ds.getConnection();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY (?)")) {
+                String[] expectedIndexes = {
+                        "idx_objects_active_created_at",
+                        "idx_objects_pending_created_at",
+                        "idx_objects_object_id_pattern",
+                        "idx_objects_hmac_key_id",
+                        "idx_replicas_node_obj_ver",
+                        "idx_replicas_non_healthy",
+                        "idx_multipart_uploads_obj_status"
+                };
+                ps.setArray(1, conn.createArrayOf("text", expectedIndexes));
+                java.util.Set<String> found = new java.util.HashSet<>();
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        found.add(rs.getString(1));
+                    }
+                }
+                for (String idx : expectedIndexes) {
+                    assertTrue(found.contains(idx), "Missing V16 index: " + idx);
+                }
+            }
         });
     }
 

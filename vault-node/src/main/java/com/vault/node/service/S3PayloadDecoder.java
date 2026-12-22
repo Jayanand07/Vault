@@ -85,8 +85,12 @@ public class S3PayloadDecoder {
         this.uploadSpooler = uploadSpooler;
     }
 
+    public UploadSpooler getUploadSpooler() {
+        return uploadSpooler;
+    }
+
     public SpooledS3Payload spoolAndVerify(HttpServletRequest request, String tempPrefix) throws IOException {
-        Path tempFile = Files.createTempFile(tempPrefix, ".tmp");
+        Path tempFile = uploadSpooler.createTempFile(tempPrefix, ".tmp");
         try (DecodedS3Stream decoded = openDecodedStream(request);
              OutputStream out = Files.newOutputStream(
                      tempFile, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {

@@ -748,6 +748,44 @@ class ChunkingAndCrashWindowIntegrationTest {
                 expectedFull.writeBytes(p);
             }
             assertArrayEquals(expectedFull.toByteArray(), getResp.getBody());
+
+            // P1: inspectObject reports real chunked metadata + node addresses instead of 0 replicas
+            HttpHeaders adminHdr = new HttpHeaders();
+            adminHdr.set("X-API-Key", API_KEY);
+            ResponseEntity<Map> inspectResp = restTemplate.exchange(
+                    "/api/v1/objects/inspect?key=mp-concurrent/six-parts.bin",
+                    HttpMethod.GET, new HttpEntity<>(adminHdr), Map.class);
+            assertEquals(HttpStatus.OK, inspectResp.getStatusCode(), String.valueOf(inspectResp.getBody()));
+            assertEquals(Boolean.TRUE, inspectResp.getBody().get("chunked"));
+            assertEquals(12, inspectResp.getBody().get("chunkCount"));
+            assertEquals(3, inspectResp.getBody().get("healthyReplicas"));
+            assertEquals(Boolean.FALSE, inspectResp.getBody().get("degradedPlacement"));
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> locs = (List<Map<String, Object>>) inspectResp.getBody().get("replicaLocations");
+            assertEquals(3, locs.size());
+            assertTrue(locs.stream().allMatch(l -> l.get("address") != null && !l.get("address").toString().isBlank()),
+                    "inspectObject replicaLocations must include node address");
+
+            // P1: MAX(version) filter keeps ACTIVE v1 visible in list/rebalance even when FAILED v2 exists
+            ObjectMeta failedV2 = new ObjectMeta();
+            failedV2.setObjectId("mp-concurrent/six-parts.bin");
+            failedV2.setVersion(2L);
+            failedV2.setSizeBytes(10L);
+            failedV2.setChecksumSha256(ChecksumUtil.sha256("fail".getBytes(StandardCharsets.UTF_8)));
+            failedV2.setTerm(nodeState.getCurrentTerm());
+            failedV2.setDurabilityTier(DurabilityTier.STANDARD);
+            failedV2.setStatus(ObjectStatus.FAILED);
+            metadataIntegrityService.sign(failedV2);
+            objectMetaRepository.saveAndFlush(failedV2);
+
+            ResponseEntity<Map> listResp = restTemplate.exchange(
+                    "/api/v1/objects?prefix=mp-concurrent/",
+                    HttpMethod.GET, new HttpEntity<>(adminHdr), Map.class);
+            assertEquals(HttpStatus.OK, listResp.getStatusCode());
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> listed = (List<Map<String, Object>>) listResp.getBody().get("objects");
+            assertEquals(1, listed.size(), "FAILED v2 must never hide live ACTIVE v1 from listObjects");
+            assertEquals("mp-concurrent/six-parts.bin", listed.get(0).get("objectId"));
         } finally {
             executor.shutdownNow();
         }

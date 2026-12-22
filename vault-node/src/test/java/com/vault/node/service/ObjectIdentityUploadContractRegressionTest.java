@@ -198,12 +198,43 @@ class ObjectIdentityUploadContractRegressionTest {
                         .header("X-Vault-Node-Secret", NODE_SECRET))
                 .andExpect(status().isOk());
 
+        com.vault.node.model.ObjectMeta pendingTombstone = new com.vault.node.model.ObjectMeta();
+        pendingTombstone.setObjectId("reports/q3.pdf");
+        pendingTombstone.setVersion(1L);
+        pendingTombstone.setTerm(1L);
+        pendingTombstone.setStatus(com.vault.common.model.ObjectStatus.PENDING);
+        when(objectMetaRepository.findById(new com.vault.node.model.ObjectMetaId("reports/q3.pdf", 1L)))
+                .thenReturn(Optional.of(pendingTombstone));
+
         mockMvc.perform(delete("/internal/replicate")
                         .param("key", "reports/q3.pdf")
                         .param("version", "1")
                         .param("term", "1")
                         .header("X-Vault-Node-Secret", NODE_SECRET))
                 .andExpect(status().isOk());
+
+        // Tombstone against ACTIVE or missing metadata must be rejected with 409 Conflict
+        com.vault.node.model.ObjectMeta activeMeta = new com.vault.node.model.ObjectMeta();
+        activeMeta.setObjectId("reports/active.pdf");
+        activeMeta.setVersion(1L);
+        activeMeta.setTerm(1L);
+        activeMeta.setStatus(com.vault.common.model.ObjectStatus.ACTIVE);
+        when(objectMetaRepository.findById(new com.vault.node.model.ObjectMetaId("reports/active.pdf", 1L)))
+                .thenReturn(Optional.of(activeMeta));
+
+        mockMvc.perform(delete("/internal/replicate")
+                        .param("key", "reports/active.pdf")
+                        .param("version", "1")
+                        .param("term", "1")
+                        .header("X-Vault-Node-Secret", NODE_SECRET))
+                .andExpect(status().isConflict());
+
+        mockMvc.perform(delete("/internal/replicate")
+                        .param("key", "reports/missing.pdf")
+                        .param("version", "1")
+                        .param("term", "1")
+                        .header("X-Vault-Node-Secret", NODE_SECRET))
+                .andExpect(status().isConflict());
 
         mockMvc.perform(delete("/internal/gc")
                         .param("key", "reports/q3.pdf")

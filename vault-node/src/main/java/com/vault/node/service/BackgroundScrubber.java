@@ -194,8 +194,10 @@ public class BackgroundScrubber {
                 Optional<com.vault.node.model.ObjectMeta> metaOpt = objectMetaRepository.findById(
                     new com.vault.node.model.ObjectMetaId(replica.getObjectId(), version));
 
-                if (metaOpt.isEmpty() || metaOpt.get().getStatus() == com.vault.common.model.ObjectStatus.TOMBSTONED) {
-                    log.info("Scrubber found file for TOMBSTONED/missing metadata (offline during delete): {}", file);
+                if (metaOpt.isEmpty()
+                        || metaOpt.get().getStatus() == com.vault.common.model.ObjectStatus.TOMBSTONED
+                        || metaOpt.get().getStatus() == com.vault.common.model.ObjectStatus.FAILED) {
+                    log.info("Scrubber found file for TOMBSTONED/FAILED/missing metadata (offline during delete): {}", file);
                     try {
                         replicaRepository.delete(replica);
                         Files.deleteIfExists(file);
