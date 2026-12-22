@@ -52,7 +52,14 @@ public class HeartbeatService {
     @Value("${vault.election.down-threshold:6}")
     private int downThreshold = 6;
 
+    @Value("${vault.election.healthy-recovery-threshold:5}")
+    private int healthyRecoveryThreshold = 5;
+
+    @Value("${vault.election.lease-duration-ms:5000}")
+    private long leaseDurationMs = 5000L;
+
     private final java.util.Map<UUID, Integer> failureCounts = new ConcurrentHashMap<>();
+    private final java.util.Map<UUID, Integer> healthyCounts = new ConcurrentHashMap<>();
     private final Set<UUID> inFlightPeers = ConcurrentHashMap.newKeySet();
 
     // Offload blocking JDBC status updates off Reactor Netty I/O event-loop threads.
@@ -69,6 +76,7 @@ public class HeartbeatService {
 
     public void clearFailureCounts() {
         failureCounts.clear();
+        healthyCounts.clear();
         inFlightPeers.clear();
     }
 
@@ -92,9 +100,11 @@ public class HeartbeatService {
 
         if (currentTerm == null) {
             log.warn("Failed to renew lease in Postgres. Stepping down as leader.");
+            UUID selfId = nodeRegistryService.getSelfNodeId();
+            nodeState.markSteppedDown(selfId, nodeState.getCurrentTerm());
             try {
                 ElectionRepository.ElectionStateRow state = electionRepository.getElectionState();
-                if (state != null) {
+                if (state != null && !selfId.equals(state.leaderId)) {
                     nodeState.setLeaderId(state.leaderId, state.currentTerm);
                 } else {
                     nodeState.setLeaderId(null, nodeState.getCurrentTerm());
@@ -104,6 +114,7 @@ public class HeartbeatService {
             }
             return CompletableFuture.completedFuture(null);
         }
+        nodeState.setLeaderId(nodeRegistryService.getSelfNodeId(), currentTerm, leaseDurationMs);
 
         // 2. Broadcast heartbeat to all non-decommissioned nodes (including DOWN for recovery)
         final long heartbeatTerm = currentTerm;
@@ -130,13 +141,21 @@ public class HeartbeatService {
                                 runHeartbeatDbTask(peerId, done, () -> {
                                     failurePredictionEngine.recordLatency(peerId.toString(), latency);
                                     Integer previous = failureCounts.put(peerId, 0);
-                                    if ((previous != null && previous > 0)
-                                            || node.getStatus() != com.vault.common.model.NodeStatus.UP) {
+                                    int consecutiveHealthy = healthyCounts.merge(peerId, 1, Integer::sum);
+                                    com.vault.common.model.NodeStatus currentStatus = node.getStatus();
+                                    if (currentStatus == com.vault.common.model.NodeStatus.DEGRADED) {
+                                        if (consecutiveHealthy >= Math.max(1, healthyRecoveryThreshold)) {
+                                            nodeRegistryService.markNodeUp(peerId);
+                                            healthyCounts.put(peerId, 0);
+                                        }
+                                    } else if ((previous != null && previous > 0)
+                                            || currentStatus != com.vault.common.model.NodeStatus.UP) {
                                         nodeRegistryService.markNodeUp(peerId);
                                     }
                                 });
                             },
                             error -> runHeartbeatDbTask(peerId, done, () -> {
+                                healthyCounts.put(peerId, 0);
                                 int failures = failureCounts.merge(peerId, 1, Integer::sum);
                                 log.debug("Failed to send heartbeat to {}: {} (count: {})",
                                         node.getAddress(), error.getMessage(), failures);

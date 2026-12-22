@@ -108,6 +108,9 @@ public class S3MultipartService {
     @Autowired(required = false)
     private ObjectProvider<GarbageCollector> garbageCollectorProvider;
 
+    @Autowired(required = false)
+    private com.vault.node.repository.ObjectChunkReplicaRepository objectChunkReplicaRepository;
+
     @jakarta.persistence.PersistenceContext
     private jakarta.persistence.EntityManager entityManager;
 
@@ -230,6 +233,7 @@ public class S3MultipartService {
                 currentChunk = uploadSpooler.spoolNextChunk(
                         pushback, sharedBuffer, partTotalBytes, partSha256, "vault-mp-chunk-");
                 partTotalBytes += currentChunk.sizeBytes();
+                objectService.validateQuotaForKey(objectId, partTotalBytes);
 
                 int chunkIdx = allocateNextChunkIndex(uploadId, objectId);
                 metadataService.recordChunk(
@@ -394,19 +398,12 @@ public class S3MultipartService {
         String manifestSha256 = HexFormat.of().formatHex(wholeShaDigest.digest());
 
         long term = nodeState.getCurrentTerm();
-        objectService.validateQuotaForKey(objectId, assembledTotalSize);
-        metadataService.commitMultipartChunkedVersion(
-                objectId,
-                upload.getVersion(),
-                orderedChunkIndices,
-                assembledTotalSize,
-                manifestSha256,
-                uploadSpooler.getChunkSizeBytes(),
-                upload.getContentType(),
-                multipartEtag,
-                term);
+        final long finalTotalSize = assembledTotalSize;
+        objectService.validateQuotaForKey(objectId, finalTotalSize);
 
-        transactionTemplate.executeWithoutResult(status -> {
+        // Lock multipart_uploads, commit metadata, transition COMPLETED, and clear parts atomically.
+        // Snapshot unused retry chunk replicas before commit deletes object_chunks via ON DELETE CASCADE.
+        List<com.vault.node.model.ObjectChunkReplica> orphanedRetryReplicas = transactionTemplate.execute(status -> {
             MultipartUpload current = uploadRepository.findByUploadIdForUpdate(uploadId)
                     .orElseThrow(() -> new MultipartException(
                             HttpStatus.NOT_FOUND, "NoSuchUpload",
@@ -419,11 +416,42 @@ public class S3MultipartService {
                         HttpStatus.NOT_FOUND, "NoSuchUpload",
                         "The specified multipart upload does not exist or has already completed/aborted.");
             }
+
+            List<com.vault.node.model.ObjectChunkReplica> toDelete = new ArrayList<>();
+            if (objectChunkReplicaRepository != null) {
+                java.util.Set<Integer> selected = new java.util.HashSet<>(orderedChunkIndices);
+                for (com.vault.node.model.ObjectChunkReplica cr :
+                        objectChunkReplicaRepository.findByObjectIdAndVersion(objectId, current.getVersion())) {
+                    if (!selected.contains(cr.getChunkIndex())) {
+                        toDelete.add(cr);
+                    }
+                }
+            }
+
+            metadataService.commitMultipartChunkedVersion(
+                    objectId,
+                    current.getVersion(),
+                    orderedChunkIndices,
+                    finalTotalSize,
+                    manifestSha256,
+                    uploadSpooler.getChunkSizeBytes(),
+                    current.getContentType(),
+                    multipartEtag,
+                    term);
+
             current.setStatus("COMPLETED");
             current.setUpdatedAt(OffsetDateTime.now());
             uploadRepository.saveAndFlush(current);
             partRepository.deleteByUploadId(uploadId);
+            return toDelete;
         });
+
+        if (orphanedRetryReplicas != null && !orphanedRetryReplicas.isEmpty()) {
+            GarbageCollector gc = garbageCollectorProvider != null ? garbageCollectorProvider.getIfAvailable() : null;
+            if (gc != null) {
+                gc.purgeOrphanedChunkFiles(orphanedRetryReplicas);
+            }
+        }
         catalogService.ensureBucketNamespace(bucket);
         deleteDirectoryQuietly(resolveSafeUploadDir(uploadId));
 
@@ -456,26 +484,38 @@ public class S3MultipartService {
         OffsetDateTime cutoff = OffsetDateTime.now().minusHours(abortTtlHours);
         List<MultipartUpload> expired = uploadRepository.findByStatusAndUpdatedAtBefore("IN_PROGRESS", cutoff);
         int cleaned = 0;
-        for (MultipartUpload upload : expired) {
+        for (MultipartUpload candidate : expired) {
             try {
-                transactionTemplate.executeWithoutResult(status -> {
-                    upload.setStatus("ABORTED");
-                    upload.setUpdatedAt(OffsetDateTime.now());
-                    uploadRepository.saveAndFlush(upload);
-                    partRepository.deleteByUploadId(upload.getUploadId());
-                    if (upload.getVersion() != null) {
-                        metadataService.rollbackVersion(upload.getObjectId(), upload.getVersion());
+                Long abortedVersion = transactionTemplate.execute(status -> {
+                    MultipartUpload locked = uploadRepository.findByUploadIdForUpdate(candidate.getUploadId()).orElse(null);
+                    if (locked == null) {
+                        return null;
                     }
+                    if (entityManager != null && entityManager.contains(locked)) {
+                        entityManager.refresh(locked);
+                    }
+                    if (!"IN_PROGRESS".equals(locked.getStatus())) {
+                        return null;
+                    }
+                    locked.setStatus("ABORTED");
+                    locked.setUpdatedAt(OffsetDateTime.now());
+                    uploadRepository.saveAndFlush(locked);
+                    partRepository.deleteByUploadId(locked.getUploadId());
+                    if (locked.getVersion() != null) {
+                        metadataService.rollbackVersion(locked.getObjectId(), locked.getVersion());
+                    }
+                    return locked.getVersion();
                 });
-                if (upload.getVersion() != null) {
-                    purgeMultipartChunksQuietly(upload.getObjectId(), upload.getVersion());
+                if (abortedVersion == null) {
+                    continue;
                 }
-                deleteDirectoryQuietly(resolveSafeUploadDir(upload.getUploadId()));
+                purgeMultipartChunksQuietly(candidate.getObjectId(), abortedVersion);
+                deleteDirectoryQuietly(resolveSafeUploadDir(candidate.getUploadId()));
                 cleaned++;
                 log.info("GC: Aborted and cleaned expired multipart upload {} (v{}) for {}",
-                        upload.getUploadId(), upload.getVersion(), upload.getObjectId());
+                        candidate.getUploadId(), abortedVersion, candidate.getObjectId());
             } catch (Exception e) {
-                log.error("GC: Failed to clean expired multipart upload {}: {}", upload.getUploadId(), e.getMessage());
+                log.error("GC: Failed to clean expired multipart upload {}: {}", candidate.getUploadId(), e.getMessage());
             }
         }
         return cleaned;

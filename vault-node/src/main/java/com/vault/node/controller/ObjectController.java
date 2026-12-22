@@ -66,6 +66,17 @@ public class ObjectController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.vault.node.service.CredentialQuotaService credentialQuotaService;
 
+    private final ScheduledExecutorService idempotencyLeaseScheduler = Executors.newScheduledThreadPool(2, r -> {
+        Thread t = new Thread(r, "vault-idempotency-lease");
+        t.setDaemon(true);
+        return t;
+    });
+
+    @jakarta.annotation.PreDestroy
+    public void shutdownLeaseScheduler() {
+        idempotencyLeaseScheduler.shutdownNow();
+    }
+
     @org.springframework.beans.factory.annotation.Value("${vault.cluster.node-secret}")
     private String nodeSecret;
 
@@ -501,15 +512,10 @@ public class ObjectController {
         final Thread uploadThread = Thread.currentThread();
         final java.util.concurrent.atomic.AtomicBoolean leaseRefreshFailed =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
-        ScheduledExecutorService leaseRefresher = null;
+        java.util.concurrent.ScheduledFuture<?> leaseTask = null;
         if (idempotencyClaimed && claimedOwnerToken != null) {
             long intervalMs = Math.max(50L, idempotencyService.getLeaseMs() / 3);
-            leaseRefresher = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "vault-idempotency-lease");
-                t.setDaemon(true);
-                return t;
-            });
-            leaseRefresher.scheduleAtFixedRate(
+            leaseTask = idempotencyLeaseScheduler.scheduleAtFixedRate(
                     () -> {
                         try {
                             boolean refreshed = idempotencyService.refreshLease(claimedScopedKey, claimedOwnerToken);
@@ -546,8 +552,8 @@ public class ObjectController {
             }
             throw putEx;
         } finally {
-            if (leaseRefresher != null) {
-                leaseRefresher.shutdownNow();
+            if (leaseTask != null) {
+                leaseTask.cancel(true);
             }
             Thread.interrupted();
         }
@@ -629,7 +635,8 @@ public class ObjectController {
     public ResponseEntity<?> getOrInspectByPath(@PathVariable String objectPath, jakarta.servlet.http.HttpServletResponse servletResponse) {
         String key = normalizePathKey(objectPath);
         if ("inspect".equals(key)) {
-            return ResponseEntity.badRequest().body(Map.of("error", "Query parameter 'key' is required for /inspect"));
+            return com.vault.node.security.ErrorResponses.entity(
+                    HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "Query parameter 'key' is required for /inspect");
         }
         if (key.endsWith("/inspect") && key.length() > "/inspect".length()) {
             return inspectObject(key.substring(0, key.length() - "/inspect".length()));
@@ -759,6 +766,7 @@ public class ObjectController {
             } catch (LocalStorageService.CorruptReplicaException e) {
                 log.warn("Corruption detected BEFORE serving {} v{} c{}, falling back to peers and scheduling repair",
                         objectId, version, chunkIndex);
+                markLocalChunkCorruptQuietly(objectId, version, chunkIndex, selfId);
                 corruptionGenealogyTracker.recordCorruption(objectId, selfId, selfId);
                 readRepairService.repairChunk(objectId, version, chunkIndex, selfId);
             }
@@ -854,6 +862,7 @@ public class ObjectController {
             } catch (LocalStorageService.CorruptReplicaException e) {
                 log.warn("Corruption detected BEFORE serving {} v{}, falling back to peers and scheduling repair",
                         objectId, expectedVersion);
+                markLocalReplicaCorruptQuietly(objectId, expectedVersion, selfId);
                 corruptionGenealogyTracker.recordCorruption(objectId, selfId, selfId);
                 readRepairService.repair(objectId, expectedVersion, selfId);
             }
@@ -991,6 +1000,40 @@ public class ObjectController {
         }
     }
 
+    private void markLocalReplicaCorruptQuietly(String objectId, long version, UUID selfId) {
+        try {
+            replicaRepository.findById(new com.vault.node.model.ReplicaId(objectId, version, selfId))
+                    .ifPresent(r -> {
+                        if (r.getStatus() != com.vault.common.model.ReplicaStatus.CORRUPT) {
+                            r.setStatus(com.vault.common.model.ReplicaStatus.CORRUPT);
+                            replicaRepository.save(r);
+                        }
+                    });
+        } catch (Exception ex) {
+            log.warn("Failed marking corrupt replica row for {} v{} on {}: {}",
+                    objectId, version, selfId, ex.getMessage());
+        }
+    }
+
+    private void markLocalChunkCorruptQuietly(String objectId, long version, int chunkIndex, UUID selfId) {
+        try {
+            if (objectChunkReplicaRepository != null) {
+                objectChunkReplicaRepository
+                        .findById(new com.vault.node.model.ObjectChunkReplicaId(objectId, version, chunkIndex, selfId))
+                        .ifPresent(cr -> {
+                            if (cr.getStatus() != com.vault.common.model.ReplicaStatus.CORRUPT) {
+                                cr.setStatus(com.vault.common.model.ReplicaStatus.CORRUPT);
+                                objectChunkReplicaRepository.save(cr);
+                            }
+                        });
+            }
+            markLocalReplicaCorruptQuietly(objectId, version, selfId);
+        } catch (Exception ex) {
+            log.warn("Failed marking corrupt chunk replica row for {} v{} c{} on {}: {}",
+                    objectId, version, chunkIndex, selfId, ex.getMessage());
+        }
+    }
+
     public ResponseEntity<?> inspectObject(String objectId) {
         try {
             objectIdValidator.validateOrThrow(objectId);
@@ -1000,23 +1043,68 @@ public class ObjectController {
                         HttpStatus.NOT_FOUND, "NOT_FOUND", "Object not found or tombstoned");
             }
 
-            var replicas = replicaRepository.findByObjectIdAndVersion(objectId, meta.getVersion());
             int expected = switch (meta.getDurabilityTier()) {
                 case CRITICAL -> 5;
                 case STANDARD -> 3;
                 case TEMPORARY -> 1;
             };
 
-            long healthyReplicas = replicas.stream()
-                    .filter(r -> r.getStatus() == com.vault.common.model.ReplicaStatus.HEALTHY)
-                    .count();
+            var wholeReplicas = replicaRepository.findByObjectIdAndVersion(objectId, meta.getVersion());
+            boolean chunked = meta.getChunkCount() != null && meta.getChunkCount() > 1;
+            int chunkCount = chunked ? meta.getChunkCount() : 1;
 
-            var locations = replicas.stream().map(r -> Map.of(
-                "nodeId", r.getNodeId().toString(),
-                "checksum", r.getChecksumSha256(),
-                "status", r.getStatus().name(),
-                "verified", r.getStatus() == com.vault.common.model.ReplicaStatus.HEALTHY
-            )).toList();
+            List<Map<String, Object>> locations;
+            int actualReplicas;
+            long healthyReplicas;
+            if (chunked && objectChunkReplicaRepository != null) {
+                var chunkReplicas = objectChunkReplicaRepository.findByObjectIdAndVersion(objectId, meta.getVersion());
+                Map<UUID, Long> healthyByNode = new LinkedHashMap<>();
+                Map<UUID, Long> anyByNode = new LinkedHashMap<>();
+                for (var cr : chunkReplicas) {
+                    anyByNode.merge(cr.getNodeId(), 1L, Long::sum);
+                    if (cr.getStatus() == com.vault.common.model.ReplicaStatus.HEALTHY) {
+                        healthyByNode.merge(cr.getNodeId(), 1L, Long::sum);
+                    }
+                }
+                locations = new java.util.ArrayList<>();
+                long fullHealthyCount = 0L;
+                for (Map.Entry<UUID, Long> entry : anyByNode.entrySet()) {
+                    UUID nodeId = entry.getKey();
+                    long healthyChunks = healthyByNode.getOrDefault(nodeId, 0L);
+                    boolean fullHealthy = healthyChunks >= chunkCount;
+                    if (fullHealthy) {
+                        fullHealthyCount++;
+                    }
+                    String addr = nodeRegistryService.findNode(nodeId).map(Node::getAddress).orElse("");
+                    locations.add(Map.of(
+                            "nodeId", nodeId.toString(),
+                            "address", addr,
+                            "checksum", meta.getChecksumSha256(),
+                            "status", fullHealthy ? com.vault.common.model.ReplicaStatus.HEALTHY.name()
+                                    : com.vault.common.model.ReplicaStatus.CORRUPT.name(),
+                            "healthyChunks", healthyChunks,
+                            "expectedChunks", chunkCount,
+                            "verified", fullHealthy
+                    ));
+                }
+                actualReplicas = anyByNode.size();
+                healthyReplicas = fullHealthyCount;
+            } else {
+                actualReplicas = wholeReplicas.size();
+                healthyReplicas = wholeReplicas.stream()
+                        .filter(r -> r.getStatus() == com.vault.common.model.ReplicaStatus.HEALTHY)
+                        .count();
+                locations = wholeReplicas.stream().map(r -> {
+                    String addr = nodeRegistryService.findNode(r.getNodeId()).map(Node::getAddress).orElse("");
+                    return Map.<String, Object>of(
+                            "nodeId", r.getNodeId().toString(),
+                            "address", addr,
+                            "checksum", r.getChecksumSha256(),
+                            "status", r.getStatus().name(),
+                            "verified", r.getStatus() == com.vault.common.model.ReplicaStatus.HEALTHY
+                    );
+                }).toList();
+            }
 
             return ResponseEntity.ok(Map.ofEntries(
                 Map.entry("objectId", meta.getObjectId()),
@@ -1024,8 +1112,10 @@ public class ObjectController {
                 Map.entry("sizeBytes", meta.getSizeBytes()),
                 Map.entry("checksumSha256", meta.getChecksumSha256()),
                 Map.entry("durabilityTier", meta.getDurabilityTier().name()),
+                Map.entry("chunked", chunked),
+                Map.entry("chunkCount", chunkCount),
                 Map.entry("expectedReplicas", expected),
-                Map.entry("actualReplicas", replicas.size()),
+                Map.entry("actualReplicas", actualReplicas),
                 Map.entry("healthyReplicas", healthyReplicas),
                 Map.entry("degradedPlacement", healthyReplicas < expected),
                 Map.entry("replicaLocations", locations),
@@ -1042,7 +1132,7 @@ public class ObjectController {
         } catch (Exception e) {
             log.error("Failed to inspect object {}", objectId, e);
             return com.vault.node.security.ErrorResponses.entity(
-                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", e.getMessage());
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to inspect object");
         }
     }
 

@@ -19,11 +19,16 @@ public interface ObjectMetaRepository extends JpaRepository<ObjectMeta, ObjectMe
     Optional<ObjectMeta> findFirstByObjectIdAndStatusInOrderByVersionDesc(String objectId, java.util.Collection<ObjectStatus> statuses);
     
     Optional<ObjectMeta> findFirstByObjectIdOrderByVersionDesc(String objectId);
-    @org.springframework.data.jpa.repository.Query("SELECT m FROM ObjectMeta m WHERE m.version = (SELECT MAX(m2.version) FROM ObjectMeta m2 WHERE m2.objectId = m.objectId) AND m.status = :status")
+    @org.springframework.data.jpa.repository.Query("SELECT m FROM ObjectMeta m WHERE m.version = (SELECT MAX(m2.version) FROM ObjectMeta m2 WHERE m2.objectId = m.objectId AND m2.status IN (com.vault.common.model.ObjectStatus.ACTIVE, com.vault.common.model.ObjectStatus.TOMBSTONED)) AND m.status = :status")
     java.util.List<ObjectMeta> findByStatusOnlyLatest(@org.springframework.data.repository.query.Param("status") ObjectStatus status);
     
-    @org.springframework.data.jpa.repository.Query("SELECT m FROM ObjectMeta m WHERE m.objectId LIKE CONCAT(:prefix, '%') ESCAPE '\\' AND m.version = (SELECT MAX(m2.version) FROM ObjectMeta m2 WHERE m2.objectId = m.objectId) AND m.status = :status")
+    @org.springframework.data.jpa.repository.Query("SELECT m FROM ObjectMeta m WHERE m.objectId LIKE CONCAT(:prefix, '%') ESCAPE '\\' AND m.version = (SELECT MAX(m2.version) FROM ObjectMeta m2 WHERE m2.objectId = m.objectId AND m2.status IN (com.vault.common.model.ObjectStatus.ACTIVE, com.vault.common.model.ObjectStatus.TOMBSTONED)) AND m.status = :status")
     org.springframework.data.domain.Page<ObjectMeta> findByObjectIdStartingWithAndStatusOnlyLatest(@org.springframework.data.repository.query.Param("prefix") String prefix, @org.springframework.data.repository.query.Param("status") ObjectStatus status, org.springframework.data.domain.Pageable pageable);
+
+    @org.springframework.data.jpa.repository.Query("SELECT m FROM ObjectMeta m WHERE m.status = :pending AND m.createdAt < :pendingThreshold")
+    java.util.List<ObjectMeta> findExpiredPendingVersions(
+            @org.springframework.data.repository.query.Param("pending") ObjectStatus pending,
+            @org.springframework.data.repository.query.Param("pendingThreshold") java.time.OffsetDateTime pendingThreshold);
 
     @org.springframework.data.jpa.repository.Query("SELECT m FROM ObjectMeta m WHERE (m.status = :tombstoned AND m.createdAt < :tombstoneThreshold) OR (m.status = :failed AND m.createdAt < :failedThreshold)")
     java.util.List<ObjectMeta> findGcCandidates(

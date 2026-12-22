@@ -161,55 +161,57 @@ public class ReadRepairService {
         log.info("Starting background read-repair for {} on node {}", label, brokenNodeId);
         vaultMetrics.incrementRepairs();
 
-        UUID healthySourceNodeId = null;
-        String expectedChecksum = null;
+        List<java.util.Map.Entry<UUID, String>> healthyCandidates = new java.util.ArrayList<>();
         if (chunkIndex != null && objectChunkReplicaRepository != null) {
-            ObjectChunkReplica healthyChunk = objectChunkReplicaRepository
-                    .findByObjectIdAndVersionAndChunkIndex(objectId, expectedVersion, chunkIndex)
-                    .stream()
-                    .filter(r -> r.getStatus() == ReplicaStatus.HEALTHY && !r.getNodeId().equals(brokenNodeId))
-                    .findFirst()
-                    .orElse(null);
-            if (healthyChunk != null) {
-                healthySourceNodeId = healthyChunk.getNodeId();
-                expectedChecksum = healthyChunk.getChecksumSha256();
+            for (ObjectChunkReplica cr : objectChunkReplicaRepository
+                    .findByObjectIdAndVersionAndChunkIndex(objectId, expectedVersion, chunkIndex)) {
+                if (cr.getStatus() == ReplicaStatus.HEALTHY && !cr.getNodeId().equals(brokenNodeId)) {
+                    healthyCandidates.add(java.util.Map.entry(cr.getNodeId(), cr.getChecksumSha256()));
+                }
             }
         } else {
-            List<Replica> replicas = replicaRepository.findByObjectIdAndVersion(objectId, expectedVersion);
-            Replica healthyReplica = replicas.stream()
-                    .filter(r -> r.getStatus() == ReplicaStatus.HEALTHY && !r.getNodeId().equals(brokenNodeId))
-                    .findFirst()
-                    .orElse(null);
-            if (healthyReplica != null) {
-                healthySourceNodeId = healthyReplica.getNodeId();
-                expectedChecksum = healthyReplica.getChecksumSha256();
+            for (Replica r : replicaRepository.findByObjectIdAndVersion(objectId, expectedVersion)) {
+                if (r.getStatus() == ReplicaStatus.HEALTHY && !r.getNodeId().equals(brokenNodeId)) {
+                    healthyCandidates.add(java.util.Map.entry(r.getNodeId(), r.getChecksumSha256()));
+                }
             }
         }
 
-        if (healthySourceNodeId == null || expectedChecksum == null) {
+        if (healthyCandidates.isEmpty()) {
             log.error("Read repair failed for {}: no healthy replicas found!", label);
             return;
         }
 
-        Node sourceNode = nodeRepository.findById(healthySourceNodeId).orElse(null);
-        if (sourceNode == null) {
-            log.error("Read repair failed for {}: source node {} not found in DB", label, healthySourceNodeId);
+        Path stagedFile = null;
+        Node sourceNode = null;
+        String expectedChecksum = null;
+        for (java.util.Map.Entry<UUID, String> candidate : healthyCandidates) {
+            Node candidateNode = nodeRepository.findById(candidate.getKey()).orElse(null);
+            if (candidateNode == null) {
+                log.warn("Read repair skipping source node {} for {}: missing from DB", candidate.getKey(), label);
+                continue;
+            }
+            PeerObjectClient.FetchResult fetch = chunkIndex == null
+                    ? peerObjectClient.fetchVerifiedToTempFile(
+                            candidateNode, objectId, expectedVersion, candidate.getValue(), -1L)
+                    : peerObjectClient.fetchVerifiedChunkToTempFile(
+                            candidateNode, objectId, expectedVersion, chunkIndex, candidate.getValue(), -1L);
+            if (fetch.status() == PeerObjectClient.FetchStatus.VERIFIED && fetch.tempFile() != null) {
+                stagedFile = fetch.tempFile();
+                sourceNode = candidateNode;
+                expectedChecksum = candidate.getValue();
+                break;
+            }
+            log.warn("Read repair candidate {} failed verification for {} ({}); trying next healthy replica",
+                    candidateNode.getAddress(), label, fetch.status());
+        }
+        if (stagedFile == null || sourceNode == null || expectedChecksum == null) {
+            log.error("Read repair aborted for {}: all {} healthy source candidates failed verification",
+                    label, healthyCandidates.size());
             return;
         }
 
-        Path stagedFile = null;
         try {
-            PeerObjectClient.FetchResult fetch = chunkIndex == null
-                    ? peerObjectClient.fetchVerifiedToTempFile(
-                            sourceNode, objectId, expectedVersion, expectedChecksum, -1L)
-                    : peerObjectClient.fetchVerifiedChunkToTempFile(
-                            sourceNode, objectId, expectedVersion, chunkIndex, expectedChecksum, -1L);
-            if (fetch.status() != PeerObjectClient.FetchStatus.VERIFIED || fetch.tempFile() == null) {
-                log.error("Read repair aborted for {}: source {} failed verification ({})",
-                        label, sourceNode.getAddress(), fetch.status());
-                return;
-            }
-            stagedFile = fetch.tempFile();
 
             if (brokenNodeId.equals(nodeRegistryService.getSelfNodeId())) {
                 try (InputStream stagedStream = Files.newInputStream(stagedFile)) {

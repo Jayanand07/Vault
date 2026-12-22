@@ -29,8 +29,10 @@ public class NodeRegistryService {
     @Value("${vault.node.address}")
     private String selfAddress;
 
+    private record RingNodeSnapshot(UUID nodeId, String address, NodeStatus status) {}
+
     private UUID selfNodeId;
-    private volatile List<Node> lastKnownRingNodes = null;
+    private volatile List<RingNodeSnapshot> lastKnownRingSnapshot = null;
 
     @PostConstruct
     @Transactional
@@ -72,9 +74,13 @@ public class NodeRegistryService {
     }
 
     private void rebuildRing(List<Node> activeNodes) {
-        if (lastKnownRingNodes == null || !activeNodes.equals(lastKnownRingNodes)) {
+        List<RingNodeSnapshot> snapshot = activeNodes.stream()
+                .map(n -> new RingNodeSnapshot(n.getNodeId(), n.getAddress(), n.getStatus()))
+                .sorted(java.util.Comparator.comparing(RingNodeSnapshot::nodeId))
+                .toList();
+        if (lastKnownRingSnapshot == null || !snapshot.equals(lastKnownRingSnapshot)) {
             ring.rebuild(activeNodes);
-            lastKnownRingNodes = activeNodes;
+            lastKnownRingSnapshot = snapshot;
             log.info("Ring rebuilt with {} nodes", activeNodes.size());
         }
     }

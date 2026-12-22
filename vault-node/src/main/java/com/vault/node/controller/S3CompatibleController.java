@@ -518,7 +518,10 @@ public class S3CompatibleController {
                         request, HttpStatus.NOT_FOUND, "NoSuchKey", "Copy source does not exist");
             }
 
-            tempFile = Files.createTempFile("vault-s3-copy-", ".tmp");
+            long sourceSize = resolved.meta().getSizeBytes() != null ? resolved.meta().getSizeBytes() : 0L;
+            com.vault.node.service.UploadSpooler spooler = s3PayloadDecoder.getUploadSpooler();
+            spooler.validateDiskHeadroom(sourceSize);
+            tempFile = spooler.createTempFile("vault-s3-copy-", ".tmp");
             MessageDigest md5 = MessageDigest.getInstance("MD5");
             byte[] buf = new byte[COPY_BUFFER_SIZE];
             try (InputStream in = resolved.stream();

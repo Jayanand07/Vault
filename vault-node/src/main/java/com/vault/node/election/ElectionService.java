@@ -28,6 +28,9 @@ public class ElectionService {
     @Value("${vault.election.election-timeout-max-ms:12000}")
     private int electionTimeoutMaxMs = 12000;
 
+    @Value("${vault.election.lease-duration-ms:5000}")
+    private long leaseDurationMs = 5000L;
+
     private final AtomicLong lastHeartbeatNanos = new AtomicLong(System.nanoTime());
     private volatile int currentElectionTimeoutMs = generateTimeout();
 
@@ -42,8 +45,12 @@ public class ElectionService {
     }
 
     public void recordHeartbeat(long term, java.util.UUID leaderId) {
+        if (nodeState.wasSteppedDown(leaderId, term)) {
+            log.debug("Ignoring stale heartbeat for stepped-down leader {} term {}", leaderId, term);
+            return;
+        }
         if (term >= nodeState.getCurrentTerm()) {
-            nodeState.setLeaderId(leaderId, term);
+            nodeState.setLeaderId(leaderId, term, leaseDurationMs);
             lastHeartbeatNanos.set(System.nanoTime());
             currentElectionTimeoutMs = generateTimeout(); // reset and randomize
         }
@@ -79,7 +86,7 @@ public class ElectionService {
 
             if (newTerm != null) {
                 // We won the election!
-                nodeState.setLeaderId(nodeRegistryService.getSelfNodeId(), newTerm);
+                nodeState.setLeaderId(nodeRegistryService.getSelfNodeId(), newTerm, leaseDurationMs);
                 log.info("Successfully claimed leadership for term {}!", newTerm);
             } else {
                 // Someone else claimed it, or Postgres is down. Reset timer and wait.

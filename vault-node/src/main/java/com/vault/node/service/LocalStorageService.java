@@ -55,8 +55,8 @@ public class LocalStorageService {
     }
 
     public void cleanTmpDir() {
-        try {
-            Files.list(tmpDir).forEach(path -> {
+        try (java.util.stream.Stream<Path> entries = Files.list(tmpDir)) {
+            entries.forEach(path -> {
                 try {
                     Files.deleteIfExists(path);
                 } catch (IOException e) {
@@ -481,8 +481,10 @@ public class LocalStorageService {
             Path marker = tombstonesDir.resolve(ObjectKey.tombstoneFileName(objectId, version));
             Files.writeString(marker, "TOMBSTONE");
             log.info("Wrote tombstone marker for {} (v{})", objectId, version);
-        } catch (Exception e) {
+        } catch (IOException e) {
             log.error("Failed to write tombstone marker for {} v{}", objectId, version, e);
+            throw new java.io.UncheckedIOException(
+                    "Failed to write tombstone marker for " + objectId + " v" + version, e);
         }
     }
 

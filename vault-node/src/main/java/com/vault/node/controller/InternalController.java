@@ -272,7 +272,12 @@ public class InternalController {
 
         Path tempFile = null;
         try {
+            Path tmpRoot = (dataDirStr != null && !dataDirStr.isBlank())
+                    ? java.nio.file.Paths.get(dataDirStr, "tmp")
+                    : java.nio.file.Paths.get(System.getProperty("java.io.tmpdir"));
+            Files.createDirectories(tmpRoot);
             tempFile = Files.createTempFile(
+                    tmpRoot,
                     repairPushMode ? "vault-internal-repair-" : "vault-internal-replicate-", ".tmp");
             java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
             long totalBytes = 0L;
@@ -549,6 +554,21 @@ public class InternalController {
         // Fencing: Reject writes from old leaders
         if (term < nodeState.getCurrentTerm()) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body("Stale term");
+        }
+
+        // Validate authoritative PENDING ObjectMeta and matching term before writing any tombstone marker/row
+        ObjectMeta meta = objectMetaRepository.findById(new ObjectMetaId(objectId, version)).orElse(null);
+        if (meta == null) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("No objects metadata row for " + objectId + " v" + version);
+        }
+        if (meta.getStatus() != ObjectStatus.PENDING) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Object version " + objectId + " v" + version + " is not PENDING (" + meta.getStatus() + ")");
+        }
+        if (meta.getTerm() == null || meta.getTerm() != term) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Tombstone term " + term + " does not match PENDING metadata term " + meta.getTerm());
         }
 
         try {

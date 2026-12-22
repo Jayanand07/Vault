@@ -39,6 +39,7 @@ public class UploadSpooler {
     private final long minFreeDiskBytes;
     private final long maxPerKeyBytes;
     private final Path diskCheckDir;
+    private final Path tmpDir;
 
     public UploadSpooler(long maxObjectSizeBytes) {
         this(maxObjectSizeBytes, DEFAULT_CHUNK_SIZE_BYTES, 0L, 0L, "");
@@ -59,10 +60,22 @@ public class UploadSpooler {
         this.chunkSizeBytes = chunkSizeBytes > 0 ? chunkSizeBytes : DEFAULT_CHUNK_SIZE_BYTES;
         this.minFreeDiskBytes = Math.max(0L, minFreeDiskBytes);
         this.maxPerKeyBytes = Math.max(0L, maxPerKeyBytes);
-        Path dir = (dataDir != null && !dataDir.isBlank())
+        boolean hasDataDir = dataDir != null && !dataDir.isBlank();
+        this.diskCheckDir = hasDataDir
                 ? Path.of(dataDir)
                 : Path.of(System.getProperty("java.io.tmpdir"));
-        this.diskCheckDir = dir;
+        this.tmpDir = hasDataDir
+                ? Path.of(dataDir, "tmp")
+                : Path.of(System.getProperty("java.io.tmpdir"));
+    }
+
+    /**
+     * Creates a temp spool file inside {@code <vault.node.data-dir>/tmp} (or {@code java.io.tmpdir}
+     * if no data dir is configured) so spooling stays covered by disk headroom checks and startup cleanup.
+     */
+    public Path createTempFile(String prefix, String suffix) throws IOException {
+        Files.createDirectories(tmpDir);
+        return Files.createTempFile(tmpDir, prefix, suffix);
     }
 
     public long getMaxObjectSizeBytes() {
@@ -145,7 +158,7 @@ public class UploadSpooler {
      * Spools a raw {@link InputStream} up to {@link #maxObjectSizeBytes} bytes, cleaning up on failure.
      */
     public Path spoolStreamBounded(InputStream input, String tempPrefix) throws IOException {
-        Path tempFile = Files.createTempFile(tempPrefix, ".tmp");
+        Path tempFile = createTempFile(tempPrefix, ".tmp");
         try {
             long total = 0L;
             byte[] buffer = new byte[STREAM_BUFFER_BYTES];
@@ -187,7 +200,7 @@ public class UploadSpooler {
             MessageDigest wholeDigest,
             String tempPrefix) throws IOException {
         validateDiskHeadroom(0L);
-        Path chunkFile = Files.createTempFile(tempPrefix, ".chunk.tmp");
+        Path chunkFile = createTempFile(tempPrefix, ".chunk.tmp");
         try {
             MessageDigest chunkDigest = MessageDigest.getInstance("SHA-256");
             long chunkBytes = 0L;
