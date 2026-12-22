@@ -66,29 +66,38 @@ Slash-containing object keys (e.g., `reports/q3-summary.pdf`) are supported both
   "sizeBytes": 204800,
   "checksumSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "durabilityTier": "STANDARD",
+  "chunked": false,
+  "chunkCount": 1,
   "expectedReplicas": 3,
   "actualReplicas": 3,
+  "healthyReplicas": 3,
+  "degradedPlacement": false,
+  "storagePath": "objects/...",
   "status": "ACTIVE",
+  "createdAt": "2026-12-22T10:00:00Z",
   "replicaLocations": [
-    { "nodeId": "11111111-1111-1111-1111-111111111111", "address": "vault-node-1:8080", "verified": true },
-    { "nodeId": "22222222-2222-2222-2222-222222222222", "address": "vault-node-2:8080", "verified": true },
-    { "nodeId": "33333333-3333-3333-3333-333333333333", "address": "vault-node-3:8080", "verified": true }
+    { "nodeId": "11111111-1111-1111-1111-111111111111", "address": "vault-node-1:8080", "checksum": "...", "status": "HEALTHY", "verified": true }
   ]
 }
 ```
 
 #### 4. List Objects
-*   **Method**: `GET /api/v1/objects?prefix={prefix}&limit={limit}`
+*   **Method**: `GET /api/v1/objects?prefix={prefix}&limit={limit}&page={page}`
 *   **Headers**: `X-API-Key`
+*   **Response**: `{ "objects": [{ "objectId", "version", "size", "checksum", "tier", "chunked", "chunkCount", "contentType", "createdAt" }], "total", "page", "totalPages" }`
 
 #### 5. Delete Object
 *   **Method**: `DELETE /api/v1/objects?key={objectId}` or `DELETE /api/v1/objects/{objectId...}`
 *   **Headers**: `X-API-Key`
 *   **Response**: `204 No Content`
 
----
+### A2. Admin API Keys (`/api/v1/admin/keys`)
+*   `POST /api/v1/admin/keys` (`admin` scope): `{ "name", "scopes": ["read","write","admin"] }` → `201 Created` (raw `key` shown once).
+*   `GET /api/v1/admin/keys` (`admin` scope): lists key metadata (`id`, `name`, `scopes`, `createdAt`, `revokedAt`, `lastUsedAt`).
+*   `DELETE /api/v1/admin/keys/{id}` (`admin` scope): revokes key immediately (`204 No Content`).
 
 ### B. Cluster Coordination API
+*   `GET /api/v1/cluster/leader` (`read` scope): returns `{ "leaderId", "leaderAddress" }` or `503`.
 
 #### 1. Cluster Status & Topology
 *   **Method**: `GET /api/v1/cluster/status`

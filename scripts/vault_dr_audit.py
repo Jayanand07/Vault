@@ -53,19 +53,31 @@ def scan_local_storage(data_dir):
 
 def fetch_cluster_metadata(endpoint, key):
     print(f"[*] Querying cluster metadata from {endpoint}...")
-    url = f"{endpoint.rstrip('/')}/api/v1/objects?limit=1000"
     headers = {"X-API-Key": key}
+    all_objects = []
+    page = 0
+    limit = 1000
 
     try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            objects = data if isinstance(data, list) else data.get("objects", [])
-            print(f"    Retrieved {len(objects)} active object records from metadata store.")
-            return objects
+        while True:
+            url = f"{endpoint.rstrip('/')}/api/v1/objects?limit={limit}&page={page}"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, list):
+                    all_objects.extend(data)
+                    break
+                objects = data.get("objects", [])
+                all_objects.extend(objects)
+                total_pages = data.get("totalPages", 1)
+                page += 1
+                if page >= total_pages or not objects:
+                    break
+        print(f"    Retrieved {len(all_objects)} active object records from metadata store.")
+        return all_objects, True
     except Exception as e:
         print(f"[!] Could not query cluster metadata: {e}")
-        return []
+        return [], False
 
 
 def run_audit(args):
@@ -74,7 +86,9 @@ def run_audit(args):
     print("=" * 65)
 
     disk_files = scan_local_storage(args.data_dir)
-    cluster_objs = fetch_cluster_metadata(args.endpoint, args.key)
+    cluster_objs, metadata_ok = fetch_cluster_metadata(args.endpoint, args.key)
+    if not metadata_ok:
+        sys.exit(1)
 
     matched = 0
     corrupted = 0
@@ -88,14 +102,19 @@ def run_audit(args):
         for obj in cluster_objs if obj.get("objectId")
     }
 
-    # Check disk files against DB (<sha256(objectId)>.v<version>.dat)
+    # Check disk files against DB (<sha256(objectId)>.v<version>.dat or .v<version>.c<idx>.dat)
+    chunk_files = 0
     for fname, dinfo in disk_files.items():
         parts = fname.rsplit(".v", 1)
         key_hash = parts[0] if len(parts) > 1 else fname
+        is_chunk_file = len(parts) > 1 and ".c" in parts[1]
 
         if key_hash in db_map:
             db_obj = db_map[key_hash]
             obj_id = db_obj.get("objectId", key_hash)
+            if is_chunk_file or db_obj.get("chunked"):
+                chunk_files += 1
+                continue
             expected_hash = db_obj.get("checksum")
             if expected_hash and expected_hash.lower() != dinfo["sha256"].lower():
                 print(f"  [CORRUPTED DISK REPLICA] {obj_id}")
@@ -113,6 +132,7 @@ def run_audit(args):
     print("-" * 65)
     print(" AUDIT SUMMARY:")
     print(f"  Healthy & Verified Replicas : {matched}")
+    print(f"  Chunk Files (key matched)   : {chunk_files} (per-chunk digest not in /api/v1/objects)")
     print(f"  Corrupted Replicas          : {corrupted}")
     print(f"  Orphan Disconnected Files   : {orphans}")
     print("-" * 65)
@@ -122,6 +142,7 @@ def run_audit(args):
     else:
         print("\n[ACTION REQUIRED] Trigger read-repair / BackgroundScrubber or RebalanceService reconciliation.")
     print("=" * 65 + "\n")
+    sys.exit(0 if (corrupted == 0 and orphans == 0) else 1)
 
 
 def main():

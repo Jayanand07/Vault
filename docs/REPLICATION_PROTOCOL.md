@@ -10,15 +10,16 @@ Vault provides configurable durability on a per-object or per-bucket basis via t
 
 | Tier | Total Replicas ($N$) | Write Quorum ($W$) | Read Quorum ($R$) | Consistency Guarantee | Target Use Case |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| **`CRITICAL`** | 5 | 3 | 2 | **Strict Quorum ($R + W > N$)** | Financial documents, legal contracts, authentication keys |
-| **`STANDARD`** | 3 | 2 | 1 | **High Durability ($R + W = N$)** | General application files, images, PDFs, user uploads |
+| **`CRITICAL`** | 5 | 3 | 2 *(3 when `STRONG`)* | **Write quorum $W=3$; `R = floor(N/2) + 1 = 3` on `STRONG` reads** (`W + R = 6 > 5`) | Financial documents, legal contracts, authentication keys |
+| **`STANDARD`** | 3 | 2 | 1 *(2 when `STRONG`)* | **Write quorum $W=2$; `R = 2` on `STRONG` reads** (`W + R = 4 > 3`) | General application files, images, PDFs, user uploads |
 | **`TEMPORARY`**| 1 | 1 | 1 | **Eventual / Single Node** | Ephemeral caches, transcode intermediate files, logs |
 
 ### Quorum Math & Early-Quorum Completion
 *   **Write Success Condition**: An upload or tombstone returns success **immediately** once:
     $$\text{Acks} \ge W$$
     without blocking for straggler/hung peers beyond the quorum threshold (`ReplicationService.awaitQuorum`). Conversely, if fewer than $W$ eligible non-degraded target nodes exist on the ring (or remaining uncompleted peers cannot mathematically reach $W$), the request fails fast with `507 Insufficient Quorum`.
-*   **Topology Sizing Note**: `CRITICAL` ($N=5, W=3$) avoids `DEGRADED` nodes and requires at least 5 eligible nodes for full $N=5$ placement. On a 3-node Compose cluster, `CRITICAL` succeeds only when all 3 nodes are non-degraded (`degradedPlacement: true`, `actualReplicas: 3 < expectedReplicas: 5`). `/api/v1/objects/inspect` reports true `HEALTHY` verification flags per replica rather than synthetic `true`.
+*   **Read Quorum Note**: On reads where `AdaptiveConsistencyEngine` selects `STRONG`, `ObjectController` enforces `R = floor(N / 2) + 1` (i.e., `R=3` for `CRITICAL` and `R=2` for `STANDARD`), satisfying `W + R > N`. On `EVENTUAL` reads, `R` falls back to the tier baseline (`1`–`2`).
+*   **Topology Sizing Note**: `CRITICAL` ($N=5, W=3$) avoids `DEGRADED` nodes and requires at least 5 eligible nodes for full $N=5$ placement. On a 3-node Compose cluster, `CRITICAL` succeeds only when all 3 nodes are non-degraded (`degradedPlacement: true`, `actualReplicas: 3 < expectedReplicas: 5`). `/api/v1/objects/inspect` reports true `HEALTHY` verification flags per replica (including chunked objects and node addresses).
 *   **Read Repair Trigger**: If a read finds a corrupt local replica (pre-read `FileChannel` SHA-256 mismatch), the node blocks corrupt bytes before HTTP `200`, falls back to verified peer streaming, and schedules deduplicated, bounded (`vault.repair.max-concurrent-repairs`) background read repair.
 
 ---

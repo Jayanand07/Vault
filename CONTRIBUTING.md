@@ -50,6 +50,9 @@ python3 scripts/soak_compose.py --duration-seconds 1800 --kill-interval-seconds 
 
 # End-to-end S3 compatibility (unmodified boto3 + aws-cli against 3-node Compose)
 python3 scripts/verify_s3_compat.py
+
+# 1 GiB multi-chunk streaming, bounded heap, Range, and bit-rot repair
+python3 scripts/verify_chunking_compose.py
 ```
 
 ## Security & Secrets Hygiene in Tests
@@ -62,7 +65,7 @@ python3 scripts/verify_s3_compat.py
 
 Every PR against `main` must pass:
 
-1. **`Vault CI` (`build-and-test`)**: Unit/MVC/mandatory PG15 suites, fail-closed `smoke_compose.sh` secret check, 3-node Compose smoke, leader-kill chaos, 5-minute random-node soak, and `verify_s3_compat.py` (`boto3` + `aws-cli`).
+1. **`Vault CI` (`build-and-test`)**: Unit/MVC/mandatory PG15 suites, fail-closed `smoke_compose.sh` secret check, 3-node Compose smoke, leader-kill chaos, 5-minute random-node soak, `verify_s3_compat.py` (`boto3` + `aws-cli`), and `verify_chunking_compose.py` (1 GiB streaming + heap bound).
 2. **`GitGuardian Security Checks`**: Zero uncovered secrets across all PR commits.
 
 Update affected docs (`docs/API_REFERENCE.md`, `docs/REPLICATION_PROTOCOL.md`, `docs/FAILURE_RECOVERY.md`, `docs/PROJECT_STATUS.md`, `README.md`) **only after CI is green**, then verify the final commit passes CI before requesting merge.
