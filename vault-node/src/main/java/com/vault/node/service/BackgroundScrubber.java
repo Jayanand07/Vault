@@ -81,18 +81,8 @@ public class BackgroundScrubber {
         log.info("Starting background scrub. Found {} files.", files.size());
 
         UUID selfId = nodeRegistryService.getSelfNodeId();
-        List<Replica> myReplicas = replicaRepository.findByNodeId(selfId);
-        java.util.Map<String, Replica> replicaLookup = new java.util.HashMap<>();
-        for (Replica r : myReplicas) {
-            replicaLookup.put(ObjectKey.storageFileName(r.getObjectId(), r.getVersion()), r);
-        }
-
-        java.util.Map<String, ObjectChunkReplica> chunkLookup = new java.util.HashMap<>();
-        if (objectChunkReplicaRepository != null) {
-            for (ObjectChunkReplica cr : objectChunkReplicaRepository.findByNodeId(selfId)) {
-                chunkLookup.put(ObjectKey.chunkFileName(cr.getObjectId(), cr.getVersion(), cr.getChunkIndex()), cr);
-            }
-        }
+        java.util.Map<String, Replica> replicaLookup = loadReplicaLookup(selfId);
+        java.util.Map<String, ObjectChunkReplica> chunkLookup = loadChunkReplicaLookup(selfId);
 
         int checked = 0;
         int corrupt = 0;
@@ -127,9 +117,17 @@ public class BackgroundScrubber {
                         if (isWithinOrphanGrace(file)) {
                             continue;
                         }
-                        orphaned++;
-                        deleteOrphanedFile(file);
-                        continue;
+                        // Re-query DB before deleting so live files written during a long scrub are never removed
+                        chunkLookup = loadChunkReplicaLookup(selfId);
+                        chunkReplica = chunkLookup.get(fileName);
+                        if (chunkReplica == null) {
+                            if (isWithinOrphanGrace(file)) {
+                                continue;
+                            }
+                            orphaned++;
+                            deleteOrphanedFile(file);
+                            continue;
+                        }
                     }
                     String objectId = chunkReplica.getObjectId();
                     if (!verifyObjectMetaForScrub(objectId, version)) {
@@ -175,9 +173,17 @@ public class BackgroundScrubber {
                     if (isWithinOrphanGrace(file)) {
                         continue;
                     }
-                    orphaned++;
-                    deleteOrphanedFile(file);
-                    continue;
+                    // Re-query DB before deleting so live files written during a long scrub are never removed
+                    replicaLookup = loadReplicaLookup(selfId);
+                    replicaOpt = Optional.ofNullable(replicaLookup.get(fileName));
+                    if (replicaOpt.isEmpty()) {
+                        if (isWithinOrphanGrace(file)) {
+                            continue;
+                        }
+                        orphaned++;
+                        deleteOrphanedFile(file);
+                        continue;
+                    }
                 }
 
                 Replica replica = replicaOpt.get();
@@ -217,6 +223,24 @@ public class BackgroundScrubber {
         }
 
         log.info("Scrub complete: checked={}, corrupt={}, orphaned={}", checked, corrupt, orphaned);
+    }
+
+    private java.util.Map<String, Replica> loadReplicaLookup(UUID selfId) {
+        java.util.Map<String, Replica> lookup = new java.util.HashMap<>();
+        for (Replica r : replicaRepository.findByNodeId(selfId)) {
+            lookup.put(ObjectKey.storageFileName(r.getObjectId(), r.getVersion()), r);
+        }
+        return lookup;
+    }
+
+    private java.util.Map<String, ObjectChunkReplica> loadChunkReplicaLookup(UUID selfId) {
+        java.util.Map<String, ObjectChunkReplica> lookup = new java.util.HashMap<>();
+        if (objectChunkReplicaRepository != null) {
+            for (ObjectChunkReplica cr : objectChunkReplicaRepository.findByNodeId(selfId)) {
+                lookup.put(ObjectKey.chunkFileName(cr.getObjectId(), cr.getVersion(), cr.getChunkIndex()), cr);
+            }
+        }
+        return lookup;
     }
 
     private boolean isWithinOrphanGrace(Path file) throws java.io.IOException {

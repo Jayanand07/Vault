@@ -36,6 +36,8 @@ import java.util.Map;
 @Slf4j
 public class S3LeaderForwarder {
 
+    private static final com.fasterxml.jackson.databind.ObjectMapper OBJECT_MAPPER =
+            new com.fasterxml.jackson.databind.ObjectMapper();
     private static final ParameterizedTypeReference<Map<String, Object>> MAP_TYPE =
             new ParameterizedTypeReference<>() {};
 
@@ -47,6 +49,9 @@ public class S3LeaderForwarder {
 
     @Value("${vault.internal.port:0}")
     private int internalPort = 0;
+
+    @Value("${vault.cluster.forward-read-timeout-ms:120000}")
+    private int readTimeoutMs = 120000;
 
     public boolean isLeader() {
         return nodeState.isLeader();
@@ -85,6 +90,7 @@ public class S3LeaderForwarder {
             conn.setDoOutput(true);
             conn.setChunkedStreamingMode(UploadSpooler.STREAM_BUFFER_BYTES);
             conn.setConnectTimeout(5000);
+            conn.setReadTimeout(readTimeoutMs);
             conn.setRequestProperty("X-Vault-Node-Secret", nodeSecret);
             conn.setRequestProperty("X-Vault-Object-Id", objectId);
             if (contentType != null && !contentType.isBlank()) {
@@ -101,12 +107,21 @@ public class S3LeaderForwarder {
             }
 
             byte[] buf = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
-            try (OutputStream out = conn.getOutputStream()) {
+            // Only close the chunked OutputStream after clean EOF so mid-stream verification errors
+            // abort the socket instead of writing a terminating 0-length chunk that lets the leader commit.
+            OutputStream out = conn.getOutputStream();
+            boolean streamCompleted = false;
+            try {
                 int read;
                 while ((read = decodedStream.read(buf)) != -1) {
                     out.write(buf, 0, read);
                 }
                 out.flush();
+                streamCompleted = true;
+            } finally {
+                if (streamCompleted) {
+                    out.close();
+                }
             }
 
             int status = conn.getResponseCode();
@@ -207,24 +222,34 @@ public class S3LeaderForwarder {
             conn.setDoOutput(true);
             conn.setChunkedStreamingMode(UploadSpooler.STREAM_BUFFER_BYTES);
             conn.setConnectTimeout(5000);
+            conn.setReadTimeout(readTimeoutMs);
             conn.setRequestProperty("X-Vault-Node-Secret", nodeSecret);
             conn.setRequestProperty("X-Vault-Object-Id", objectId);
             conn.setRequestProperty("X-Vault-S3-Upload-Id", uploadId);
             conn.setRequestProperty("X-Vault-S3-Part-Number", String.valueOf(partNumber));
 
             byte[] buf = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
-            try (OutputStream out = conn.getOutputStream()) {
+            // Only close the chunked OutputStream after clean EOF so mid-stream verification errors
+            // abort the socket instead of writing a terminating 0-length chunk that lets the leader commit.
+            OutputStream out = conn.getOutputStream();
+            boolean streamCompleted = false;
+            try {
                 int read;
                 while ((read = decodedStream.read(buf)) != -1) {
                     out.write(buf, 0, read);
                 }
                 out.flush();
+                streamCompleted = true;
+            } finally {
+                if (streamCompleted) {
+                    out.close();
+                }
             }
 
             int status = conn.getResponseCode();
             if (status >= 200 && status < 300) {
                 String okBody = readResponseStream(conn.getInputStream());
-                Map<String, Object> resp = new com.fasterxml.jackson.databind.ObjectMapper().readValue(
+                Map<String, Object> resp = OBJECT_MAPPER.readValue(
                         okBody, new com.fasterxml.jackson.core.type.TypeReference<>() {});
                 return resp != null ? String.valueOf(resp.get("etag")) : null;
             }
@@ -236,7 +261,7 @@ public class S3LeaderForwarder {
                  | com.vault.node.security.AwsSigV4Verifier.SigV4Exception e) {
             if (conn != null) conn.disconnect();
             throw e;
-        } catch (UploadSpooler.PayloadTooLargeException e) {
+        } catch (UploadSpooler.PayloadTooLargeException | UploadSpooler.StorageQuotaExceededException e) {
             if (conn != null) conn.disconnect();
             throw e;
         } catch (Exception e) {
@@ -261,7 +286,7 @@ public class S3LeaderForwarder {
         String code = status.is4xxClientError() ? "InvalidRequest" : "InternalError";
         String outMsg = msg;
         try {
-            Map<String, Object> body = new com.fasterxml.jackson.databind.ObjectMapper().readValue(
+            Map<String, Object> body = OBJECT_MAPPER.readValue(
                     msg, new com.fasterxml.jackson.core.type.TypeReference<>() {});
             if (body.get("code") != null) code = String.valueOf(body.get("code"));
             if (body.get("error") != null) outMsg = String.valueOf(body.get("error"));
@@ -315,7 +340,7 @@ public class S3LeaderForwarder {
         String code = status.is4xxClientError() ? "InvalidRequest" : "InternalError";
         String msg = e.getResponseBodyAsString();
         try {
-            Map<String, Object> body = new com.fasterxml.jackson.databind.ObjectMapper().readValue(
+            Map<String, Object> body = OBJECT_MAPPER.readValue(
                     msg, new com.fasterxml.jackson.core.type.TypeReference<>() {});
             if (body.get("code") != null) {
                 code = String.valueOf(body.get("code"));

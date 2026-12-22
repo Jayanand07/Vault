@@ -217,9 +217,10 @@ public class S3MultipartService {
         long term = nodeState.getCurrentTerm();
 
         byte[] sharedBuffer = new byte[UploadSpooler.STREAM_BUFFER_BYTES];
-        PushbackInputStream pushback = new PushbackInputStream(partInput, 1);
         MessageDigest partSha256 = newDigest("SHA-256");
         MessageDigest partMd5 = newDigest("MD5");
+        java.security.DigestInputStream md5Input = new java.security.DigestInputStream(partInput, partMd5);
+        PushbackInputStream pushback = new PushbackInputStream(md5Input, 1);
 
         long partTotalBytes = 0L;
         List<Integer> chunkIndices = new ArrayList<>();

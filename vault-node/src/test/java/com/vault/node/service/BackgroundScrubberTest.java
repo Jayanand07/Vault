@@ -160,4 +160,73 @@ class BackgroundScrubberTest {
         assertFalse(Files.exists(slashFile), "Tombstoned a/b file must be cleaned");
         assertTrue(Files.exists(underscoreFile), "Active a_b file must remain untouched");
     }
+
+    @Test
+    void testScrubberRequeriesDbBeforeDeletingLiveFileAddedAfterInitialSnapshot(@TempDir java.nio.file.Path dir) throws Exception {
+        UUID selfNodeId = UUID.randomUUID();
+        when(nodeRegistryService.getSelfNodeId()).thenReturn(selfNodeId);
+
+        byte[] bytes = "live-object-written-during-scrub".getBytes();
+        String checksum = ChecksumUtil.sha256(bytes);
+
+        Path liveLegacyFile = dir.resolve(ObjectKey.storageFileName("late/legacy.bin", 1L));
+        Files.write(liveLegacyFile, bytes);
+        Files.setLastModifiedTime(liveLegacyFile,
+                java.nio.file.attribute.FileTime.from(java.time.Instant.now().minusSeconds(120)));
+
+        Replica liveReplica = new Replica();
+        liveReplica.setObjectId("late/legacy.bin");
+        liveReplica.setVersion(1L);
+        liveReplica.setChecksumSha256(checksum);
+        liveReplica.setNodeId(selfNodeId);
+
+        ObjectMeta activeMeta = new ObjectMeta();
+        activeMeta.setStatus(ObjectStatus.ACTIVE);
+
+        when(localStorageService.listAllDataFiles()).thenReturn(List.of(liveLegacyFile));
+        when(replicaRepository.findByNodeId(selfNodeId))
+                .thenReturn(List.of())
+                .thenReturn(List.of(liveReplica));
+        when(objectMetaRepository.findById(new ObjectMetaId("late/legacy.bin", 1L)))
+                .thenReturn(Optional.of(activeMeta));
+
+        backgroundScrubber.scrub();
+
+        assertTrue(Files.exists(liveLegacyFile), "Scrubber must re-query DB and keep live files missing from initial snapshot");
+        verify(replicaRepository, times(2)).findByNodeId(selfNodeId);
+
+        // Verify the chunked scrub path re-queries objectChunkReplicaRepository too
+        var chunkRepo = mock(com.vault.node.repository.ObjectChunkRepository.class);
+        var chunkReplicaRepo = mock(com.vault.node.repository.ObjectChunkReplicaRepository.class);
+        BackgroundScrubber chunkScrubber = new BackgroundScrubber(
+                localStorageService, replicaRepository, nodeRegistryService, readRepairService,
+                corruptionGenealogyTracker, objectMetaRepository, metadataIntegrityService,
+                chunkRepo, chunkReplicaRepo);
+
+        Path liveChunkFile = dir.resolve(ObjectKey.chunkFileName("late/chunked.bin", 1L, 0));
+        Files.write(liveChunkFile, bytes);
+        Files.setLastModifiedTime(liveChunkFile,
+                java.nio.file.attribute.FileTime.from(java.time.Instant.now().minusSeconds(120)));
+
+        com.vault.node.model.ObjectChunkReplica liveChunkReplica = new com.vault.node.model.ObjectChunkReplica();
+        liveChunkReplica.setObjectId("late/chunked.bin");
+        liveChunkReplica.setVersion(1L);
+        liveChunkReplica.setChunkIndex(0);
+        liveChunkReplica.setNodeId(selfNodeId);
+        liveChunkReplica.setChecksumSha256(checksum);
+
+        when(localStorageService.listAllDataFiles()).thenReturn(List.of(liveChunkFile));
+        when(chunkReplicaRepo.findByNodeId(selfNodeId))
+                .thenReturn(List.of())
+                .thenReturn(List.of(liveChunkReplica));
+        when(objectMetaRepository.findById(new ObjectMetaId("late/chunked.bin", 1L)))
+                .thenReturn(Optional.of(activeMeta));
+        when(chunkRepo.findById(new com.vault.node.model.ObjectChunkId("late/chunked.bin", 1L, 0)))
+                .thenReturn(Optional.of(new com.vault.node.model.ObjectChunk()));
+
+        chunkScrubber.scrub();
+
+        assertTrue(Files.exists(liveChunkFile), "Scrubber must re-query chunk replicas and keep live chunks missing from initial snapshot");
+        verify(chunkReplicaRepo, times(2)).findByNodeId(selfNodeId);
+    }
 }

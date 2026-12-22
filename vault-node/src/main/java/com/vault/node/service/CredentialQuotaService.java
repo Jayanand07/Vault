@@ -5,10 +5,8 @@ import com.vault.node.repository.CredentialUsageRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -30,6 +28,7 @@ public class CredentialQuotaService {
 
     private final CredentialUsageRepository credentialUsageRepository;
     private PlatformTransactionManager transactionManager;
+    private Boolean postgresDialect;
 
     @Value("${vault.storage.max-per-credential-bytes:21474836480}")
     private long defaultMaxPerCredentialBytes = 20L * 1024L * 1024L * 1024L;
@@ -41,6 +40,21 @@ public class CredentialQuotaService {
     @Autowired(required = false)
     public void setTransactionManager(PlatformTransactionManager transactionManager) {
         this.transactionManager = transactionManager;
+    }
+
+    @Autowired(required = false)
+    public void setDataSource(javax.sql.DataSource dataSource) {
+        if (dataSource == null) {
+            return;
+        }
+        try (java.sql.Connection conn = dataSource.getConnection()) {
+            String product = conn.getMetaData().getDatabaseProductName();
+            this.postgresDialect = product != null && product.toLowerCase(java.util.Locale.ROOT).contains("postgresql");
+        } catch (Exception e) {
+            log.debug("Could not detect database dialect for credential_usage upsert; defaulting to PostgreSQL syntax: {}",
+                    e.getMessage());
+            this.postgresDialect = Boolean.TRUE;
+        }
     }
 
     public long getDefaultMaxPerCredentialBytes() {
@@ -83,10 +97,7 @@ public class CredentialQuotaService {
         if (!isTrackableCredential(credentialId)) {
             return;
         }
-        boolean exists = runInCurrentOrNewTx(() -> credentialUsageRepository.existsById(credentialId));
-        if (!exists) {
-            ensureRowCreatedSafely(credentialId);
-        }
+        ensureRowCreatedSafely(credentialId);
     }
 
     /**
@@ -220,28 +231,17 @@ public class CredentialQuotaService {
     }
 
     private void ensureRowCreatedSafely(String credentialId) {
-        Runnable insertTask = () -> {
-            if (credentialUsageRepository.findById(credentialId).isPresent()) {
-                return;
-            }
-            CredentialUsage created = new CredentialUsage();
-            created.setCredentialId(credentialId);
-            created.setUsedBytes(0L);
-            created.setReservedBytes(0L);
-            created.setUpdatedAt(nowUtc());
-            credentialUsageRepository.saveAndFlush(created);
-        };
+        // On PostgreSQL, ON CONFLICT DO NOTHING runs on the caller's existing connection/tx without
+        // throwing 23505 or opening a second REQUIRES_NEW connection (preventing HikariCP deadlocks).
+        boolean usePostgres = !Boolean.FALSE.equals(postgresDialect);
+        if (usePostgres) {
+            runInCurrentOrNewTx(() -> credentialUsageRepository.insertIfAbsentPostgres(credentialId, nowUtc()));
+            return;
+        }
         try {
-            if (transactionManager != null) {
-                // Separate REQUIRES_NEW prevents a concurrent unique-violation from aborting the outer PG transaction.
-                TransactionTemplate requiresNew = new TransactionTemplate(transactionManager);
-                requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-                requiresNew.executeWithoutResult(status -> insertTask.run());
-            } else {
-                insertTask.run();
-            }
-        } catch (DataIntegrityViolationException ignored) {
-            // Concurrent writer created the initial row first; caller proceeds to FOR UPDATE.
+            runInCurrentOrNewTx(() -> credentialUsageRepository.insertIfAbsentMerge(credentialId, nowUtc()));
+        } catch (org.springframework.dao.DataIntegrityViolationException ignored) {
+            // H2 MERGE can still surface a concurrent PK race; safe to proceed when caller retries UPDATE.
         }
     }
 

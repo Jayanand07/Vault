@@ -350,6 +350,52 @@ class EarlyQuorumAndTopologyRegressionTest {
         verify(readRepairService, atMost(2)).repair(anyString(), anyLong(), any());
     }
 
+    @Test
+    void heartbeatOffloadsDbUpdatesFromNettyAndSkipsOverlappingProbes() throws Exception {
+        CountDownLatch releaseProbe = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger probeCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        hungPeerServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hungPeerServer.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        hungPeerServer.createContext("/internal/heartbeat", ex -> {
+            probeCalls.incrementAndGet();
+            try {
+                releaseProbe.await(500, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {}
+            ex.sendResponseHeaders(200, -1);
+            ex.close();
+        });
+        hungPeerServer.start();
+
+        saveNode(SELF_ID, "127.0.0.1:8081", NodeStatus.UP);
+        saveNode(FAST_PEER_ID, "127.0.0.1:" + hungPeerServer.getAddress().getPort(), NodeStatus.SUSPECT);
+        nodeRegistryService.refreshRing();
+
+        java.util.concurrent.atomic.AtomicReference<String> callbackThread = new java.util.concurrent.atomic.AtomicReference<>();
+        NodeRegistryService mockRegistry = mock(NodeRegistryService.class);
+        when(mockRegistry.getSelfNodeId()).thenReturn(SELF_ID);
+        when(mockRegistry.getMonitoredNodes()).thenReturn(nodeRegistryService.getMonitoredNodes());
+        doAnswer(inv -> {
+            callbackThread.set(Thread.currentThread().getName());
+            return null;
+        }).when(mockRegistry).markNodeUp(FAST_PEER_ID);
+        ReflectionTestUtils.setField(heartbeatService, "nodeRegistryService", mockRegistry);
+
+        try {
+            var first = heartbeatService.sendHeartbeatsAsync();
+            // Second overlapping tick while first probe is still in flight must NOT dispatch a duplicate probe
+            heartbeatService.sendHeartbeatsAsync().get(1, TimeUnit.SECONDS);
+            first.get(3, TimeUnit.SECONDS);
+
+            assertEquals(1, probeCalls.get(), "Overlapping heartbeat ticks must skip peers with an in-flight probe");
+            assertNotNull(callbackThread.get());
+            assertFalse(callbackThread.get().startsWith("reactor-http-"),
+                    "Heartbeat DB updates must run off Reactor Netty event-loop threads (ran on " + callbackThread.get() + ")");
+        } finally {
+            releaseProbe.countDown();
+            ReflectionTestUtils.setField(heartbeatService, "nodeRegistryService", nodeRegistryService);
+        }
+    }
+
     private void saveNode(UUID id, String addr, NodeStatus status) {
         Node n = new Node();
         n.setNodeId(id);
