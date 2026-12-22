@@ -23,6 +23,13 @@ Shared symmetric secrets prove cluster membership, not per-node identity or tran
 3. **Internal WebClient (`WebClientConfig`):**
    - Configure Reactor Netty `HttpClient` with `SslContextBuilder.forClient()` loading the node's own keystore (hot-reloaded on cert renewal) and internal CA truststore.
 4. **Phased Zero-Downtime Cutover:**
-   - Phase A (`WANT` + header): Enable TLS on internal port with `clientAuth=WANT` alongside `X-Vault-Node-Secret`.
-   - Phase B (`NEED` + header): Flip `clientAuth=NEED` once all nodes present valid SAN certificates; monitor `vault_internal_mtls_handshakes_total`.
+   - Phase A (`WANT` + header): Enable TLS on internal port with `VAULT_INTERNAL_MTLS_ENABLED=true` and `VAULT_INTERNAL_MTLS_CLIENT_AUTH=want` alongside `X-Vault-Node-Secret`.
+   - Phase B (`NEED` + header): Flip `VAULT_INTERNAL_MTLS_CLIENT_AUTH=need` once all nodes (and Prometheus scrapers) present valid SAN certificates; monitor `vault_internal_mtls_handshakes_total`.
    - Phase C (`mTLS` only): Deprecate and remove shared `X-Vault-Node-Secret` once peer identity binding is verified in production.
+
+## 4. Implementation Status (Opt-In Support Available)
+- Implemented via `InternalTlsConfig`, `InternalPortConfig`, `InternalEndpointFilter`, `WebClientConfig`, `S3LeaderForwarder`, and `ProductionSafetyCheck`:
+  - Generate local/test CA + node PKCS12 keystores using `scripts/gen_internal_mtls_certs.sh` (stores under gitignored `secrets/mtls/`).
+  - Set `VAULT_INTERNAL_MTLS_ENABLED=true`, `VAULT_INTERNAL_MTLS_KEY_STORE`, `VAULT_INTERNAL_MTLS_KEY_STORE_PASSWORD`, `VAULT_INTERNAL_MTLS_TRUST_STORE`, and `VAULT_INTERNAL_MTLS_TRUST_STORE_PASSWORD`.
+  - Optional strict guard: `VAULT_INTERNAL_MTLS_REQUIRED=true` fails startup outside `dev` if mTLS is disabled.
+  - Note: When `client-auth=need`, configure Prometheus `tls_config` with a scraper client certificate signed by the internal CA, or run Phase A with `client-auth=want` while migrating scrapers.

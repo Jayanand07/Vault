@@ -16,6 +16,7 @@ public class VaultMetrics {
     private final Counter metadataHmacFailuresTotal;
     private final Counter metadataLegacyUnsignedTotal;
     private final Counter gcFailuresTotal;
+    private final Counter internalMtlsHandshakesTotal;
 
     public VaultMetrics(MeterRegistry registry) {
         this.writesTotal = Counter.builder("vault.writes.total")
@@ -53,6 +54,10 @@ public class VaultMetrics {
         this.gcFailuresTotal = Counter.builder("vault.gc.failures.total")
                 .description("Total number of garbage collection failures")
                 .register(registry);
+
+        this.internalMtlsHandshakesTotal = Counter.builder("vault.internal.mtls.handshakes.total")
+                .description("Total number of verified internal mTLS peer requests")
+                .register(registry);
     }
 
     public void incrementWrites() { writesTotal.increment(); }
@@ -64,4 +69,5 @@ public class VaultMetrics {
     public void incrementMetadataHmacFailures() { metadataHmacFailuresTotal.increment(); }
     public void incrementMetadataLegacyUnsigned() { metadataLegacyUnsignedTotal.increment(); }
     public void incrementGcFailures() { gcFailuresTotal.increment(); }
+    public void incrementInternalMtlsHandshakes() { internalMtlsHandshakesTotal.increment(); }
 }

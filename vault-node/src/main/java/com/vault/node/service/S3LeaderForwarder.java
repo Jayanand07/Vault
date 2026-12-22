@@ -1,10 +1,12 @@
 package com.vault.node.service;
 
+import com.vault.node.config.InternalTlsConfig;
 import com.vault.node.election.NodeState;
 import com.vault.node.security.ErrorResponses;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.FileSystemResource;
@@ -16,6 +18,7 @@ import org.springframework.web.reactive.function.BodyInserters;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 
+import javax.net.ssl.HttpsURLConnection;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -53,17 +56,34 @@ public class S3LeaderForwarder {
     @Value("${vault.cluster.forward-read-timeout-ms:120000}")
     private int readTimeoutMs = 120000;
 
+    private InternalTlsConfig internalTlsConfig;
+
+    @Autowired(required = false)
+    public void setInternalTlsConfig(InternalTlsConfig internalTlsConfig) {
+        this.internalTlsConfig = internalTlsConfig;
+    }
+
     public boolean isLeader() {
         return nodeState.isLeader();
     }
 
     private URL resolveInternalUrl(String leaderAddr, String path) throws IOException {
+        boolean mtlsEnabled = internalTlsConfig != null && internalTlsConfig.isEnabled();
+        String scheme = mtlsEnabled ? "https://" : "http://";
         org.springframework.web.util.UriComponentsBuilder builder =
-                org.springframework.web.util.UriComponentsBuilder.fromHttpUrl("http://" + leaderAddr + path);
+                org.springframework.web.util.UriComponentsBuilder.fromHttpUrl(scheme + leaderAddr + path);
         if (internalPort > 0) {
             builder.port(internalPort);
         }
         return builder.build(true).toUri().toURL();
+    }
+
+    private HttpURLConnection openInternalConnection(URL url) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        if (conn instanceof HttpsURLConnection https && internalTlsConfig != null && internalTlsConfig.isEnabled()) {
+            https.setSSLSocketFactory(internalTlsConfig.getJdkSslContext().getSocketFactory());
+        }
+        return conn;
     }
 
     public ResponseEntity<?> forwardPut(
@@ -85,7 +105,7 @@ public class S3LeaderForwarder {
         HttpURLConnection conn = null;
         try {
             URL url = resolveInternalUrl(leaderAddr, "/internal/s3-put");
-            conn = (HttpURLConnection) url.openConnection();
+            conn = openInternalConnection(url);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setChunkedStreamingMode(UploadSpooler.STREAM_BUFFER_BYTES);
@@ -217,7 +237,7 @@ public class S3LeaderForwarder {
         HttpURLConnection conn = null;
         try {
             URL url = resolveInternalUrl(leaderAddr, "/internal/s3-multipart/part");
-            conn = (HttpURLConnection) url.openConnection();
+            conn = openInternalConnection(url);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setChunkedStreamingMode(UploadSpooler.STREAM_BUFFER_BYTES);

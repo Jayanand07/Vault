@@ -1,6 +1,8 @@
 package com.vault.node.config;
 
 import io.netty.channel.ChannelOption;
+import io.netty.handler.ssl.SslContext;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -23,6 +25,21 @@ public class WebClientConfig {
     @Value("${vault.internal.port:0}")
     private int internalPort = 0;
 
+    private InternalTlsConfig internalTlsConfig;
+
+    public WebClientConfig() {
+    }
+
+    public WebClientConfig(int internalPort, InternalTlsConfig internalTlsConfig) {
+        this.internalPort = internalPort;
+        this.internalTlsConfig = internalTlsConfig;
+    }
+
+    @Autowired(required = false)
+    public void setInternalTlsConfig(InternalTlsConfig internalTlsConfig) {
+        this.internalTlsConfig = internalTlsConfig;
+    }
+
     @Bean
     @Primary
     public WebClient internalWebClient() {
@@ -38,7 +55,7 @@ public class WebClientConfig {
         return buildWebClient("heartbeat-pool", 32, Duration.ofSeconds(1), 1500, Duration.ofSeconds(2));
     }
 
-    private WebClient buildWebClient(
+    public WebClient buildWebClient(
             String poolName,
             int maxConnections,
             Duration pendingAcquireTimeout,
@@ -55,6 +72,12 @@ public class WebClientConfig {
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMillis)
                 .responseTimeout(responseTimeout);
 
+        boolean mtlsEnabled = internalTlsConfig != null && internalTlsConfig.isEnabled();
+        if (mtlsEnabled) {
+            SslContext nettySslContext = internalTlsConfig.getNettyClientSslContext();
+            httpClient = httpClient.secure(sslSpec -> sslSpec.sslContext(nettySslContext));
+        }
+
         // Bounded 1 MiB strategy for control metadata; large object streams use Flux<DataBuffer>/FileSystemResource
         ExchangeStrategies strategies = ExchangeStrategies.builder()
                 .codecs(configurer -> configurer.defaultCodecs().maxInMemorySize(1024 * 1024))
@@ -64,16 +87,22 @@ public class WebClientConfig {
                 .clientConnector(new ReactorClientHttpConnector(httpClient))
                 .exchangeStrategies(strategies);
 
-        if (internalPort > 0) {
-            ExchangeFilterFunction rewriteInternalPort = (request, next) -> {
+        if (internalPort > 0 || mtlsEnabled) {
+            ExchangeFilterFunction rewriteInternalTarget = (request, next) -> {
                 URI url = request.url();
                 if (url.getPath() != null && url.getPath().startsWith("/internal/")) {
-                    URI target = UriComponentsBuilder.fromUri(url).port(internalPort).build(true).toUri();
-                    return next.exchange(ClientRequest.from(request).url(target).build());
+                    UriComponentsBuilder uriBuilder = UriComponentsBuilder.fromUri(url);
+                    if (mtlsEnabled) {
+                        uriBuilder.scheme("https");
+                    }
+                    if (internalPort > 0) {
+                        uriBuilder.port(internalPort);
+                    }
+                    return next.exchange(ClientRequest.from(request).url(uriBuilder.build(true).toUri()).build());
                 }
                 return next.exchange(request);
             };
-            builder.filter(rewriteInternalPort);
+            builder.filter(rewriteInternalTarget);
         }
 
         return builder.build();
