@@ -1,40 +1,145 @@
 {
+  "uid": "vault-cluster",
   "title": "Vault Cluster Dashboard",
+  "tags": ["vault", "storage", "observability"],
   "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 2,
   "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "label": "Node Instance",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "" },
+        "query": "label_values(up{job=\"vault-nodes\"}, instance)",
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "refresh": 2
+      }
+    ]
+  },
   "panels": [
     {
-      "type": "timeseries",
-      "title": "Vault Operations (Ops/sec)",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "type": "stat",
+      "title": "Node Scrape Status (UP)",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
       "targets": [
-        { "expr": "rate(vault_writes_total[1m])", "legendFormat": "Writes" },
-        { "expr": "rate(vault_reads_total[1m])", "legendFormat": "Reads" },
-        { "expr": "rate(vault_repairs_total[1m])", "legendFormat": "Repairs" }
+        { "expr": "sum(up{job=\"vault-nodes\"})", "legendFormat": "UP Nodes" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Metadata HMAC Failures",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [
+        { "expr": "sum(vault_metadata_hmac_failures_total) or vector(0)", "legendFormat": "HMAC Failures" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "GC Failures Total",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "sum(vault_gc_failures_total) or vector(0)", "legendFormat": "GC Failures" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }] } } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Legacy Unsigned Metadata Reads",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        { "expr": "sum(vault_metadata_hmac_legacy_unsigned_total) or vector(0)", "legendFormat": "Legacy Unsigned" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Vault Operations (ops/sec)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
+      "targets": [
+        { "expr": "sum(rate(vault_writes_total{instance=~\"$instance\"}[1m]))", "legendFormat": "Writes" },
+        { "expr": "sum(rate(vault_reads_total{instance=~\"$instance\"}[1m]))", "legendFormat": "Reads" },
+        { "expr": "sum(rate(vault_deletes_total{instance=~\"$instance\"}[1m]))", "legendFormat": "Deletes" },
+        { "expr": "sum(rate(vault_repairs_total{instance=~\"$instance\"}[1m]))", "legendFormat": "Repairs" }
       ]
     },
     {
+      "id": 6,
       "type": "timeseries",
-      "title": "Replication & Failures",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "title": "Replication Failures, Elections & Integrity/GC Rate",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
       "targets": [
-        { "expr": "rate(vault_replication_failures_total[1m])", "legendFormat": "Replication Failures" }
+        { "expr": "sum(rate(vault_replication_failures_total{instance=~\"$instance\"}[1m]))", "legendFormat": "Replication Failures" },
+        { "expr": "sum(rate(vault_elections_total{instance=~\"$instance\"}[1m]))", "legendFormat": "Elections" },
+        { "expr": "sum(rate(vault_metadata_hmac_failures_total{instance=~\"$instance\"}[1m]))", "legendFormat": "HMAC Failures" },
+        { "expr": "sum(rate(vault_gc_failures_total{instance=~\"$instance\"}[1m]))", "legendFormat": "GC Failures" }
       ]
     },
     {
+      "id": 7,
       "type": "timeseries",
-      "title": "Elections & Leader Changes",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "title": "HTTP Latency p50 / p95 / p99",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
       "targets": [
-        { "expr": "rate(vault_elections_total[1m])", "legendFormat": "Elections Triggered" }
+        { "expr": "histogram_quantile(0.50, sum by (le) (rate(http_server_requests_seconds_bucket{instance=~\"$instance\"}[1m])))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{instance=~\"$instance\"}[1m])))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(http_server_requests_seconds_bucket{instance=~\"$instance\"}[1m])))", "legendFormat": "p99" }
       ]
     },
     {
+      "id": 8,
       "type": "timeseries",
-      "title": "JVM Memory Used",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "title": "HTTP Error Status Rates (4xx / 5xx)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
       "targets": [
-        { "expr": "jvm_memory_used_bytes", "legendFormat": "{{instance}} - {{area}}" }
+        { "expr": "sum by (status) (rate(http_server_requests_seconds_count{instance=~\"$instance\", status=~\"4..|5..\"}[1m]))", "legendFormat": "HTTP {{status}}" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "JVM Heap Memory Used (aggregated)",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "targets": [
+        { "expr": "sum by (instance, area) (jvm_memory_used_bytes{instance=~\"$instance\", area=\"heap\"})", "legendFormat": "{{instance}} - {{area}}" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Disk Free Space",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "targets": [
+        { "expr": "disk_free_bytes{instance=~\"$instance\"}", "legendFormat": "{{instance}} {{path}}" }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "HikariCP Active & Pending Connections",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [
+        { "expr": "hikaricp_connections_active{instance=~\"$instance\"}", "legendFormat": "{{instance}} active" },
+        { "expr": "hikaricp_connections_pending{instance=~\"$instance\"}", "legendFormat": "{{instance}} pending" }
       ]
     }
   ]

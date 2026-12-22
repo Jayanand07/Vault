@@ -77,6 +77,9 @@ vault:
   internal:
     port: ${VAULT_INTERNAL_PORT:0}
 
+  cors:
+    allowed-origins: ${VAULT_CORS_ALLOWED_ORIGINS:}  # comma-separated explicit browser origins (empty = same-origin only)
+
   debug:
     enabled: false                      # enables PFD signal injection endpoint (NEVER in prod)
 
@@ -109,6 +112,10 @@ spring:
     locations: classpath:db/migration
 
 management:
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
   endpoints:
     web:
       exposure:

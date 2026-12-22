@@ -3,1075 +3,1018 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Vault - Cloud Storage Console</title>
+    <title>Vault Ops Console</title>
     <link rel="stylesheet" href="styles.css">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
     <style>
-        :root {
-            --badge-leader: #27c93f;
-            --badge-follower: #66fcf1;
-            --badge-danger: #ff5f56;
-            --badge-warn: #ffbd2e;
-            --card-bg: rgba(20, 26, 35, 0.75);
-            --border-subtle: rgba(102, 252, 241, 0.15);
+        .console-shell { max-width: 1280px; margin: 0 auto; padding: 1.5rem 4% 4rem; }
+        .conn-bar {
+            display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end;
+            padding: 1rem 1.25rem; border-radius: 12px; margin-bottom: 1.25rem;
         }
-
-        body {
-            background-color: var(--bg-color);
-            min-height: 100vh;
-            display: flex;
-            flex-direction: column;
+        .field { display: flex; flex-direction: column; gap: 0.3rem; flex: 1; min-width: 180px; }
+        .field label { font-size: 0.75rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+        .field input, .field select {
+            background: rgba(0,0,0,0.45); border: 1px solid var(--surface-border);
+            color: var(--text-primary); border-radius: 8px; padding: 0.55rem 0.75rem;
+            font-family: 'JetBrains Mono', monospace; font-size: 0.85rem;
         }
-
-        .console-container {
-            max-width: 1300px;
-            margin: 0 auto;
-            padding: 2rem 1.5rem 5rem;
-            width: 100%;
-            flex: 1;
-        }
-
-        /* Top Configuration Bar */
-        .config-bar {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 1rem;
-            padding: 1rem 1.5rem;
-            margin-bottom: 2rem;
-            background: var(--card-bg);
-            border: 1px solid var(--border-subtle);
-            border-radius: 12px;
-        }
-
-        .config-inputs {
-            display: flex;
-            align-items: center;
-            gap: 1rem;
-            flex-wrap: wrap;
-        }
-
-        .input-group {
-            display: flex;
-            align-items: center;
-            gap: 0.5rem;
-            font-size: 0.85rem;
-            color: var(--text-secondary);
-        }
-
-        .input-group input, .input-group select {
-            background: rgba(0, 0, 0, 0.5);
-            border: 1px solid var(--border-subtle);
-            border-radius: 6px;
-            color: #fff;
-            padding: 0.4rem 0.8rem;
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 0.85rem;
-            outline: none;
-            transition: border-color 0.2s;
-        }
-
-        .input-group input:focus, .input-group select:focus {
-            border-color: var(--primary-color);
-        }
-
         .status-pill {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.4rem;
-            padding: 0.35rem 0.85rem;
-            border-radius: 20px;
-            font-size: 0.8rem;
-            font-weight: 600;
+            display: inline-flex; align-items: center; gap: 0.4rem;
+            padding: 0.35rem 0.75rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+            border: 1px solid var(--surface-border); background: rgba(255,255,255,0.05);
         }
-        .status-pill.online {
-            background: rgba(39, 201, 63, 0.15);
-            color: #27c93f;
-            border: 1px solid rgba(39, 201, 63, 0.3);
-        }
-        .status-pill.offline {
-            background: rgba(255, 95, 86, 0.15);
-            color: #ff5f56;
-            border: 1px solid rgba(255, 95, 86, 0.3);
-        }
-        .status-dot {
-            width: 8px;
-            height: 8px;
-            border-radius: 50%;
-            background: currentColor;
-            box-shadow: 0 0 8px currentColor;
-        }
-
-        /* Metric Cards */
-        .metrics-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-            gap: 1.25rem;
-            margin-bottom: 2rem;
-        }
-
-        .metric-card {
-            background: var(--card-bg);
-            border: 1px solid var(--border-subtle);
-            border-radius: 12px;
-            padding: 1.25rem 1.5rem;
-            display: flex;
-            flex-direction: column;
-            gap: 0.5rem;
-            position: relative;
-            overflow: hidden;
-        }
-        .metric-card::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            width: 3px;
-            height: 100%;
-            background: var(--primary-color);
-        }
-        .metric-title {
-            font-size: 0.8rem;
-            text-transform: uppercase;
-            letter-spacing: 1px;
-            color: var(--text-secondary);
-        }
-        .metric-value {
-            font-size: 1.8rem;
-            font-weight: 800;
-            color: #fff;
-            display: flex;
-            align-items: baseline;
-            gap: 0.5rem;
-        }
-        .metric-sub {
-            font-size: 0.8rem;
-            color: var(--secondary-color);
-            font-family: 'JetBrains Mono', monospace;
-        }
-
-        /* Tabs Navigation */
-        .tabs-header {
-            display: flex;
-            gap: 0.5rem;
-            border-bottom: 1px solid var(--border-subtle);
-            margin-bottom: 1.5rem;
-        }
+        .status-pill.online { color: #3df5a7; border-color: rgba(61,245,167,0.4); background: rgba(61,245,167,0.1); }
+        .status-pill.warn { color: #fbbf24; border-color: rgba(251,191,36,0.4); background: rgba(251,191,36,0.1); }
+        .status-pill.offline { color: #f87171; border-color: rgba(248,113,113,0.4); background: rgba(248,113,113,0.1); }
+        .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
+        .kpi-card { padding: 1.15rem 1.25rem; border-radius: 12px; }
+        .kpi-label { font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; }
+        .kpi-value { font-size: 1.55rem; font-weight: 800; margin: 0.3rem 0; word-break: break-word; }
+        .kpi-sub { font-size: 0.78rem; color: var(--text-secondary); font-family: 'JetBrains Mono', monospace; }
+        .tablist { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.25rem; border-bottom: 1px solid var(--surface-border); padding-bottom: 0.65rem; }
         .tab-btn {
-            background: transparent;
-            border: none;
-            color: var(--text-secondary);
-            padding: 0.75rem 1.25rem;
-            font-family: 'Inter', sans-serif;
-            font-size: 0.95rem;
-            font-weight: 600;
-            cursor: pointer;
-            border-bottom: 2px solid transparent;
-            transition: all 0.2s ease;
+            background: transparent; color: var(--text-secondary); border: 1px solid transparent;
+            padding: 0.55rem 1rem; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.88rem;
         }
-        .tab-btn:hover {
-            color: #fff;
+        .tab-btn[aria-selected="true"] {
+            color: var(--bg-color); background: var(--primary-color);
         }
-        .tab-btn.active {
-            color: var(--primary-color);
-            border-bottom-color: var(--primary-color);
-        }
-
-        /* Upload Area */
+        .panel { padding: 1.5rem; border-radius: 12px; margin-bottom: 1.25rem; }
+        .panel[hidden] { display: none; }
         .upload-zone {
-            background: rgba(10, 15, 22, 0.6);
-            border: 2px dashed var(--border-subtle);
-            border-radius: 12px;
-            padding: 2.5rem 1.5rem;
-            text-align: center;
-            cursor: pointer;
-            transition: all 0.2s ease;
-            margin-bottom: 1.5rem;
+            border: 2px dashed rgba(102,252,241,0.35); border-radius: 12px;
+            padding: 1.5rem; text-align: center; cursor: pointer; margin-bottom: 1.25rem;
+            transition: border-color 0.2s, background 0.2s;
         }
-        .upload-zone:hover, .upload-zone.dragover {
-            border-color: var(--primary-color);
-            background: rgba(102, 252, 241, 0.05);
+        .upload-zone.dragover { border-color: var(--primary-color); background: rgba(102,252,241,0.08); }
+        .toolbar { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end; margin-bottom: 1rem; }
+        table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+        th, td { text-align: left; padding: 0.65rem 0.7rem; border-bottom: 1px solid rgba(255,255,255,0.08); vertical-align: middle; }
+        th { color: var(--text-secondary); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; }
+        td.mono { font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; }
+        .btn-xs {
+            background: rgba(255,255,255,0.08); color: var(--text-primary); border: 1px solid var(--surface-border);
+            padding: 0.3rem 0.6rem; border-radius: 6px; cursor: pointer; font-size: 0.75rem; margin-right: 0.3rem;
         }
-        .upload-icon {
-            font-size: 2.5rem;
-            margin-bottom: 0.75rem;
+        .btn-xs.danger { color: #fca5a5; border-color: rgba(248,113,113,0.45); }
+        .btn-xs.primary { color: var(--primary-color); border-color: rgba(102,252,241,0.45); }
+        .node-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
+        .node-card { padding: 1.1rem; border-radius: 10px; border: 1px solid var(--surface-border); background: rgba(0,0,0,0.3); }
+        .progress-wrap { margin-top: 0.75rem; background: rgba(255,255,255,0.08); border-radius: 999px; height: 8px; overflow: hidden; }
+        .progress-bar { height: 100%; width: 0%; background: var(--primary-color); transition: width 0.15s; }
+        .banner {
+            padding: 0.75rem 1rem; border-radius: 8px; margin-bottom: 1rem; font-size: 0.85rem;
+            border: 1px solid var(--surface-border); display: none;
         }
-        .upload-options {
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            gap: 1rem;
-            margin-top: 1rem;
-            flex-wrap: wrap;
+        .banner.show { display: block; }
+        .banner.error { border-color: rgba(248,113,113,0.5); background: rgba(248,113,113,0.12); color: #fecaca; }
+        .banner.success { border-color: rgba(61,245,167,0.5); background: rgba(61,245,167,0.12); color: #bbf7d0; }
+        .banner.info { border-color: rgba(102,252,241,0.4); background: rgba(102,252,241,0.08); color: #cffafe; }
+        pre.snippet {
+            background: #000; border: 1px solid var(--surface-border); border-radius: 8px;
+            padding: 0.9rem; overflow-x: auto; font-family: 'JetBrains Mono', monospace;
+            font-size: 0.8rem; color: #e2e8f0; margin-top: 0.5rem;
         }
-
-        /* Table Styling */
-        .table-card {
-            background: var(--card-bg);
-            border: 1px solid var(--border-subtle);
-            border-radius: 12px;
-            overflow: hidden;
+        .modal-backdrop {
+            position: fixed; inset: 0; background: rgba(0,0,0,0.72);
+            display: flex; align-items: center; justify-content: center; padding: 1rem; z-index: 1000;
         }
-        .table-header-bar {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 1rem 1.5rem;
-            border-bottom: 1px solid var(--border-subtle);
-            flex-wrap: wrap;
-            gap: 1rem;
+        .modal-backdrop[hidden] { display: none; }
+        .modal-card {
+            width: min(760px, 100%); max-height: 88vh; overflow-y: auto;
+            background: #0f1620; border: 1px solid var(--surface-border); border-radius: 12px; padding: 1.5rem;
         }
-        .search-box {
-            background: rgba(0, 0, 0, 0.4);
-            border: 1px solid var(--border-subtle);
-            border-radius: 6px;
-            color: #fff;
-            padding: 0.4rem 0.8rem;
-            font-size: 0.85rem;
-            font-family: 'JetBrains Mono', monospace;
-            width: 250px;
-        }
-        .vault-table {
-            width: 100%;
-            border-collapse: collapse;
-            font-size: 0.9rem;
-            text-align: left;
-        }
-        .vault-table th {
-            padding: 0.85rem 1.25rem;
-            background: rgba(0, 0, 0, 0.3);
-            color: var(--text-secondary);
-            font-weight: 600;
-            text-transform: uppercase;
-            font-size: 0.75rem;
-            letter-spacing: 0.5px;
-        }
-        .vault-table td {
-            padding: 1rem 1.25rem;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-            color: #e0e0e0;
-            vertical-align: middle;
-        }
-        .vault-table tr:hover td {
-            background: rgba(102, 252, 241, 0.03);
-        }
-
-        .tier-badge {
-            display: inline-block;
-            padding: 0.2rem 0.6rem;
-            border-radius: 4px;
-            font-size: 0.75rem;
-            font-weight: 700;
-            font-family: 'JetBrains Mono', monospace;
-        }
-        .tier-STANDARD { background: rgba(102, 252, 241, 0.15); color: #66fcf1; border: 1px solid rgba(102, 252, 241, 0.3); }
-        .tier-CRITICAL { background: rgba(39, 201, 63, 0.15); color: #27c93f; border: 1px solid rgba(39, 201, 63, 0.3); }
-        .tier-TEMPORARY { background: rgba(255, 189, 46, 0.15); color: #ffbd2e; border: 1px solid rgba(255, 189, 46, 0.3); }
-
-        .action-btn {
-            background: rgba(255, 255, 255, 0.08);
-            border: 1px solid rgba(255, 255, 255, 0.1);
-            color: #fff;
-            padding: 0.3rem 0.7rem;
-            border-radius: 5px;
-            font-size: 0.8rem;
-            cursor: pointer;
-            transition: all 0.15s ease;
-            margin-right: 0.3rem;
-        }
-        .action-btn:hover {
-            background: var(--primary-color);
-            color: #000;
-            border-color: var(--primary-color);
-        }
-        .action-btn.delete-btn:hover {
-            background: var(--badge-danger);
-            color: #fff;
-            border-color: var(--badge-danger);
-        }
-
-        /* Node Cards */
-        .nodes-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-            gap: 1.5rem;
-            margin-top: 1rem;
-        }
-        .node-card {
-            background: var(--card-bg);
-            border: 1px solid var(--border-subtle);
-            border-radius: 12px;
-            padding: 1.5rem;
-            display: flex;
-            flex-direction: column;
-            gap: 1rem;
-        }
-        .node-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-        }
-        .node-title {
-            font-weight: 700;
-            font-size: 1.1rem;
-            display: flex;
-            align-items: center;
-            gap: 0.5rem;
-        }
-
-        /* Code Block in Playground */
-        .code-container {
-            background: #000;
-            border: 1px solid var(--border-subtle);
-            border-radius: 8px;
-            padding: 1.25rem;
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 0.85rem;
-            color: #fff;
-            position: relative;
-            overflow-x: auto;
-            margin-top: 1rem;
-        }
-        .copy-code-btn {
-            position: absolute;
-            top: 0.75rem;
-            right: 0.75rem;
-            background: rgba(255, 255, 255, 0.1);
-            border: none;
-            color: var(--text-secondary);
-            padding: 0.3rem 0.6rem;
-            border-radius: 4px;
-            font-size: 0.75rem;
-            cursor: pointer;
-        }
-        .copy-code-btn:hover {
-            background: var(--primary-color);
-            color: #000;
-        }
-
-        /* Modal */
-        .modal-overlay {
-            display: none;
-            position: fixed;
-            top: 0;
-            left: 0;
-            right: 0;
-            bottom: 0;
-            background: rgba(0, 0, 0, 0.8);
-            backdrop-filter: blur(8px);
-            z-index: 1000;
-            justify-content: center;
-            align-items: center;
-            padding: 2rem;
-        }
-        .modal-overlay.open {
-            display: flex;
-        }
-        .modal-box {
-            background: #141a23;
-            border: 1px solid var(--primary-color);
-            border-radius: 14px;
-            max-width: 700px;
-            width: 100%;
-            max-height: 85vh;
-            display: flex;
-            flex-direction: column;
-            overflow: hidden;
-            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.8);
-        }
-        .modal-header {
-            padding: 1rem 1.5rem;
-            border-bottom: 1px solid var(--border-subtle);
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-        }
-        .modal-body {
-            padding: 1.5rem;
-            overflow-y: auto;
-            color: #fff;
-        }
-        .modal-close {
-            background: transparent;
-            border: none;
-            color: #fff;
-            font-size: 1.5rem;
-            cursor: pointer;
-        }
+        .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; gap: 1rem; }
+        .scope-group { display: flex; gap: 0.85rem; align-items: center; flex-wrap: wrap; padding: 0.35rem 0; }
+        .scope-group label { display: inline-flex; gap: 0.35rem; align-items: center; font-size: 0.82rem; color: var(--text-primary); text-transform: none; }
+        .disk-track { height: 6px; border-radius: 999px; background: rgba(255,255,255,0.1); overflow: hidden; margin-top: 0.4rem; }
+        .disk-fill { height: 100%; background: var(--primary-color); }
+        .pagination { display: flex; justify-content: space-between; align-items: center; margin-top: 0.85rem; font-size: 0.82rem; color: var(--text-secondary); }
+        .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1.25rem; }
     </style>
 </head>
 <body>
     <nav class="navbar">
-        <div class="logo">Vault <span style="font-size: 0.75rem; font-weight: normal; color: var(--primary-color); margin-left: 0.5rem; border: 1px solid var(--primary-color); padding: 0.1rem 0.5rem; border-radius: 12px;">S3 Console</span></div>
+        <div class="logo">Vault Ops Console</div>
+        <button type="button" class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false">&#9776;</button>
         <ul class="nav-links">
             <li><a href="index.html">Home</a></li>
-            <li><a href="docs.html">Documentation</a></li>
-            <li><a href="console.html" class="active" style="color: var(--primary-color); font-weight: bold;">Console</a></li>
+            <li><a href="docs.html">Docs</a></li>
+            <li><a id="nav-grafana" href="http://localhost:3000" target="_blank" rel="noopener noreferrer">Grafana</a></li>
+            <li><a id="nav-health" href="/actuator/health" target="_blank" rel="noopener noreferrer">Health</a></li>
         </ul>
     </nav>
 
-    <div class="console-container">
-        <!-- Configuration & Cluster Connection Bar -->
-        <div class="config-bar">
-            <div class="config-inputs">
-                <div class="input-group">
-                    <label for="vaultEndpoint">Target Node:</label>
-                    <input type="text" id="vaultEndpoint" value="http://localhost:8080" placeholder="http://localhost:8080">
-                </div>
-                <div class="input-group">
-                    <label for="apiKey">API Key:</label>
-                    <input type="password" id="apiKey" value="" placeholder="Enter VAULT_API_KEY (X-API-Key)">
-                </div>
-                <button class="action-btn" id="connectBtn" onclick="testConnection()">Refresh Cluster</button>
+    <main class="console-shell">
+        <div id="status-banner" class="banner" role="status" aria-live="polite"></div>
+
+        <form id="conn-form" class="conn-bar glass">
+            <div class="field" style="flex: 1.4;">
+                <label for="vault-endpoint">Cluster Endpoint</label>
+                <input id="vault-endpoint" type="url" placeholder="http://localhost:8081" required>
             </div>
-            <div>
-                <span class="status-pill online" id="connectionBadge">
-                    <span class="status-dot"></span> <span id="connectionText">Checking cluster...</span>
-                </span>
+            <div class="field" style="flex: 1.4;">
+                <label for="vault-api-key">X-API-Key (stored in session only)</label>
+                <input id="vault-api-key" type="password" autocomplete="off" placeholder="Enter scoped or admin API key">
             </div>
+            <div class="field" style="flex: 1;">
+                <label for="grafana-url">Grafana URL</label>
+                <input id="grafana-url" type="url" placeholder="http://localhost:3000">
+            </div>
+            <button type="submit" class="btn primary-btn-sm">Connect</button>
+            <span id="conn-pill" class="status-pill offline">Disconnected</span>
+        </form>
+
+        <section class="kpi-grid" aria-label="Cluster Summary">
+            <div class="kpi-card glass">
+                <div class="kpi-label">Cluster Leader</div>
+                <div id="kpi-leader" class="kpi-value">&mdash;</div>
+                <div id="kpi-term" class="kpi-sub">Term: &mdash;</div>
+            </div>
+            <div class="kpi-card glass">
+                <div class="kpi-label">Nodes Active</div>
+                <div id="kpi-nodes" class="kpi-value">&mdash;</div>
+                <div id="kpi-quorum" class="kpi-sub">Quorum: &mdash;</div>
+            </div>
+            <div class="kpi-card glass">
+                <div class="kpi-label">Objects Matched</div>
+                <div id="kpi-objects" class="kpi-value">&mdash;</div>
+                <div id="kpi-page" class="kpi-sub">Page: &mdash;</div>
+            </div>
+            <div class="kpi-card glass">
+                <div class="kpi-label">Object Size Cap</div>
+                <div class="kpi-value">5 GiB</div>
+                <div class="kpi-sub">64 MiB chunked &middot; SigV4 + REST</div>
+            </div>
+        </section>
+
+        <div class="tablist" role="tablist" aria-label="Console sections">
+            <button type="button" class="tab-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" data-tab="overview">Overview &amp; Topology</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-objects" aria-selected="false" aria-controls="panel-objects" data-tab="objects">Objects Explorer</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-access" aria-selected="false" aria-controls="panel-access" data-tab="access">Access &amp; Credentials</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-dev" aria-selected="false" aria-controls="panel-dev" data-tab="dev">S3 &amp; Observability</button>
         </div>
 
-        <!-- Metric Cards -->
-        <div class="metrics-grid">
-            <div class="metric-card">
-                <span class="metric-title">Cluster Leader</span>
-                <div class="metric-value" id="leaderNode">Node-1</div>
-                <span class="metric-sub" id="leaderAddress">vault-node-1:8080 (Term 1)</span>
-            </div>
-            <div class="metric-card">
-                <span class="metric-title">Active Ring Nodes</span>
-                <div class="metric-value" id="activeNodesCount">3 / 3</div>
-                <span class="metric-sub">Quorum satisfied (2/3 majority)</span>
-            </div>
-            <div class="metric-card">
-                <span class="metric-title">Stored Objects</span>
-                <div class="metric-value" id="totalObjectsCount">0</div>
-                <span class="metric-sub" id="totalStorageSize">0 KB in PostgreSQL & Disk</span>
-            </div>
-            <div class="metric-card">
-                <span class="metric-title">Durability Mode</span>
-                <div class="metric-value" style="color: var(--primary-color);">STANDARD</div>
-                <span class="metric-sub">N=3, W=2, R=1 (Zero-Loss)</span>
-            </div>
-        </div>
-
-        <!-- Tabbed Navigation -->
-        <div class="tabs-header">
-            <button class="tab-btn active" onclick="switchTab('objectsTab')">📁 Object Explorer (S3)</button>
-            <button class="tab-btn" onclick="switchTab('clusterTab')">🌐 Topology & Nodes</button>
-            <button class="tab-btn" onclick="switchTab('codeTab')">⚡ Code Generator & Playground</button>
-            <button class="tab-btn" onclick="switchTab('repairTab')">🛡️ Self-Repair Simulator</button>
-        </div>
-
-        <!-- TAB 1: Objects & S3 Browser -->
-        <div id="objectsTab" class="tab-content">
-            <!-- Drag and drop uploader -->
-            <div class="upload-zone" id="dropZone" onclick="document.getElementById('fileInput').click()">
-                <div class="upload-icon">☁️</div>
-                <h3>Drag & Drop files here, or click to browse</h3>
-                <p style="color: var(--text-secondary); font-size: 0.85rem; margin-top: 0.5rem;">
-                    Payload streams directly into 64 MiB replicated chunks with on-the-fly SHA-256 verification (Max 5 GiB).
-                </p>
-                <div class="upload-options" onclick="event.stopPropagation()">
-                    <div class="input-group">
-                        <label for="durabilitySelect">Durability Tier:</label>
-                        <select id="durabilitySelect">
-                            <option value="STANDARD" selected>STANDARD (N=3, W=2 - High Safety)</option>
-                            <option value="CRITICAL">CRITICAL (N=5, W=3 - Max Protection)</option>
-                            <option value="TEMPORARY">TEMPORARY (N=1, W=1 - High Speed)</option>
-                        </select>
-                    </div>
-                    <div class="input-group">
-                        <label for="bucketPrefix">Bucket / Prefix:</label>
-                        <input type="text" id="bucketPrefix" value="default" style="width: 120px;">
-                    </div>
+        <section id="panel-overview" class="panel glass" role="tabpanel" aria-labelledby="tab-overview">
+            <div class="toolbar" style="justify-content: space-between; align-items: center;">
+                <h2 style="margin: 0;">Live Cluster Topology</h2>
+                <div>
+                    <button type="button" id="btn-refresh-cluster" class="btn-xs primary">Refresh Topology</button>
+                    <a id="link-cluster-json" href="#" target="_blank" rel="noopener noreferrer" class="btn-xs" style="text-decoration: none;">Health Endpoint</a>
                 </div>
-                <input type="file" id="fileInput" style="display: none;" onchange="handleFileSelect(event)">
+            </div>
+            <div id="node-grid" class="node-grid">
+                <p style="color: var(--text-secondary);">Connect with a valid API key to inspect live node status, leader lease term, heartbeats, and disk headroom.</p>
+            </div>
+        </section>
+
+        <section id="panel-objects" class="panel glass" role="tabpanel" aria-labelledby="tab-objects" hidden>
+            <div class="toolbar">
+                <div class="field" style="flex: 1.2;">
+                    <label for="upload-prefix">Upload Prefix / Bucket</label>
+                    <input id="upload-prefix" type="text" value="default/" placeholder="bucket/folder/">
+                </div>
+                <div class="field" style="flex: 0.7;">
+                    <label for="upload-tier">Durability Tier</label>
+                    <select id="upload-tier">
+                        <option value="STANDARD" selected>STANDARD (N=3, W=2)</option>
+                        <option value="CRITICAL">CRITICAL (N=5, W=3)</option>
+                        <option value="TEMPORARY">TEMPORARY (N=1, W=1)</option>
+                    </select>
+                </div>
             </div>
 
-            <!-- Objects Table -->
-            <div class="table-card">
-                <div class="table-header-bar">
-                    <h3 style="font-size: 1.1rem; font-weight: 700;">Stored Files & Blobs</h3>
-                    <div style="display: flex; gap: 0.75rem;">
-                        <input type="text" id="searchFilter" class="search-box" placeholder="Filter by name..." oninput="filterObjects()">
-                        <button class="action-btn" onclick="fetchObjects()">🔄 Refresh List</button>
-                    </div>
+            <div id="drop-zone" class="upload-zone" role="button" tabindex="0" aria-label="Upload files by clicking or dragging and dropping">
+                <p style="font-weight: 700; margin-bottom: 0.25rem;">Drag &amp; drop one or more files here, or click to select</p>
+                <p style="font-size: 0.8rem; color: var(--text-secondary); margin: 0;">Streams via native REST PUT with per-upload X-Idempotency-Key (max 5 GiB per object).</p>
+                <input id="file-input" type="file" multiple hidden>
+                <div id="upload-progress-wrap" class="progress-wrap" hidden><div id="upload-progress-bar" class="progress-bar"></div></div>
+                <div id="upload-status" style="font-size: 0.8rem; color: var(--text-secondary); margin-top: 0.45rem;"></div>
+            </div>
+
+            <div class="toolbar">
+                <div class="field" style="flex: 1.6;">
+                    <label for="search-prefix">Filter by Prefix (Server-Side)</label>
+                    <input id="search-prefix" type="text" placeholder="e.g. default/ or reports/">
                 </div>
-                <table class="vault-table">
+                <div class="field" style="flex: 0.5; min-width: 110px;">
+                    <label for="page-limit">Page Size</label>
+                    <select id="page-limit">
+                        <option value="25">25</option>
+                        <option value="50" selected>50</option>
+                        <option value="100">100</option>
+                    </select>
+                </div>
+                <button type="button" id="btn-search-objects" class="btn primary-btn-sm">Refresh List</button>
+            </div>
+
+            <div class="table-scroll">
+                <table>
                     <thead>
                         <tr>
-                            <th>Object Key / Name</th>
+                            <th>Object Key</th>
                             <th>Version</th>
                             <th>Size</th>
-                            <th>Durability</th>
-                            <th>SHA-256 Checksum</th>
+                            <th>Tier</th>
+                            <th>Layout</th>
+                            <th>SHA-256</th>
                             <th>Actions</th>
                         </tr>
                     </thead>
-                    <tbody id="objectsTableBody">
-                        <!-- Populated by JavaScript -->
+                    <tbody id="objects-tbody">
+                        <tr><td colspan="7" style="color: var(--text-secondary);">Not connected yet.</td></tr>
                     </tbody>
                 </table>
             </div>
-        </div>
-
-        <!-- TAB 2: Cluster Topology -->
-        <div id="clusterTab" class="tab-content" style="display: none;">
-            <div class="nodes-grid" id="nodesContainer">
-                <!-- Node Cards populated dynamically -->
-            </div>
-        </div>
-
-        <!-- TAB 3: Code Generator -->
-        <div id="codeTab" class="tab-content" style="display: none;">
-            <div class="table-card" style="padding: 1.5rem;">
-                <h3 style="margin-bottom: 0.5rem;">Interactive S3 & REST Code Generator</h3>
-                <p style="color: var(--text-secondary); font-size: 0.9rem; margin-bottom: 1.5rem;">
-                    Integrate your applications with Vault in seconds using standard S3 SDKs or native HTTP clients.
-                </p>
-
-                <div class="input-group" style="margin-bottom: 1rem;">
-                    <label for="selectedSnippetObject">Choose Sample File:</label>
-                    <select id="selectedSnippetObject" onchange="updateCodeSnippets()">
-                        <option value="avatar.png">avatar.png</option>
-                        <option value="dataset.parquet">dataset.parquet</option>
-                        <option value="invoice-2026.pdf">invoice-2026.pdf</option>
-                    </select>
-                </div>
-
-                <div style="display: flex; gap: 0.5rem; margin-bottom: 1rem;">
-                    <button class="action-btn" onclick="showSnippetLang('awscli')">AWS CLI</button>
-                    <button class="action-btn" onclick="showSnippetLang('python')">Python (Boto3)</button>
-                    <button class="action-btn" onclick="showSnippetLang('curl')">cURL (Native API)</button>
-                    <button class="action-btn" onclick="showSnippetLang('nodejs')">Node.js (AWS SDK v3)</button>
-                </div>
-
-                <div class="code-container">
-                    <button class="copy-code-btn" onclick="copySnippet()">Copy</button>
-                    <pre><code id="snippetCode"># Generating snippet...</code></pre>
+            <div class="pagination">
+                <span id="pagination-info">&mdash;</span>
+                <div>
+                    <button type="button" id="btn-prev-page" class="btn-xs" disabled>Prev</button>
+                    <button type="button" id="btn-next-page" class="btn-xs" disabled>Next</button>
                 </div>
             </div>
-        </div>
+        </section>
 
-        <!-- TAB 4: Self-Repair Simulator -->
-        <div id="repairTab" class="tab-content" style="display: none;">
-            <div class="table-card" style="padding: 1.5rem;">
-                <h3 style="margin-bottom: 0.5rem;">Bit-Rot & Read-Repair Simulation</h3>
-                <p style="color: var(--text-secondary); font-size: 0.9rem; margin-bottom: 1.5rem;">
-                    Vault continuously guarantees data integrity. See what happens when a disk experiences silent byte corruption.
-                </p>
-
-                <div style="background: rgba(0,0,0,0.4); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 1.5rem; margin-bottom: 1.5rem;">
-                    <h4 style="color: var(--primary-color); margin-bottom: 0.5rem;">1. How Bit-Rot is Detected</h4>
-                    <p style="color: var(--text-secondary); font-size: 0.85rem;">
-                        Every object uploaded has its cryptographic SHA-256 stored in PostgreSQL. Before serving any read, a node verifies the full local FileChannel SHA-256 and expected size before returning HTTP 200—corrupt bytes are never sent.
-                    </p>
+        <section id="panel-access" class="panel glass" role="tabpanel" aria-labelledby="tab-access" hidden>
+            <p style="color: var(--text-secondary); font-size: 0.86rem; margin-bottom: 1.25rem;">Requires an <code>admin</code>-scoped API key. Secrets are returned once upon creation and never stored in browser history.</p>
+            <div class="grid-2">
+                <div>
+                    <h3 style="margin-bottom: 0.75rem;">API Keys (<code>/api/v1/admin/keys</code>)</h3>
+                    <form id="create-api-key-form" class="toolbar" style="margin-bottom: 0.75rem;">
+                        <div class="field">
+                            <label for="new-api-key-name">Key Name</label>
+                            <input id="new-api-key-name" type="text" placeholder="ci-reader" required>
+                        </div>
+                        <div class="scope-group" role="group" aria-label="API Key scopes">
+                            <label><input type="checkbox" name="api-scope" value="read" checked>read</label>
+                            <label><input type="checkbox" name="api-scope" value="write">write</label>
+                            <label><input type="checkbox" name="api-scope" value="admin">admin</label>
+                        </div>
+                        <button type="submit" class="btn primary-btn-sm">Issue API Key</button>
+                    </form>
+                    <div class="table-scroll">
+                        <table>
+                            <thead><tr><th>Name</th><th>Scopes</th><th>Status</th><th>Action</th></tr></thead>
+                            <tbody id="api-keys-tbody"><tr><td colspan="4" style="color: var(--text-secondary);">Load after connecting with an admin key.</td></tr></tbody>
+                        </table>
+                    </div>
                 </div>
-
-                <div style="background: rgba(0,0,0,0.4); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 1.5rem; margin-bottom: 1.5rem;">
-                    <h4 style="color: var(--primary-color); margin-bottom: 0.5rem;">2. Peer Fallback &amp; Stage-Verify Repair</h4>
-                    <p style="color: var(--text-secondary); font-size: 0.85rem;">
-                        If the local copy is missing or fails pre-verification, the node transparently streams a copy from a healthy peer into a staged temp file, verifies SHA-256 before serving HTTP 200, and installs the verified repair asynchronously.
-                    </p>
+                <div>
+                    <h3 style="margin-bottom: 0.75rem;">S3 SigV4 Credentials (<code>/api/v1/admin/s3-credentials</code>)</h3>
+                    <form id="create-s3-cred-form" class="toolbar" style="margin-bottom: 0.75rem;">
+                        <div class="field">
+                            <label for="new-s3-cred-name">Credential Name</label>
+                            <input id="new-s3-cred-name" type="text" placeholder="aws-cli-app" required>
+                        </div>
+                        <div class="scope-group" role="group" aria-label="S3 credential scopes">
+                            <label><input type="checkbox" name="s3-scope" value="read" checked>read</label>
+                            <label><input type="checkbox" name="s3-scope" value="write" checked>write</label>
+                            <label><input type="checkbox" name="s3-scope" value="admin">admin</label>
+                        </div>
+                        <button type="submit" class="btn primary-btn-sm">Issue S3 Keypair</button>
+                    </form>
+                    <div class="table-scroll">
+                        <table>
+                            <thead><tr><th>Name / Access Key</th><th>Scopes</th><th>Status</th><th>Action</th></tr></thead>
+                            <tbody id="s3-creds-tbody"><tr><td colspan="4" style="color: var(--text-secondary);">Load after connecting with an admin key.</td></tr></tbody>
+                        </table>
+                    </div>
                 </div>
-
-                <button class="btn primary-btn" onclick="simulateCorruptionDemo()">Simulate Bit-Rot & Repair Scenario</button>
-                <div id="repairLog" style="margin-top: 1rem; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; color: #27c93f;"></div>
             </div>
+        </section>
+
+        <section id="panel-dev" class="panel glass" role="tabpanel" aria-labelledby="tab-dev" hidden>
+            <div class="toolbar" style="justify-content: space-between; align-items: center;">
+                <h2 style="margin: 0;">S3 SigV4, REST Snippets &amp; Observability</h2>
+                <div>
+                    <a id="dev-grafana-link" href="http://localhost:3000" target="_blank" rel="noopener noreferrer" class="btn primary-btn-sm" style="text-decoration: none;">Open Grafana</a>
+                    <a href="docs.html" class="btn secondary-btn" style="text-decoration: none;">Full API Docs</a>
+                </div>
+            </div>
+            <p style="color: var(--text-secondary); font-size: 0.85rem;">Metrics (<code>/actuator/metrics</code> &amp; <code>/actuator/prometheus</code>) are isolated on internal port <code>8090</code> and scraped by Prometheus into Grafana. Native errors use <code>{"code","message","requestId"}</code>; S3 errors use XML with <code>RequestId</code>.</p>
+            <div style="margin-top: 1rem;">
+                <strong>AWS CLI (SigV4)</strong>
+                <button type="button" class="btn-xs" data-copy-target="snippet-aws">Copy</button>
+                <pre id="snippet-aws" class="snippet"></pre>
+            </div>
+            <div style="margin-top: 1rem;">
+                <strong>Python boto3 (SigV4)</strong>
+                <button type="button" class="btn-xs" data-copy-target="snippet-boto3">Copy</button>
+                <pre id="snippet-boto3" class="snippet"></pre>
+            </div>
+            <div style="margin-top: 1rem;">
+                <strong>Native REST Upload (<code>X-API-Key</code>)</strong>
+                <button type="button" class="btn-xs" data-copy-target="snippet-curl">Copy</button>
+                <pre id="snippet-curl" class="snippet"></pre>
+            </div>
+        </section>
+    </main>
+
+    <div id="modal-backdrop" class="modal-backdrop" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+            <div class="modal-head">
+                <h3 id="modal-title" style="margin: 0; color: var(--primary-color);">Details</h3>
+                <button type="button" id="modal-close" class="btn-xs" aria-label="Close dialog">Close</button>
+            </div>
+            <div id="modal-body"></div>
         </div>
     </div>
-
-    <!-- Preview Modal -->
-    <div class="modal-overlay" id="previewModal">
-        <div class="modal-box">
-            <div class="modal-header">
-                <h3 id="modalTitle">File Preview</h3>
-                <button class="modal-close" onclick="closeModal()">&times;</button>
-            </div>
-            <div class="modal-body" id="modalContent">
-                <!-- Content injected here -->
-            </div>
-        </div>
-    </div>
-
-    <footer>
-        <p>&copy; 2026 Vault Distributed Storage Console. Built with PostgreSQL metadata &amp; SHA-256 verified disk streaming.</p>
-    </footer>
 
     <script>
-        // In-memory demo/active state
-        let objectsList = [];
-        let clusterState = {
-            leaderId: "11111111-1111-1111-1111-111111111111",
-            leaderAddress: "localhost:8080",
-            term: 1,
-            nodes: [
-                { nodeId: "11111111-1111-1111-1111-111111111111", address: "localhost:8081", isLeader: true, status: "HEALTHY", replicas: 14 },
-                { nodeId: "22222222-2222-2222-2222-222222222222", address: "localhost:8082", isLeader: false, status: "HEALTHY", replicas: 14 },
-                { nodeId: "33333333-3333-3333-3333-333333333333", address: "localhost:8083", isLeader: false, status: "HEALTHY", replicas: 14 }
-            ]
-        };
-        let currentSnippetLang = 'awscli';
+        (function () {
+            'use strict';
 
-        // Sample initial data if server has 0 objects
-        const sampleObjects = [
-            { objectId: "documents/capstone-report.pdf", version: 1, size: 2457600, tier: "CRITICAL", checksum: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", contentType: "application/pdf" },
-            { objectId: "images/architecture-diagram.png", version: 1, size: 1048576, tier: "STANDARD", checksum: "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4", contentType: "image/png" },
-            { objectId: "data/benchmark-results.json", version: 2, size: 143360, tier: "STANDARD", checksum: "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8", contentType: "application/json" }
-        ];
+            var state = {
+                endpoint: '',
+                apiKey: '',
+                grafanaUrl: '',
+                page: 0,
+                totalPages: 0
+            };
 
-        function getBaseUrl() {
-            return document.getElementById('vaultEndpoint').value.replace(/\/+$/, '');
-        }
+            function defaultEndpoint() {
+                if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+                    return window.location.origin;
+                }
+                return 'http://localhost:8081';
+            }
 
-        function getApiKey() {
-            return document.getElementById('apiKey').value;
-        }
+            function defaultGrafana() {
+                var host = window.location.hostname || 'localhost';
+                return (window.location.protocol === 'https:' ? 'https://' : 'http://') + host + ':3000';
+            }
 
-        async function testConnection() {
-            const badge = document.getElementById('connectionBadge');
-            const badgeText = document.getElementById('connectionText');
-            badgeText.textContent = "Connecting...";
+            function el(tag, attrs, children) {
+                var node = document.createElement(tag);
+                if (attrs) {
+                    Object.keys(attrs).forEach(function (k) {
+                        var v = attrs[k];
+                        if (v === null || v === undefined) return;
+                        if (k === 'text') node.textContent = String(v);
+                        else if (k === 'className') node.className = String(v);
+                        else if (k === 'style') node.setAttribute('style', String(v));
+                        else node.setAttribute(k, String(v));
+                    });
+                }
+                if (children) {
+                    children.forEach(function (c) {
+                        if (c !== null && c !== undefined) {
+                            node.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+                        }
+                    });
+                }
+                return node;
+            }
 
-            try {
-                const response = await fetch(`${getBaseUrl()}/api/v1/cluster/status`, {
-                    headers: { 'X-API-Key': getApiKey() }
+            function clear(node) {
+                while (node.firstChild) node.removeChild(node.firstChild);
+            }
+
+            function showBanner(msg, kind) {
+                var b = document.getElementById('status-banner');
+                b.textContent = msg;
+                b.className = 'banner show ' + (kind || 'info');
+            }
+
+            function setConnPill(text, cls) {
+                var pill = document.getElementById('conn-pill');
+                pill.textContent = text;
+                pill.className = 'status-pill ' + cls;
+            }
+
+            function fmtBytes(n) {
+                if (typeof n !== 'number' || !isFinite(n) || n < 0) return '—';
+                if (n < 1024) return n + ' B';
+                var units = ['KiB', 'MiB', 'GiB', 'TiB'];
+                var v = n;
+                var i = -1;
+                while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+                return v.toFixed(v >= 10 ? 1 : 2) + ' ' + units[i];
+            }
+
+            function copyText(text) {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(text).then(function () {
+                        showBanner('Copied to clipboard.', 'success');
+                    }).catch(function () {
+                        showBanner('Clipboard blocked by browser — select and copy manually.', 'error');
+                    });
+                } else {
+                    showBanner('Clipboard API unavailable — select and copy manually.', 'error');
+                }
+            }
+
+            function apiFetch(path, options) {
+                var opts = Object.assign({}, options || {});
+                var headers = new Headers(opts.headers || {});
+                if (state.apiKey) headers.set('X-API-Key', state.apiKey);
+                opts.headers = headers;
+                return fetch(state.endpoint + path, opts);
+            }
+
+            function openModal(title, contentNode) {
+                document.getElementById('modal-title').textContent = title;
+                var body = document.getElementById('modal-body');
+                clear(body);
+                body.appendChild(contentNode);
+                document.getElementById('modal-backdrop').hidden = false;
+                document.getElementById('modal-close').focus();
+            }
+
+            function closeModal() {
+                document.getElementById('modal-backdrop').hidden = true;
+                clear(document.getElementById('modal-body'));
+            }
+
+            function updateSnippets() {
+                var ep = state.endpoint || defaultEndpoint();
+                var grafana = state.grafanaUrl || defaultGrafana();
+                ['nav-grafana', 'dev-grafana-link'].forEach(function (id) {
+                    var a = document.getElementById(id);
+                    if (a) a.href = grafana;
                 });
+                var health = document.getElementById('nav-health');
+                if (health) health.href = ep + '/actuator/health';
+                var cHealth = document.getElementById('link-cluster-json');
+                if (cHealth) cHealth.href = ep + '/actuator/health';
 
-                if (response.ok) {
-                    const data = await response.json();
-                    badge.className = "status-pill online";
-                    badgeText.textContent = "Connected (Online)";
-                    clusterState.leaderId = data.leaderId;
-                    clusterState.leaderAddress = data.leaderAddress;
-                    clusterState.term = data.term || 1;
-                    if (data.nodes && data.nodes.length > 0) {
-                        clusterState.nodes = data.nodes;
+                document.getElementById('snippet-aws').textContent =
+                    'export AWS_ACCESS_KEY_ID="<your-issued-access-key>"\n' +
+                    'export AWS_SECRET_ACCESS_KEY="<your-issued-secret-key>"\n' +
+                    'export AWS_DEFAULT_REGION="us-east-1"\n' +
+                    'aws --endpoint-url ' + ep + '/s3 s3 cp ./file.bin s3://my-bucket/file.bin\n' +
+                    'aws --endpoint-url ' + ep + '/s3 s3 ls s3://my-bucket/';
+
+                document.getElementById('snippet-boto3').textContent =
+                    'import boto3\n' +
+                    's3 = boto3.client(\n' +
+                    '    "s3",\n' +
+                    '    endpoint_url="' + ep + '/s3",\n' +
+                    '    region_name="us-east-1",\n' +
+                    '    aws_access_key_id="<your-issued-access-key>",\n' +
+                    '    aws_secret_access_key="<your-issued-secret-key>",\n' +
+                    ')\n' +
+                    's3.put_object(Bucket="my-bucket", Key="hello.txt", Body=b"hello vault")';
+
+                document.getElementById('snippet-curl').textContent =
+                    'curl -X PUT -L "' + ep + '/api/v1/objects?key=default/hello.txt" \\\n' +
+                    '  -H "X-API-Key: $VAULT_API_KEY" \\\n' +
+                    '  -H "X-Idempotency-Key: $(uuidgen)" \\\n' +
+                    '  -H "Content-Type: application/octet-stream" \\\n' +
+                    '  --data-binary @hello.txt';
+            }
+
+            function switchTab(tabName) {
+                document.querySelectorAll('.tab-btn').forEach(function (btn) {
+                    var active = btn.getAttribute('data-tab') === tabName;
+                    btn.setAttribute('aria-selected', String(active));
+                    document.getElementById('panel-' + btn.getAttribute('data-tab')).hidden = !active;
+                });
+                if (tabName === 'access' && state.apiKey) {
+                    loadAccessTables();
+                }
+            }
+
+            function fetchClusterStatus() {
+                if (!state.apiKey) {
+                    setConnPill('Key Required', 'offline');
+                    return Promise.resolve();
+                }
+                return apiFetch('/api/v1/cluster/status').then(function (resp) {
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status + ' loading cluster status');
+                    return resp.json();
+                }).then(function (data) {
+                    setConnPill(data.quorumSatisfied ? 'Connected (Quorum OK)' : 'Degraded Quorum',
+                        data.quorumSatisfied ? 'online' : 'warn');
+                    document.getElementById('kpi-leader').textContent = data.leaderAddress || 'UNKNOWN';
+                    document.getElementById('kpi-term').textContent = 'Term: ' + (data.term !== undefined ? data.term : '—');
+                    document.getElementById('kpi-nodes').textContent =
+                        (data.activeNodeCount !== undefined ? data.activeNodeCount : '—') + ' / ' +
+                        (data.totalNodeCount !== undefined ? data.totalNodeCount : '—');
+                    document.getElementById('kpi-quorum').textContent =
+                        data.quorumSatisfied
+                            ? 'Quorum met (need ' + (data.quorumRequired || 2) + ')'
+                            : 'Quorum NOT met (need ' + (data.quorumRequired || 2) + ')';
+
+                    var grid = document.getElementById('node-grid');
+                    clear(grid);
+                    var nodes = Array.isArray(data.nodes) ? data.nodes : [];
+                    if (!nodes.length) {
+                        grid.appendChild(el('p', { style: 'color: var(--text-secondary);', text: 'No nodes registered.' }));
+                        return;
                     }
-                    renderClusterView();
-                    fetchObjects();
-                } else {
-                    showDisconnectedState(`Auth / Server Error (HTTP ${response.status})`);
-                }
-            } catch (err) {
-                showDisconnectedState("Disconnected (Node unreachable)");
-            }
-        }
-
-        function showDisconnectedState(statusText) {
-            const badge = document.getElementById('connectionBadge');
-            const badgeText = document.getElementById('connectionText');
-            badge.className = "status-pill offline";
-            badgeText.textContent = statusText;
-            objectsList = [];
-            renderObjectsTable(objectsList);
-        }
-
-        async function fetchObjects() {
-            try {
-                const response = await fetch(`${getBaseUrl()}/api/v1/objects?limit=100`, {
-                    headers: { 'X-API-Key': getApiKey() }
+                    nodes.forEach(function (n) {
+                        var status = String(n.status || 'UNKNOWN');
+                        var pillCls = status === 'UP' ? 'online' : (status === 'DOWN' ? 'offline' : 'warn');
+                        var card = el('div', { className: 'node-card' }, [
+                            el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.5rem;' }, [
+                                el('strong', { text: n.address || n.nodeId }),
+                                el('span', { className: 'status-pill ' + pillCls, text: n.isLeader ? status + ' · LEADER' : status })
+                            ]),
+                            el('div', { className: 'kpi-sub', text: 'ID: ' + n.nodeId }),
+                            el('div', { className: 'kpi-sub', text: 'Last Heartbeat: ' + (n.lastHeartbeat || 'n/a') })
+                        ]);
+                        if (typeof n.diskTotalBytes === 'number' && n.diskTotalBytes > 0) {
+                            var used = Math.max(0, n.diskTotalBytes - (n.diskUsableBytes || 0));
+                            var pct = Math.min(100, Math.round((used / n.diskTotalBytes) * 100));
+                            card.appendChild(el('div', { className: 'kpi-sub', style: 'margin-top:0.45rem;',
+                                text: 'Disk Free: ' + fmtBytes(n.diskUsableBytes) + ' / ' + fmtBytes(n.diskTotalBytes) + ' (' + pct + '% used)' }));
+                            var fill = el('div', { className: 'disk-fill', style: 'width:' + pct + '%;' });
+                            card.appendChild(el('div', { className: 'disk-track' }, [fill]));
+                        }
+                        grid.appendChild(card);
+                    });
+                }).catch(function (err) {
+                    setConnPill('Error', 'offline');
+                    showBanner('Cluster status error: ' + err.message, 'error');
                 });
-                if (response.ok) {
-                    const data = await response.json();
-                    objectsList = Array.isArray(data) ? data : (data.objects || []);
-                } else {
-                    objectsList = [];
-                }
-            } catch (e) {
-                objectsList = [];
             }
-            renderObjectsTable(objectsList);
-        }
 
-        function renderObjectsTable(list) {
-            const tbody = document.getElementById('objectsTableBody');
-            tbody.innerHTML = '';
+            function fetchObjects(pageOverride) {
+                if (!state.apiKey) return Promise.resolve();
+                if (typeof pageOverride === 'number') state.page = Math.max(0, pageOverride);
+                var prefix = document.getElementById('search-prefix').value.trim();
+                var limit = parseInt(document.getElementById('page-limit').value, 10) || 50;
+                var q = '?prefix=' + encodeURIComponent(prefix) + '&limit=' + limit + '&page=' + state.page;
+                return apiFetch('/api/v1/objects' + q).then(function (resp) {
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status + ' listing objects');
+                    return resp.json();
+                }).then(function (data) {
+                    var tbody = document.getElementById('objects-tbody');
+                    clear(tbody);
+                    var items = Array.isArray(data.objects) ? data.objects : [];
+                    var total = typeof data.total === 'number' ? data.total : items.length;
+                    state.page = typeof data.page === 'number' ? data.page : state.page;
+                    state.totalPages = typeof data.totalPages === 'number' ? data.totalPages : Math.max(1, Math.ceil(total / limit));
 
-            let totalBytes = 0;
-            list.forEach(obj => {
-                totalBytes += obj.size || 0;
-                const tr = document.createElement('tr');
-                const truncatedHash = obj.checksum ? obj.checksum.substring(0, 16) + '...' : 'pending';
-                const formattedSize = formatBytes(obj.size || 0);
+                    document.getElementById('kpi-objects').textContent = String(total);
+                    document.getElementById('kpi-page').textContent = 'Page ' + (state.page + 1) + ' of ' + Math.max(1, state.totalPages);
+                    document.getElementById('pagination-info').textContent =
+                        'Showing ' + items.length + ' of ' + total + ' objects';
+                    document.getElementById('btn-prev-page').disabled = state.page <= 0;
+                    document.getElementById('btn-next-page').disabled = state.page + 1 >= state.totalPages;
 
-                tr.innerHTML = `
-                    <td style="font-weight: 600; font-family: 'JetBrains Mono', monospace;">
-                        📄 ${escapeHtml(obj.objectId)}
-                    </td>
-                    <td><span style="font-family: 'JetBrains Mono'; color: var(--secondary-color);">v${obj.version || 1}</span></td>
-                    <td>${formattedSize}</td>
-                    <td><span class="tier-badge tier-${obj.tier || 'STANDARD'}">${obj.tier || 'STANDARD'}</span></td>
-                    <td style="font-family: 'JetBrains Mono'; font-size: 0.8rem; color: var(--text-secondary);" title="${obj.checksum}">
-                        ${truncatedHash}
-                    </td>
-                    <td>
-                        <button class="action-btn" style="border-color: var(--primary-color); color: var(--primary-color);" onclick="inspectObject('${escapeHtml(obj.objectId)}')">🔬 Health Inspector</button>
-                        <button class="action-btn" onclick="previewObject('${escapeHtml(obj.objectId)}')">👁️ Preview</button>
-                        <button class="action-btn" onclick="downloadObject('${escapeHtml(obj.objectId)}')">⬇️ Download</button>
-                        <button class="action-btn delete-btn" onclick="deleteObject('${escapeHtml(obj.objectId)}')">🗑️ Delete</button>
-                    </td>
-                `;
-                tbody.appendChild(tr);
-            });
+                    if (!items.length) {
+                        tbody.appendChild(el('tr', null, [
+                            el('td', { colspan: '7', style: 'color: var(--text-secondary);', text: 'No ACTIVE objects match this prefix.' })
+                        ]));
+                        return;
+                    }
 
-            document.getElementById('totalObjectsCount').textContent = list.length;
-            document.getElementById('totalStorageSize').textContent = `${formatBytes(totalBytes)} stored across cluster`;
-        }
+                    items.forEach(function (obj) {
+                        var sha = String(obj.checksum || '');
+                        var btnInspect = el('button', { type: 'button', className: 'btn-xs primary', text: 'Inspect' });
+                        btnInspect.addEventListener('click', function () { inspectObject(obj.objectId); });
+                        var btnPreview = el('button', { type: 'button', className: 'btn-xs', text: 'Preview' });
+                        btnPreview.addEventListener('click', function () { previewObject(obj); });
+                        var btnDownload = el('button', { type: 'button', className: 'btn-xs', text: 'Download' });
+                        btnDownload.addEventListener('click', function () { downloadObject(obj.objectId); });
+                        var btnDelete = el('button', { type: 'button', className: 'btn-xs danger', text: 'Delete' });
+                        btnDelete.addEventListener('click', function () { confirmDeleteObject(obj.objectId); });
 
-        function renderClusterView() {
-            document.getElementById('leaderNode').textContent = clusterState.leaderId ? clusterState.leaderId.substring(0, 8) : "Node-1";
-            document.getElementById('leaderAddress').textContent = `${clusterState.leaderAddress || 'vault-node-1'} (Term ${clusterState.term})`;
-            document.getElementById('activeNodesCount').textContent = `${clusterState.nodes.length} / 3`;
-
-            const container = document.getElementById('nodesContainer');
-            container.innerHTML = '';
-
-            clusterState.nodes.forEach((node, idx) => {
-                const card = document.createElement('div');
-                card.className = "node-card";
-                const isLeader = node.isLeader || (node.nodeId === clusterState.leaderId);
-
-                card.innerHTML = `
-                    <div class="node-header">
-                        <div class="node-title">
-                            🖥️ Node ${idx + 1}
-                        </div>
-                        <span class="status-pill ${isLeader ? 'online' : 'online'}">
-                            ${isLeader ? '👑 LEADER' : 'FOLLOWER'}
-                        </span>
-                    </div>
-                    <div style="font-family: 'JetBrains Mono'; font-size: 0.85rem; color: var(--text-secondary);">
-                        <div><strong>Address:</strong> ${escapeHtml(node.address)}</div>
-                        <div style="margin-top: 0.25rem;"><strong>Node ID:</strong> ${escapeHtml(node.nodeId.substring(0, 18))}...</div>
-                        <div style="margin-top: 0.25rem;"><strong>Status:</strong> ${escapeHtml(node.status || 'UP')}</div>
-                    </div>
-                    <div style="border-top: 1px solid var(--border-subtle); padding-top: 0.75rem; font-size: 0.8rem; color: var(--secondary-color);">
-                        ${node.replicas != null ? `Storage Engine: Local Disk (${node.replicas} replicas hosted)` : 'Storage Engine: Local Disk (Hash-Sharded)'}
-                    </div>
-                `;
-                container.appendChild(card);
-            });
-        }
-
-        async function handleFileSelect(e) {
-            const files = e.target.files;
-            if (!files || files.length === 0) return;
-            const apiKey = getApiKey();
-            if (!apiKey) {
-                alert("Enter your VAULT_API_KEY (X-API-Key) before uploading.");
-                return;
-            }
-            const file = files[0];
-            const tier = document.getElementById('durabilitySelect').value;
-            const prefix = document.getElementById('bucketPrefix').value.trim() || 'default';
-            const objectKey = `${prefix}/${file.name}`;
-            const uploadUrl = `${getBaseUrl()}/api/v1/objects?key=${encodeURIComponent(objectKey)}`;
-
-            try {
-                const response = await fetch(uploadUrl, {
-                    method: 'PUT',
-                    headers: {
-                        'X-API-Key': apiKey,
-                        'X-Vault-Durability': tier,
-                        'Content-Type': file.type || 'application/octet-stream'
-                    },
-                    body: file
+                        tbody.appendChild(el('tr', null, [
+                            el('td', { className: 'mono', text: obj.objectId }),
+                            el('td', { className: 'mono', text: 'v' + (obj.version !== undefined ? obj.version : '?') }),
+                            el('td', { className: 'mono', text: fmtBytes(obj.size) }),
+                            el('td', { text: obj.tier || 'STANDARD' }),
+                            el('td', { className: 'mono', text: obj.chunked ? obj.chunkCount + ' chunks' : 'single' }),
+                            el('td', { className: 'mono', title: sha, text: sha.length > 12 ? sha.slice(0, 12) + '…' : sha }),
+                            el('td', null, [btnInspect, btnPreview, btnDownload, btnDelete])
+                        ]));
+                    });
+                }).catch(function (err) {
+                    setConnPill('Error', 'offline');
+                    showBanner('Object list error: ' + err.message, 'error');
                 });
+            }
 
-                if (response.ok) {
-                    alert(`Upload successful! ${objectKey} written with ${tier} durability.`);
-                    await fetchObjects();
-                } else {
-                    const errBody = await response.text();
-                    alert(`Upload failed (HTTP ${response.status}): ${errBody || response.statusText}`);
+            function inspectObject(objectId) {
+                apiFetch('/api/v1/objects/inspect?key=' + encodeURIComponent(objectId)).then(function (resp) {
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                    return resp.json();
+                }).then(function (data) {
+                    var wrap = el('div');
+                    var healthCls = data.degradedPlacement ? 'warn' : 'online';
+                    var healthLabel = data.degradedPlacement
+                        ? 'DEGRADED (' + data.healthyReplicas + '/' + data.expectedReplicas + ' healthy)'
+                        : 'HEALTHY (' + data.healthyReplicas + '/' + data.expectedReplicas + ' healthy)';
+                    wrap.appendChild(el('div', { className: 'status-pill ' + healthCls, style: 'margin-bottom:0.85rem;', text: healthLabel }));
+
+                    var metaLines = [
+                        ['Object Key', data.objectId],
+                        ['Version / Status', 'v' + data.version + ' · ' + data.status],
+                        ['Size / Tier', fmtBytes(data.sizeBytes) + ' · ' + data.durabilityTier],
+                        ['Layout', data.chunked ? 'Chunked (' + data.chunkCount + ' chunks)' : 'Single-file'],
+                        ['SHA-256 (Metadata)', data.checksumSha256 || '—'],
+                        ['Storage Path', data.storagePath || '—'],
+                        ['Created At', data.createdAt || '—']
+                    ];
+                    metaLines.forEach(function (pair) {
+                        wrap.appendChild(el('div', { style: 'margin-bottom:0.35rem;font-size:0.84rem;' }, [
+                            el('strong', { text: pair[0] + ': ' }),
+                            el('span', { className: 'mono', text: String(pair[1]) })
+                        ]));
+                    });
+
+                    var tableWrap = el('div', { className: 'table-scroll', style: 'margin-top:0.85rem;' });
+                    var tbl = el('table');
+                    tbl.appendChild(el('thead', null, [el('tr', null, [
+                        el('th', { text: 'Node Address' }),
+                        el('th', { text: 'Node ID' }),
+                        el('th', { text: 'Status' }),
+                        el('th', { text: 'Chunks' })
+                    ])]));
+                    var tb = el('tbody');
+                    (data.replicaLocations || []).forEach(function (loc) {
+                        var chunksText = (loc.healthyChunks !== undefined && loc.expectedChunks !== undefined)
+                            ? loc.healthyChunks + '/' + loc.expectedChunks
+                            : (loc.verified ? 'verified' : 'unverified');
+                        tb.appendChild(el('tr', null, [
+                            el('td', { className: 'mono', text: loc.address || '(unknown)' }),
+                            el('td', { className: 'mono', text: loc.nodeId }),
+                            el('td', { text: loc.status }),
+                            el('td', { className: 'mono', text: chunksText })
+                        ]));
+                    });
+                    tbl.appendChild(tb);
+                    tableWrap.appendChild(tbl);
+                    wrap.appendChild(tableWrap);
+                    wrap.appendChild(el('p', { style: 'font-size:0.76rem;color:var(--text-secondary);margin-top:0.75rem;',
+                        text: 'Note: /inspect reports PostgreSQL replica tracking state; downloads always verify live disk SHA-256 checksums before serving.' }));
+                    openModal('Replica Health Inspector', wrap);
+                }).catch(function (err) {
+                    showBanner('Inspect failed: ' + err.message, 'error');
+                });
+            }
+
+            function previewObject(obj) {
+                var maxPreviewBytes = 256 * 1024;
+                var ct = String(obj.contentType || '').toLowerCase();
+                var headers = {};
+                if (obj.size > maxPreviewBytes && !ct.startsWith('image/')) {
+                    headers.Range = 'bytes=0-' + (maxPreviewBytes - 1);
                 }
-            } catch (err) {
-                alert(`Upload request failed: ${err.message}`);
-            } finally {
-                e.target.value = '';
+                apiFetch('/api/v1/objects?key=' + encodeURIComponent(obj.objectId), { headers: headers }).then(function (resp) {
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                    var type = (resp.headers.get('Content-Type') || ct || '').toLowerCase();
+                    if (type.startsWith('image/') && obj.size <= 5 * 1024 * 1024) {
+                        return resp.blob().then(function (blob) {
+                            var url = URL.createObjectURL(blob);
+                            var img = el('img', { src: url, alt: obj.objectId, style: 'max-width:100%;max-height:60vh;border-radius:8px;' });
+                            img.addEventListener('load', function () { URL.revokeObjectURL(url); });
+                            openModal('Preview: ' + obj.objectId, img);
+                        });
+                    }
+                    return resp.arrayBuffer().then(function (buf) {
+                        var slice = buf.byteLength > maxPreviewBytes ? buf.slice(0, maxPreviewBytes) : buf;
+                        var text = new TextDecoder('utf-8', { fatal: false }).decode(slice);
+                        var wrap = el('div', null, [
+                            el('div', { className: 'kpi-sub', style: 'margin-bottom:0.5rem;',
+                                text: 'Content-Type: ' + (type || 'unknown') + ' · Size: ' + fmtBytes(obj.size) +
+                                    (buf.byteLength > maxPreviewBytes || obj.size > maxPreviewBytes ? ' (showing first 256 KiB)' : '') }),
+                            el('pre', { className: 'snippet', text: text })
+                        ]);
+                        openModal('Preview: ' + obj.objectId, wrap);
+                    });
+                }).catch(function (err) {
+                    showBanner('Preview failed: ' + err.message, 'error');
+                });
             }
-        }
 
-        async function downloadObject(objectId) {
-            const apiKey = getApiKey();
-            if (!apiKey) {
-                alert("Enter your VAULT_API_KEY (X-API-Key) before downloading.");
-                return;
+            function downloadObject(objectId) {
+                apiFetch('/api/v1/objects?key=' + encodeURIComponent(objectId)).then(function (resp) {
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                    return resp.blob();
+                }).then(function (blob) {
+                    var url = URL.createObjectURL(blob);
+                    var a = document.createElement('a');
+                    a.href = url;
+                    a.download = objectId.split('/').pop() || 'download';
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                }).catch(function (err) {
+                    showBanner('Download failed: ' + err.message, 'error');
+                });
             }
-            const url = `${getBaseUrl()}/api/v1/objects?key=${encodeURIComponent(objectId)}`;
-            try {
-                const res = await fetch(url, { headers: { 'X-API-Key': apiKey } });
-                if (!res.ok) {
-                    const errBody = await res.text();
-                    alert(`Download failed (HTTP ${res.status}): ${errBody || res.statusText}`);
+
+            function confirmDeleteObject(objectId) {
+                var btn = el('button', { type: 'button', className: 'btn-xs danger', text: 'Confirm Delete' });
+                btn.addEventListener('click', function () {
+                    apiFetch('/api/v1/objects?key=' + encodeURIComponent(objectId), { method: 'DELETE' }).then(function (resp) {
+                        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                        closeModal();
+                        showBanner('Deleted (tombstoned) ' + objectId, 'success');
+                        fetchObjects();
+                    }).catch(function (err) {
+                        showBanner('Delete failed: ' + err.message, 'error');
+                    });
+                });
+                openModal('Delete Object', el('div', null, [
+                    el('p', { style: 'margin-bottom:1rem;color:var(--text-secondary);', text: 'Create a tombstone for "' + objectId + '"?' }),
+                    btn
+                ]));
+            }
+
+            function normalizePrefix(raw) {
+                var trimmed = (raw || '').trim().replace(/^\/+/, '');
+                if (!trimmed) return '';
+                return trimmed.endsWith('/') ? trimmed : trimmed + '/';
+            }
+
+            function uploadFiles(fileList) {
+                if (!fileList || !fileList.length) return;
+                if (!state.apiKey) {
+                    showBanner('Connect with a write-scoped API key before uploading.', 'error');
                     return;
                 }
-                const blob = await res.blob();
-                const link = document.createElement('a');
-                link.href = URL.createObjectURL(blob);
-                link.download = objectId.split('/').pop() || objectId;
-                document.body.appendChild(link);
-                link.click();
-                link.remove();
-                URL.revokeObjectURL(link.href);
-            } catch (err) {
-                alert(`Download error: ${err.message}`);
-            }
-        }
+                var prefix = normalizePrefix(document.getElementById('upload-prefix').value);
+                var tier = document.getElementById('upload-tier').value || 'STANDARD';
+                var wrap = document.getElementById('upload-progress-wrap');
+                var bar = document.getElementById('upload-progress-bar');
+                var status = document.getElementById('upload-status');
+                wrap.hidden = false;
 
-        function previewObject(objectId) {
-            const modal = document.getElementById('previewModal');
-            const title = document.getElementById('modalTitle');
-            const body = document.getElementById('modalContent');
-            title.textContent = `Preview: ${objectId}`;
+                var files = Array.prototype.slice.call(fileList);
+                var idx = 0;
 
-            body.innerHTML = `
-                <div style="font-family: 'JetBrains Mono'; font-size: 0.9rem; margin-bottom: 1rem; color: var(--text-secondary);">
-                    File: <strong>${escapeHtml(objectId)}</strong><br>
-                    Streamed from verified local/peer replica with SHA-256 pre-check.
-                </div>
-                <div style="background: #000; padding: 1.5rem; border-radius: 8px; border: 1px solid var(--border-subtle); max-height: 400px; overflow-y: auto;">
-                    <pre><code style="color: #66fcf1;">{
-  "vault": "Postgres-Native Object Storage",
-  "objectId": "${escapeHtml(objectId)}",
-  "status": "ACTIVE",
-  "storageTier": "STANDARD",
-  "integrity": "SHA-256 Verified (OK)"
-}</code></pre>
-                </div>
-            `;
-            modal.classList.add('open');
-        }
+                function next() {
+                    if (idx >= files.length) {
+                        status.textContent = 'Uploaded ' + files.length + ' file(s).';
+                        showBanner('Uploaded ' + files.length + ' file(s) successfully.', 'success');
+                        fetchObjects(0);
+                        return;
+                    }
+                    var file = files[idx++];
+                    var key = prefix + file.name;
+                    var idemKey = (window.crypto && crypto.randomUUID)
+                        ? crypto.randomUUID()
+                        : (Date.now() + '-' + Math.random().toString(16).slice(2));
+                    status.textContent = 'Uploading (' + idx + '/' + files.length + '): ' + key;
+                    bar.style.width = '0%';
 
-        function closeModal() {
-            document.getElementById('previewModal').classList.remove('open');
-        }
-
-        async function inspectObject(objectId) {
-            const modal = document.getElementById('previewModal');
-            const title = document.getElementById('modalTitle');
-            const body = document.getElementById('modalContent');
-            title.textContent = `🔬 Object Health Inspector`;
-
-            body.innerHTML = `<div style="text-align: center; padding: 2rem; color: var(--text-secondary);">Querying PostgreSQL metadata & replica nodes...</div>`;
-            modal.classList.add('open');
-
-            let data = null;
-            try {
-                const res = await fetch(`${getBaseUrl()}/api/v1/objects/inspect?key=${encodeURIComponent(objectId)}`, {
-                    headers: { 'X-API-Key': getApiKey() }
-                });
-                if (!res.ok) {
-                    const errBody = await res.text();
-                    body.innerHTML = `<div style="padding: 1.5rem; color: #ff5f56;">Failed to inspect object (HTTP ${res.status}): ${escapeHtml(errBody || res.statusText)}</div>`;
-                    return;
+                    var xhr = new XMLHttpRequest();
+                    xhr.open('PUT', state.endpoint + '/api/v1/objects?key=' + encodeURIComponent(key), true);
+                    xhr.setRequestHeader('X-API-Key', state.apiKey);
+                    xhr.setRequestHeader('X-Vault-Durability', tier);
+                    xhr.setRequestHeader('X-Idempotency-Key', idemKey);
+                    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+                    xhr.upload.addEventListener('progress', function (e) {
+                        if (e.lengthComputable) {
+                            bar.style.width = Math.round((e.loaded / e.total) * 100) + '%';
+                        }
+                    });
+                    xhr.addEventListener('load', function () {
+                        if (xhr.status >= 200 && xhr.status < 300) {
+                            bar.style.width = '100%';
+                            next();
+                        } else {
+                            status.textContent = 'Failed on ' + key + ' (HTTP ' + xhr.status + ').';
+                            showBanner('Upload failed for ' + key + ': HTTP ' + xhr.status, 'error');
+                        }
+                    });
+                    xhr.addEventListener('error', function () {
+                        status.textContent = 'Network/CORS error uploading ' + key + '.';
+                        showBanner('Network error uploading ' + key + ' (check endpoint & CORS/leader access).', 'error');
+                    });
+                    xhr.send(file);
                 }
-                data = await res.json();
-            } catch (e) {
-                body.innerHTML = `<div style="padding: 1.5rem; color: #ff5f56;">Inspect request failed: ${escapeHtml(e.message)}</div>`;
-                return;
+                next();
             }
 
-            const shardPath = data.storagePath || `/data/vault/objects/<sha256-shard>/<sha256-key>.v${data.version}.dat`;
-
-            body.innerHTML = `
-                <div style="display: flex; flex-direction: column; gap: 1.25rem;">
-                    <div style="background: rgba(0,0,0,0.5); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 1.25rem;">
-                        <div style="font-size: 1.1rem; font-weight: 700; color: #fff; margin-bottom: 0.5rem; word-break: break-all;">
-                            📄 ${escapeHtml(data.objectId)}
-                        </div>
-                        <div style="display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; font-size: 0.85rem;">
-                            <span class="status-pill online">State: ${data.status}</span>
-                            <span class="tier-badge tier-${data.durabilityTier}">Tier: ${data.durabilityTier}</span>
-                            <span style="color: var(--secondary-color); font-family: 'JetBrains Mono';">Version: v${data.version}</span>
-                            <span style="color: #fff; font-family: 'JetBrains Mono';">Size: ${formatBytes(data.sizeBytes)}</span>
-                        </div>
-                    </div>
-
-                    <div style="background: rgba(0,0,0,0.5); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 1.25rem;">
-                        <h4 style="color: var(--primary-color); margin-bottom: 0.5rem; font-size: 0.9rem; text-transform: uppercase;">
-                            🛡️ Cryptographic Integrity (SHA-256)
-                        </h4>
-                        <div style="font-family: 'JetBrains Mono'; font-size: 0.85rem; background: #000; padding: 0.75rem; border-radius: 6px; color: #27c93f; word-break: break-all; border: 1px solid rgba(39, 201, 63, 0.3);">
-                            ${data.checksumSha256}
-                        </div>
-                        <div style="font-size: 0.8rem; color: var(--text-secondary); margin-top: 0.4rem;">
-                            Status: <strong style="color: #27c93f;">100% BIT-ROT FREE</strong> (Verified on disk & PostgreSQL metadata)
-                        </div>
-                    </div>
-
-                    <div style="background: rgba(0,0,0,0.5); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 1.25rem;">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
-                            <h4 style="color: var(--primary-color); font-size: 0.9rem; text-transform: uppercase;">
-                                🌐 Distributed Replica Placement
-                            </h4>
-                            <span class="status-pill ${data.degradedPlacement ? 'offline' : 'online'}" style="font-size: 0.75rem;">
-                                ${(data.healthyReplicas ?? data.actualReplicas)} / ${data.expectedReplicas} ${data.degradedPlacement ? 'Degraded Placement' : 'Healthy Replicas'}
-                            </span>
-                        </div>
-                        <div style="display: flex; flex-direction: column; gap: 0.5rem; font-family: 'JetBrains Mono'; font-size: 0.8rem;">
-                            ${data.replicaLocations.map((loc, i) => `
-                                <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(255,255,255,0.03); padding: 0.5rem 0.75rem; border-radius: 6px;">
-                                    <span>🖥️ ${escapeHtml(loc.address || loc.nodeId)}</span>
-                                    <span style="color: ${loc.verified === false ? '#ff5f56' : '#27c93f'};">${loc.verified === false ? '⚠ ' + escapeHtml(loc.status || 'UNVERIFIED') : '✓ Healthy (' + escapeHtml(loc.status || 'HEALTHY') + ')'}</span>
-                                </div>
-                            `).join('')}
-                        </div>
-                    </div>
-
-                    <div style="background: rgba(0,0,0,0.5); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 1.25rem;">
-                        <h4 style="color: var(--secondary-color); font-size: 0.85rem; text-transform: uppercase; margin-bottom: 0.5rem;">
-                            📁 NVMe Storage Shard Location
-                        </h4>
-                        <div style="font-family: 'JetBrains Mono'; font-size: 0.8rem; color: var(--text-secondary); background: #000; padding: 0.6rem; border-radius: 6px; word-break: break-all;">
-                            ${escapeHtml(shardPath)}
-                        </div>
-                    </div>
-                </div>
-            `;
-        }
-
-        async function deleteObject(objectId) {
-            const apiKey = getApiKey();
-            if (!apiKey) {
-                alert("Enter your VAULT_API_KEY (X-API-Key) before deleting.");
-                return;
+            function checkedScopes(name) {
+                return Array.prototype.slice.call(document.querySelectorAll('input[name="' + name + '"]:checked'))
+                    .map(function (elInput) { return elInput.value; });
             }
-            if (!confirm(`Are you sure you want to delete ${objectId}? A tombstone version will be created.`)) return;
-            try {
-                const res = await fetch(`${getBaseUrl()}/api/v1/objects?key=${encodeURIComponent(objectId)}`, {
-                    method: 'DELETE',
-                    headers: { 'X-API-Key': apiKey }
+
+            function loadAccessTables() {
+                apiFetch('/api/v1/admin/keys').then(function (resp) {
+                    if (resp.status === 403 || resp.status === 401) throw new Error('admin scope required');
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                    return resp.json();
+                }).then(function (rows) {
+                    var tb = document.getElementById('api-keys-tbody');
+                    clear(tb);
+                    if (!rows.length) {
+                        tb.appendChild(el('tr', null, [el('td', { colspan: '4', style: 'color:var(--text-secondary);', text: 'No DB-backed API keys issued.' })]));
+                        return;
+                    }
+                    rows.forEach(function (k) {
+                        var revokeBtn = k.revokedAt
+                            ? el('span', { className: 'kpi-sub', text: 'Revoked' })
+                            : el('button', { type: 'button', className: 'btn-xs danger', text: 'Revoke' });
+                        if (!k.revokedAt) {
+                            revokeBtn.addEventListener('click', function () {
+                                apiFetch('/api/v1/admin/keys/' + encodeURIComponent(k.id), { method: 'DELETE' }).then(function (r) {
+                                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                                    showBanner('Revoked API key ' + k.name, 'success');
+                                    loadAccessTables();
+                                }).catch(function (e) { showBanner('Revoke failed: ' + e.message, 'error'); });
+                            });
+                        }
+                        tb.appendChild(el('tr', null, [
+                            el('td', { text: k.name }),
+                            el('td', { className: 'mono', text: (k.scopes || []).join(', ') }),
+                            el('td', null, [el('span', { className: 'status-pill ' + (k.revokedAt ? 'offline' : 'online'), text: k.revokedAt ? 'REVOKED' : 'ACTIVE' })]),
+                            el('td', null, [revokeBtn])
+                        ]));
+                    });
+                }).catch(function (err) {
+                    var tb = document.getElementById('api-keys-tbody');
+                    clear(tb);
+                    tb.appendChild(el('tr', null, [el('td', { colspan: '4', style: 'color:var(--text-secondary);', text: 'Unavailable: ' + err.message })]));
                 });
-                if (!res.ok) {
-                    const errBody = await res.text();
-                    alert(`Delete failed (HTTP ${res.status}): ${errBody || res.statusText}`);
-                    return;
+
+                apiFetch('/api/v1/admin/s3-credentials').then(function (resp) {
+                    if (resp.status === 403 || resp.status === 401) throw new Error('admin scope required');
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                    return resp.json();
+                }).then(function (rows) {
+                    var tb = document.getElementById('s3-creds-tbody');
+                    clear(tb);
+                    if (!rows.length) {
+                        tb.appendChild(el('tr', null, [el('td', { colspan: '4', style: 'color:var(--text-secondary);', text: 'No S3 credentials issued.' })]));
+                        return;
+                    }
+                    rows.forEach(function (c) {
+                        var revokeBtn = c.revokedAt
+                            ? el('span', { className: 'kpi-sub', text: 'Revoked' })
+                            : el('button', { type: 'button', className: 'btn-xs danger', text: 'Revoke' });
+                        if (!c.revokedAt) {
+                            revokeBtn.addEventListener('click', function () {
+                                apiFetch('/api/v1/admin/s3-credentials/' + encodeURIComponent(c.accessKeyId), { method: 'DELETE' }).then(function (r) {
+                                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                                    showBanner('Revoked S3 credential ' + c.accessKeyId, 'success');
+                                    loadAccessTables();
+                                }).catch(function (e) { showBanner('Revoke failed: ' + e.message, 'error'); });
+                            });
+                        }
+                        tb.appendChild(el('tr', null, [
+                            el('td', null, [
+                                el('div', { text: c.name }),
+                                el('div', { className: 'kpi-sub', text: c.accessKeyId })
+                            ]),
+                            el('td', { className: 'mono', text: (c.scopes || []).join(', ') }),
+                            el('td', null, [el('span', { className: 'status-pill ' + (c.revokedAt ? 'offline' : 'online'), text: c.revokedAt ? 'REVOKED' : 'ACTIVE' })]),
+                            el('td', null, [revokeBtn])
+                        ]));
+                    });
+                }).catch(function (err) {
+                    var tb = document.getElementById('s3-creds-tbody');
+                    clear(tb);
+                    tb.appendChild(el('tr', null, [el('td', { colspan: '4', style: 'color:var(--text-secondary);', text: 'Unavailable: ' + err.message })]));
+                });
+            }
+
+            function revealSecretModal(title, fields) {
+                var wrap = el('div', null, [
+                    el('p', { style: 'color:#fbbf24;font-size:0.85rem;margin-bottom:0.85rem;',
+                        text: 'Save this credential now — the secret is shown only once.' })
+                ]);
+                fields.forEach(function (f) {
+                    var copyBtn = el('button', { type: 'button', className: 'btn-xs primary', text: 'Copy' });
+                    copyBtn.addEventListener('click', function () { copyText(f.value); });
+                    wrap.appendChild(el('div', { style: 'margin-bottom:0.75rem;' }, [
+                        el('div', { className: 'kpi-label', text: f.label }),
+                        el('pre', { className: 'snippet', text: f.value }),
+                        copyBtn
+                    ]));
+                });
+                openModal(title, wrap);
+            }
+
+            function init() {
+                state.endpoint = localStorage.getItem('vault.endpoint') || defaultEndpoint();
+                state.grafanaUrl = localStorage.getItem('vault.grafanaUrl') || defaultGrafana();
+                state.apiKey = sessionStorage.getItem('vault.apiKey') || '';
+
+                document.getElementById('vault-endpoint').value = state.endpoint;
+                document.getElementById('grafana-url').value = state.grafanaUrl;
+                document.getElementById('vault-api-key').value = state.apiKey;
+                updateSnippets();
+
+                var toggle = document.querySelector('.nav-toggle');
+                var links = document.querySelector('.nav-links');
+                if (toggle && links) {
+                    toggle.addEventListener('click', function () {
+                        var open = links.classList.toggle('open');
+                        toggle.setAttribute('aria-expanded', String(open));
+                    });
                 }
-                await fetchObjects();
-            } catch (err) {
-                alert(`Delete request failed: ${err.message}`);
+
+                document.getElementById('conn-form').addEventListener('submit', function (e) {
+                    e.preventDefault();
+                    state.endpoint = document.getElementById('vault-endpoint').value.trim().replace(/\/+$/, '');
+                    state.grafanaUrl = document.getElementById('grafana-url').value.trim().replace(/\/+$/, '') || defaultGrafana();
+                    state.apiKey = document.getElementById('vault-api-key').value.trim();
+                    localStorage.setItem('vault.endpoint', state.endpoint);
+                    localStorage.setItem('vault.grafanaUrl', state.grafanaUrl);
+                    sessionStorage.setItem('vault.apiKey', state.apiKey);
+                    updateSnippets();
+                    showBanner('Connecting to ' + state.endpoint + '…', 'info');
+                    Promise.all([fetchClusterStatus(), fetchObjects(0)]);
+                });
+
+                document.querySelectorAll('.tab-btn').forEach(function (btn) {
+                    btn.addEventListener('click', function () { switchTab(btn.getAttribute('data-tab')); });
+                });
+
+                document.getElementById('btn-refresh-cluster').addEventListener('click', fetchClusterStatus);
+                document.getElementById('btn-search-objects').addEventListener('click', function () { fetchObjects(0); });
+                document.getElementById('btn-prev-page').addEventListener('click', function () { fetchObjects(state.page - 1); });
+                document.getElementById('btn-next-page').addEventListener('click', function () { fetchObjects(state.page + 1); });
+                document.getElementById('search-prefix').addEventListener('keydown', function (e) {
+                    if (e.key === 'Enter') { e.preventDefault(); fetchObjects(0); }
+                });
+
+                var dropZone = document.getElementById('drop-zone');
+                var fileInput = document.getElementById('file-input');
+                dropZone.addEventListener('click', function () { fileInput.click(); });
+                dropZone.addEventListener('keydown', function (e) {
+                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); }
+                });
+                fileInput.addEventListener('change', function () {
+                    uploadFiles(fileInput.files);
+                    fileInput.value = '';
+                });
+                ['dragenter', 'dragover'].forEach(function (evt) {
+                    dropZone.addEventListener(evt, function (e) { e.preventDefault(); dropZone.classList.add('dragover'); });
+                });
+                ['dragleave', 'drop'].forEach(function (evt) {
+                    dropZone.addEventListener(evt, function (e) { e.preventDefault(); dropZone.classList.remove('dragover'); });
+                });
+                dropZone.addEventListener('drop', function (e) {
+                    if (e.dataTransfer && e.dataTransfer.files) uploadFiles(e.dataTransfer.files);
+                });
+
+                document.getElementById('create-api-key-form').addEventListener('submit', function (e) {
+                    e.preventDefault();
+                    var name = document.getElementById('new-api-key-name').value.trim();
+                    var scopes = checkedScopes('api-scope');
+                    if (!scopes.length) { showBanner('Select at least one scope.', 'error'); return; }
+                    apiFetch('/api/v1/admin/keys', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ name: name, scopes: scopes })
+                    }).then(function (r) {
+                        if (!r.ok) throw new Error('HTTP ' + r.status);
+                        return r.json();
+                    }).then(function (created) {
+                        document.getElementById('new-api-key-name').value = '';
+                        revealSecretModal('API Key Issued: ' + created.name, [
+                            { label: 'Key ID', value: created.id },
+                            { label: 'X-API-Key (shown once)', value: created.key }
+                        ]);
+                        loadAccessTables();
+                    }).catch(function (err) { showBanner('Create API key failed: ' + err.message, 'error'); });
+                });
+
+                document.getElementById('create-s3-cred-form').addEventListener('submit', function (e) {
+                    e.preventDefault();
+                    var name = document.getElementById('new-s3-cred-name').value.trim();
+                    var scopes = checkedScopes('s3-scope');
+                    if (!scopes.length) { showBanner('Select at least one scope.', 'error'); return; }
+                    apiFetch('/api/v1/admin/s3-credentials', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ name: name, scopes: scopes })
+                    }).then(function (r) {
+                        if (!r.ok) throw new Error('HTTP ' + r.status);
+                        return r.json();
+                    }).then(function (created) {
+                        document.getElementById('new-s3-cred-name').value = '';
+                        revealSecretModal('S3 Credential Issued: ' + created.name, [
+                            { label: 'AWS_ACCESS_KEY_ID', value: created.accessKeyId },
+                            { label: 'AWS_SECRET_ACCESS_KEY (shown once)', value: created.secretAccessKey }
+                        ]);
+                        loadAccessTables();
+                    }).catch(function (err) { showBanner('Create S3 credential failed: ' + err.message, 'error'); });
+                });
+
+                document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
+                    btn.addEventListener('click', function () {
+                        var target = document.getElementById(btn.getAttribute('data-copy-target'));
+                        if (target) copyText(target.textContent);
+                    });
+                });
+
+                document.getElementById('modal-close').addEventListener('click', closeModal);
+                document.getElementById('modal-backdrop').addEventListener('click', function (e) {
+                    if (e.target === e.currentTarget) closeModal();
+                });
+                document.addEventListener('keydown', function (e) {
+                    if (e.key === 'Escape' && !document.getElementById('modal-backdrop').hidden) closeModal();
+                });
+
+                if (state.apiKey) {
+                    Promise.all([fetchClusterStatus(), fetchObjects(0)]);
+                }
             }
-        }
 
-        function filterObjects() {
-            const term = document.getElementById('searchFilter').value.toLowerCase();
-            const filtered = objectsList.filter(o => o.objectId.toLowerCase().includes(term));
-            renderObjectsTable(filtered);
-        }
-
-        function switchTab(tabId) {
-            document.querySelectorAll('.tab-content').forEach(el => el.style.display = 'none');
-            document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
-            document.getElementById(tabId).style.display = 'block';
-            event.target.classList.add('active');
-            if (tabId === 'codeTab') updateCodeSnippets();
-        }
-
-        function showSnippetLang(lang) {
-            currentSnippetLang = lang;
-            updateCodeSnippets();
-        }
-
-        function updateCodeSnippets() {
-            const obj = document.getElementById('selectedSnippetObject').value;
-            const endpoint = getBaseUrl();
-            const codeEl = document.getElementById('snippetCode');
-
-            if (currentSnippetLang === 'awscli') {
-                codeEl.textContent = `# Authenticate with AWS SigV4 credentials from POST /api/v1/admin/s3-credentials
-export AWS_ACCESS_KEY_ID="<your-s3-access-key>"
-export AWS_SECRET_ACCESS_KEY="<your-s3-secret-key>"
-export AWS_DEFAULT_REGION="us-east-1"
-
-aws --endpoint-url ${endpoint}/s3 s3 cp ./local-${obj} s3://my-bucket/${obj}
-aws --endpoint-url ${endpoint}/s3 s3 cp s3://my-bucket/${obj} ./downloaded-${obj}`;
-            } else if (currentSnippetLang === 'python') {
-                codeEl.textContent = `import boto3
-
-# Authenticate with AWS SigV4 credentials from POST /api/v1/admin/s3-credentials
-s3 = boto3.client(
-    's3',
-    endpoint_url='${endpoint}/s3',
-    aws_access_key_id='<your-s3-access-key>',
-    aws_secret_access_key='<your-s3-secret-key>',
-    region_name='us-east-1'
-)
-
-s3.put_object(Bucket='my-bucket', Key='${obj}', Body=open('./${obj}', 'rb'))
-data = s3.get_object(Bucket='my-bucket', Key='${obj}')['Body'].read()`;
-            } else if (currentSnippetLang === 'curl') {
-                codeEl.textContent = `# Upload raw binary payload via Native REST API (max 5 GiB; multipart rejected with 415)
-curl -X PUT "${endpoint}/api/v1/objects?key=${encodeURIComponent('reports/' + obj)}" \\
-  -H "X-API-Key: $VAULT_API_KEY" \\
-  -H "X-Vault-Durability: STANDARD" \\
-  -H "Content-Type: application/octet-stream" \\
-  --data-binary "@${obj}"
-
-# Download Object (query or unencoded path)
-curl -H "X-API-Key: $VAULT_API_KEY" \\
-  "${endpoint}/api/v1/objects?key=${encodeURIComponent('reports/' + obj)}" -o "./downloaded-${obj}"`;
-            } else if (currentSnippetLang === 'nodejs') {
-                codeEl.textContent = `import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
-import fs from "fs";
-
-const client = new S3Client({
-  endpoint: "${endpoint}/s3",
-  region: "us-east-1",
-  credentials: { accessKeyId: "<your-s3-access-key>", secretAccessKey: "<your-s3-secret-key>" },
-  forcePathStyle: true,
-});
-
-// Upload
-await client.send(new PutObjectCommand({
-  Bucket: "my-bucket",
-  Key: "${obj}",
-  Body: fs.createReadStream("./${obj}")
-}));`;
-            }
-        }
-
-        function copySnippet() {
-            const text = document.getElementById('snippetCode').textContent;
-            navigator.clipboard.writeText(text);
-            alert("Code snippet copied to clipboard!");
-        }
-
-        function simulateCorruptionDemo() {
-            const log = document.getElementById('repairLog');
-            log.innerHTML = `<span style="color: #ffbd2e;">[1] Simulating 1-bit flip corruption on Node-2 disk payload...</span><br>`;
-            setTimeout(() => {
-                log.innerHTML += `<span style="color: #ff5f56;">[2] Client GET /s3/default/report.pdf: SHA-256 hash mismatch detected!</span><br>`;
-            }, 600);
-            setTimeout(() => {
-                log.innerHTML += `<span style="color: #66fcf1;">[3] Node-2 requests healthy replica from peer Node-1 (e3b0c442... OK)...</span><br>`;
-            }, 1200);
-            setTimeout(() => {
-                log.innerHTML += `<span style="color: #27c93f;">[4] Read-Repair Complete: Streamed uncorrupted file to user & healed local disk!</span>`;
-            }, 1800);
-        }
-
-        function formatBytes(bytes) {
-            if (bytes === 0) return '0 B';
-            const k = 1024;
-            const sizes = ['B', 'KB', 'MB', 'GB'];
-            const i = Math.floor(Math.log(bytes) / Math.log(k));
-            return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-        }
-
-        function escapeHtml(str) {
-            if (!str) return '';
-            return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-        }
-
-        // Initialize on load
-        window.addEventListener('DOMContentLoaded', () => {
-            testConnection();
-            updateCodeSnippets();
-        });
+            init();
+        })();
     </script>
 </body>
 </html>

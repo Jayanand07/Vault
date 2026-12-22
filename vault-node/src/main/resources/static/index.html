@@ -10,6 +10,7 @@
 <body>
     <nav class="navbar">
         <div class="logo">Vault</div>
+        <button type="button" class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false">&#9776;</button>
         <ul class="nav-links">
             <li><a href="#features">Features</a></li>
             <li><a href="#architecture">Architecture</a></li>
@@ -54,7 +55,7 @@
             <div class="feature-card glass">
                 <div class="icon">🔌</div>
                 <h3>REST + S3 Adapter</h3>
-                <p>Native REST APIs plus an experimental <code>/s3/{bucket}/{key}</code> endpoint protected by <code>X-API-Key</code> (SigV4 deferred).</p>
+                <p>Native REST APIs plus an AWS SigV4-compatible <code>/s3/{bucket}/{key}</code> endpoint (up to 5 GiB chunked objects &amp; multipart uploads).</p>
             </div>
             <div class="feature-card glass">
                 <div class="icon">🛡️</div>
@@ -107,14 +108,31 @@ curl -X PUT -L "http://localhost:8081/api/v1/objects?key=users/avatar.jpg" \
             </div>
             <div class="step glass">
                 <h3>3. Monitor</h3>
-                <p>Open Grafana on port 3000 to view realtime metrics (reads, writes, repairs).</p>
-                <a href="http://localhost:3000" class="btn primary-btn-sm" style="margin-top: 1rem;">Open Grafana</a>
+                <p>Open Grafana on port 3000 to view realtime metrics (ops, latency, HMAC/GC failures, disk, HikariCP).</p>
+                <a id="grafana-link" href="http://localhost:3000" target="_blank" rel="noopener noreferrer" class="btn primary-btn-sm" style="margin-top: 1rem;">Open Grafana</a>
             </div>
         </div>
     </section>
 
     <footer>
-        <p>&copy; 2026 Vault Distributed Storage. Built for the modern web.</p>
+        <p>&copy; 2026 Vault Distributed Storage. <a href="console.html" style="color: var(--primary-color);">Ops Console</a> &middot; <a href="docs.html" style="color: var(--primary-color);">Docs</a> &middot; <a href="/actuator/health" style="color: var(--primary-color);">Health</a></p>
     </footer>
+    <script>
+        (function () {
+            var host = window.location.hostname || 'localhost';
+            var grafana = document.getElementById('grafana-link');
+            if (grafana) {
+                grafana.href = (window.location.protocol === 'https:' ? 'https://' : 'http://') + host + ':3000';
+            }
+            var toggle = document.querySelector('.nav-toggle');
+            var links = document.querySelector('.nav-links');
+            if (toggle && links) {
+                toggle.addEventListener('click', function () {
+                    var open = links.classList.toggle('open');
+                    toggle.setAttribute('aria-expanded', String(open));
+                });
+            }
+        })();
+    </script>
 </body>
 </html>
