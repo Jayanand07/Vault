@@ -111,7 +111,7 @@ public class InternalS3ForwardController {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", "Metadata integrity failure"));
         } catch (Exception e) {
             log.error("Forwarded S3 PUT failed for {}", objectId, e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", "Internal server error"));
         }
     }
 
@@ -138,7 +138,7 @@ public class InternalS3ForwardController {
             return ResponseEntity.status(HttpStatus.INSUFFICIENT_STORAGE).body(Map.of("error", e.getMessage()));
         } catch (Exception e) {
             log.error("Forwarded S3 DELETE failed for {}", objectId, e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", "Internal server error"));
         }
     }
 
@@ -185,7 +185,7 @@ public class InternalS3ForwardController {
         } catch (UploadSpooler.StorageQuotaExceededException e) {
             return ResponseEntity.status(HttpStatus.INSUFFICIENT_STORAGE).body(Map.of("code", "InsufficientStorage", "error", e.getMessage()));
         } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", "Internal server error"));
         }
     }
 
@@ -218,7 +218,7 @@ public class InternalS3ForwardController {
             return ResponseEntity.status(HttpStatus.INSUFFICIENT_STORAGE).body(Map.of("error", e.getMessage()));
         } catch (Exception e) {
             log.error("Forwarded multipart complete failed for {}", uploadId, e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", "Internal server error"));
         }
     }
 
@@ -239,7 +239,7 @@ public class InternalS3ForwardController {
         } catch (S3MultipartService.MultipartException e) {
             return ResponseEntity.status(e.status()).body(Map.of("code", e.s3Code(), "error", e.getMessage()));
         } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", "Internal server error"));
         }
     }
 }

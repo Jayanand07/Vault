@@ -95,16 +95,26 @@ def wait_for_leader(api_key, min_active=3, timeout_s=120, exclude_container=None
     raise RuntimeError(f"Could not find active leader (min_active={min_active}) within {timeout_s}s")
 
 
-def get_heap_used_bytes(port):
-    _, _, data = http_json(f"http://127.0.0.1:{port}/actuator/metrics/jvm.memory.used?tag=area:heap", timeout=5)
+def get_heap_used_bytes(container: str):
+    res = subprocess.run(
+        [
+            "docker", "exec", container,
+            "wget", "-qO-", "http://127.0.0.1:8090/actuator/metrics/jvm.memory.used?tag=area:heap",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    data = json.loads(res.stdout)
     return int(data["measurements"][0]["value"])
 
 
 class HeapMonitor:
-    """Continuously samples JVM heap usage during streaming operations to capture true peak heap."""
+    """Continuously samples JVM heap usage via the internal-only metrics port (8090)."""
 
-    def __init__(self, port: int, interval_s: float = 0.25):
-        self.port = port
+    def __init__(self, container: str, interval_s: float = 0.25):
+        self.container = container
         self.interval_s = interval_s
         self.samples = []
         self._stop = threading.Event()
@@ -112,7 +122,7 @@ class HeapMonitor:
 
     def start(self):
         try:
-            self.samples.append(get_heap_used_bytes(self.port))
+            self.samples.append(get_heap_used_bytes(self.container))
         except Exception:
             pass
         self._thread.start()
@@ -121,7 +131,7 @@ class HeapMonitor:
     def _run(self):
         while not self._stop.wait(self.interval_s):
             try:
-                self.samples.append(get_heap_used_bytes(self.port))
+                self.samples.append(get_heap_used_bytes(self.container))
             except Exception:
                 pass
 
@@ -129,7 +139,7 @@ class HeapMonitor:
         self._stop.set()
         self._thread.join(timeout=2)
         try:
-            self.samples.append(get_heap_used_bytes(self.port))
+            self.samples.append(get_heap_used_bytes(self.container))
         except Exception:
             pass
         if not self.samples:
@@ -240,7 +250,7 @@ def run_suite(repo_root: Path, api_key: str):
 
     # 1. Stream 128 MiB baseline vs 1 GiB (8x payload) while continuously monitoring peak JVM heap
     def stream_put_and_get(obj_key: str, total_bytes: int, track_boundary: bool = False):
-        monitor = HeapMonitor(leader_port, interval_s=0.25).start()
+        monitor = HeapMonitor(leader_container, interval_s=0.25).start()
         put_hash = hashlib.sha256()
         t0 = time.time()
         conn = http.client.HTTPConnection("127.0.0.1", leader_port, timeout=600)

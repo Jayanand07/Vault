@@ -6,6 +6,7 @@ import com.vault.node.security.InternalEndpointFilter;
 import com.vault.node.security.RateLimitFilter;
 import com.vault.node.security.RequestCorrelationFilter;
 import com.vault.node.security.S3AuthenticationFilter;
+import com.vault.node.security.SecurityHeadersFilter;
 import com.vault.node.service.ApiKeyService;
 import com.vault.node.service.S3CredentialService;
 import org.springframework.beans.factory.ObjectProvider;
@@ -54,10 +55,24 @@ public class SecurityConfig {
     }
 
     @Bean
+    public FilterRegistrationBean<SecurityHeadersFilter> securityHeadersFilter() {
+        FilterRegistrationBean<SecurityHeadersFilter> registrationBean = new FilterRegistrationBean<>();
+        registrationBean.setFilter(new SecurityHeadersFilter());
+        registrationBean.addUrlPatterns("/*");
+        registrationBean.setOrder(Ordered.HIGHEST_PRECEDENCE + 1);
+        return registrationBean;
+    }
+
+    @Bean
     public FilterRegistrationBean<InternalEndpointFilter> internalEndpointFilter() {
         FilterRegistrationBean<InternalEndpointFilter> registrationBean = new FilterRegistrationBean<>();
         registrationBean.setFilter(new InternalEndpointFilter(internalPort));
-        registrationBean.addUrlPatterns("/internal/*");
+        registrationBean.addUrlPatterns(
+                "/internal/*",
+                "/actuator/metrics",
+                "/actuator/metrics/*",
+                "/actuator/prometheus",
+                "/actuator/prometheus/*");
         registrationBean.setOrder(0);
         return registrationBean;
     }

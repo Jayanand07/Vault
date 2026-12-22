@@ -49,6 +49,7 @@ public class S3CompatibleController {
 
     private static final String S3_XML_NS = "http://s3.amazonaws.com/doc/2006-03-01/";
     private static final int COPY_BUFFER_SIZE = 64 * 1024;
+    private static final int MAX_COMPLETE_XML_BYTES = 4 * 1024 * 1024;
 
     private final ObjectController vaultController;
     private final ObjectIdValidator validator;
@@ -79,7 +80,7 @@ public class S3CompatibleController {
                     .body(xml.toString());
         } catch (Exception e) {
             log.error("S3 ListBuckets failed", e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -110,7 +111,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidBucketName", e.getMessage());
         } catch (Exception e) {
             log.error("S3 CreateBucket failed for {}", bucket, e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -129,7 +130,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidBucketName", e.getMessage());
         } catch (Exception e) {
             log.error("S3 DeleteBucket failed for {}", bucket, e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -193,7 +194,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (Exception e) {
             log.error("S3 ListObjectsV2 failed for bucket {}", bucket, e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -228,7 +229,7 @@ public class S3CompatibleController {
 
             String uploadId = request.getParameter("uploadId");
             if (uploadId != null && !uploadId.isBlank()) {
-                byte[] bodyBytes = request.getInputStream().readAllBytes();
+                byte[] bodyBytes = readBoundedBytes(request.getInputStream(), MAX_COMPLETE_XML_BYTES);
                 S3MultipartService mp = requireMultipart();
                 S3LeaderForwarder forwarder = s3LeaderForwarderProvider.getIfAvailable();
                 String finalEtag = (forwarder != null && !forwarder.isLeader())
@@ -261,7 +262,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.INSUFFICIENT_STORAGE, "InsufficientStorage", e.getMessage());
         } catch (Exception e) {
             log.error("S3 POST failed for {}", rawKey, e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -319,7 +320,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.INSUFFICIENT_STORAGE, "InsufficientStorage", e.getMessage());
         } catch (Exception e) {
             log.error("S3 PUT failed", e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -420,7 +421,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (Exception e) {
             log.error("S3 GET failed", e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         } finally {
             if (!streamHandedOff && resolved != null && resolved.stream() != null) {
                 try {
@@ -490,7 +491,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (Exception e) {
             log.error("S3 DELETE failed", e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -561,7 +562,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (Exception e) {
             log.error("S3 CopyObject failed", e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         } finally {
             if (resolved != null && resolved.stream() != null) {
                 try {
@@ -656,7 +657,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.INSUFFICIENT_STORAGE, "InsufficientStorage", e.getMessage());
         } catch (Exception e) {
             log.error("S3 UploadPart failed", e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -707,7 +708,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (Exception e) {
             log.error("S3 ListParts failed", e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -729,7 +730,7 @@ public class S3CompatibleController {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidArgument", e.getMessage());
         } catch (Exception e) {
             log.error("S3 AbortMultipartUpload failed", e);
-            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", e.getMessage());
+            return ErrorResponses.entity(request, HttpStatus.INTERNAL_SERVER_ERROR, "InternalError", "Internal server error");
         }
     }
 
@@ -739,6 +740,22 @@ public class S3CompatibleController {
             throw new IllegalStateException("S3MultipartService is unavailable");
         }
         return mp;
+    }
+
+    private static byte[] readBoundedBytes(InputStream in, int maxBytes) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = in.read(buf)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new com.vault.node.service.UploadSpooler.PayloadTooLargeException(
+                        "CompleteMultipartUpload XML body exceeds maximum allowed size of " + maxBytes + " bytes");
+            }
+            out.write(buf, 0, read);
+        }
+        return out.toByteArray();
     }
 
     private S3CatalogService requireCatalog() {

@@ -28,6 +28,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
         this.maxWriteRequestsPerSecond = maxWriteRequestsPerSecond;
         this.maxReadRequestsPerSecond = maxReadRequestsPerSecond;
         this.requestCounts = Caffeine.newBuilder()
+                .maximumSize(100_000L)
                 .expireAfterWrite(Duration.ofSeconds(1))
                 .build();
     }

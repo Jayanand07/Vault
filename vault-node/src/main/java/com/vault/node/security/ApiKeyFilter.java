@@ -76,8 +76,8 @@ public class ApiKeyFilter extends OncePerRequestFilter {
         String apiKey = request.getHeader("X-API-Key");
         Optional<ApiKeyService.AuthenticatedKey> authenticated = authenticate(apiKey);
         if (authenticated.isEmpty()) {
-            String maskedKey = apiKey == null ? "null" : (apiKey.length() > 4 ? apiKey.substring(0, 4) + "***" : "***");
-            log.warn("Unauthorized API access attempt to {} with key {}", path, maskedKey);
+            String keyPresence = (apiKey == null || apiKey.isBlank()) ? "missing" : "<redacted>";
+            log.warn("Unauthorized API access attempt to {} (key={})", path, keyPresence);
             ErrorResponses.writeFilterError(
                     request,
                     response,

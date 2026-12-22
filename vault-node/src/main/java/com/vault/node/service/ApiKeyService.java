@@ -137,12 +137,8 @@ public class ApiKeyService {
             return Optional.of(toAuthenticatedKey(key));
         }
 
-        for (ApiKey active : apiKeyRepository.findByRevokedAtIsNull()) {
-            if (verifySaltedHash(rawKey, active.getKeyHash())) {
-                recordLastUsed(active.getId());
-                return Optional.of(toAuthenticatedKey(active));
-            }
-        }
+        // Reject non-vk_ formatted keys in O(1) to prevent full-table SHA-256 scan DoS.
+        // Bootstrap admin keys in VAULT_API_KEYS are checked earlier via constant-time compare.
         return Optional.empty();
     }
 
