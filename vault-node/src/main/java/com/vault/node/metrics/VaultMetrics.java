@@ -9,6 +9,7 @@ public class VaultMetrics {
 
     private final Counter writesTotal;
     private final Counter readsTotal;
+    private final Counter deletesTotal;
     private final Counter repairsTotal;
     private final Counter replicationFailuresTotal;
     private final Counter electionsTotal;
@@ -23,6 +24,10 @@ public class VaultMetrics {
                 
         this.readsTotal = Counter.builder("vault.reads.total")
                 .description("Total number of object read operations")
+                .register(registry);
+
+        this.deletesTotal = Counter.builder("vault.deletes.total")
+                .description("Total number of object delete operations")
                 .register(registry);
                 
         this.repairsTotal = Counter.builder("vault.repairs.total")
@@ -52,6 +57,7 @@ public class VaultMetrics {
 
     public void incrementWrites() { writesTotal.increment(); }
     public void incrementReads() { readsTotal.increment(); }
+    public void incrementDeletes() { deletesTotal.increment(); }
     public void incrementRepairs() { repairsTotal.increment(); }
     public void incrementReplicationFailures() { replicationFailuresTotal.increment(); }
     public void incrementElections() { electionsTotal.increment(); }

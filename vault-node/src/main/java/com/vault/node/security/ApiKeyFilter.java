@@ -42,8 +42,8 @@ public class ApiKeyFilter extends OncePerRequestFilter {
 
         String path = request.getRequestURI();
 
-        // Protect external API paths (/s3 is guarded by S3AuthenticationFilter)
-        if (!path.startsWith("/api/")) {
+        // Protect external API paths (/s3 is guarded by S3AuthenticationFilter); allow CORS preflight OPTIONS
+        if ("OPTIONS".equalsIgnoreCase(request.getMethod()) || !path.startsWith("/api/")) {
             filterChain.doFilter(request, response);
             return;
         }

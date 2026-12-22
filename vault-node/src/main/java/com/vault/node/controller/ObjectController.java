@@ -1140,21 +1140,32 @@ public class ObjectController {
     @GetMapping
     public ResponseEntity<?> listObjects(
             @RequestParam(required = false, defaultValue = "") String prefix,
-            @RequestParam(required = false, defaultValue = "100") int limit) {
+            @RequestParam(required = false, defaultValue = "100") int limit,
+            @RequestParam(required = false, defaultValue = "0") int page) {
         try {
             int effectiveLimit = Math.min(Math.max(limit, 1), 1000);
-            var page = metadataService.listObjects(prefix, effectiveLimit);
-            var results = page.getContent().stream()
-                .map(meta -> Map.of(
-                    "objectId", meta.getObjectId(),
-                    "size", meta.getSizeBytes(),
-                    "checksum", meta.getChecksumSha256(),
-                    "tier", meta.getDurabilityTier().name()
-                )).toList();
+            int effectivePage = Math.max(page, 0);
+            var resultPage = metadataService.listObjects(prefix, effectiveLimit, effectivePage);
+            var results = resultPage.getContent().stream()
+                .map(meta -> {
+                    boolean chunked = meta.getChunkCount() != null && meta.getChunkCount() > 1;
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("objectId", meta.getObjectId());
+                    item.put("version", meta.getVersion());
+                    item.put("size", meta.getSizeBytes());
+                    item.put("checksum", meta.getChecksumSha256());
+                    item.put("tier", meta.getDurabilityTier().name());
+                    item.put("chunked", chunked);
+                    item.put("chunkCount", chunked ? meta.getChunkCount() : 1);
+                    item.put("contentType", meta.getContentType() != null ? meta.getContentType() : "application/octet-stream");
+                    item.put("createdAt", meta.getCreatedAt() != null ? meta.getCreatedAt().toString() : "");
+                    return item;
+                }).toList();
             return ResponseEntity.ok(Map.of(
                 "objects", results,
-                "total", page.getTotalElements(),
-                "page", page.getNumber()
+                "total", resultPage.getTotalElements(),
+                "page", resultPage.getNumber(),
+                "totalPages", resultPage.getTotalPages()
             ));
         } catch (MetadataIntegrityException e) {
             log.error("Metadata integrity check failed while listing objects with prefix '{}'", prefix);
@@ -1199,6 +1210,7 @@ public class ObjectController {
             }
 
             objectService.delete(objectId);
+            vaultMetrics.incrementDeletes();
             return ResponseEntity.noContent().build();
             
         } catch (IllegalArgumentException e) {

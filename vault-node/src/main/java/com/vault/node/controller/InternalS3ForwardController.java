@@ -40,6 +40,9 @@ public class InternalS3ForwardController {
     private final ObjectIdValidator validator;
     private final NodeState nodeState;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vault.node.metrics.VaultMetrics vaultMetrics;
+
     @Value("${vault.cluster.node-secret}")
     private String nodeSecret;
 
@@ -93,6 +96,9 @@ public class InternalS3ForwardController {
                     () -> java.util.HexFormat.of().formatHex(md5Digest.digest()),
                     credentialId,
                     () -> objectService.putStreaming(objectId, md5In, DurabilityTier.STANDARD, contentType, etag));
+            if (vaultMetrics != null) {
+                vaultMetrics.incrementWrites();
+            }
             return ResponseEntity.ok(Map.of(
                     "objectId", objectId,
                     "sha256", result.getChecksumSha256(),
@@ -129,6 +135,9 @@ public class InternalS3ForwardController {
         try {
             validator.validateOrThrow(objectId);
             objectService.delete(objectId);
+            if (vaultMetrics != null) {
+                vaultMetrics.incrementDeletes();
+            }
             return ResponseEntity.noContent().build();
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
@@ -205,6 +214,9 @@ public class InternalS3ForwardController {
         }
         try {
             var completed = s3MultipartService.completeUpload(bucket, key, objectId, uploadId, xmlBody);
+            if (vaultMetrics != null) {
+                vaultMetrics.incrementWrites();
+            }
             return ResponseEntity.ok(Map.of("etag", completed.etag()));
         } catch (S3MultipartService.MultipartException e) {
             return ResponseEntity.status(e.status()).body(Map.of("code", e.s3Code(), "error", e.getMessage()));

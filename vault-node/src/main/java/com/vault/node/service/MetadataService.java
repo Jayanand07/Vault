@@ -537,12 +537,19 @@ public class MetadataService {
 
     @Transactional(readOnly = true)
     public org.springframework.data.domain.Page<ObjectMeta> listObjects(String prefix, int limit) {
+        return listObjects(prefix, limit, 0);
+    }
+
+    @Transactional(readOnly = true)
+    public org.springframework.data.domain.Page<ObjectMeta> listObjects(String prefix, int limit, int pageIndex) {
         String escapedPrefix = com.vault.common.util.ObjectKey.escapeLikePrefix(prefix);
+        int safePage = Math.max(0, pageIndex);
+        int safeLimit = limit > 0 ? limit : 100;
         org.springframework.data.domain.Page<ObjectMeta> page = objectMetaRepository
                 .findByObjectIdStartingWithAndStatusOnlyLatest(
                         escapedPrefix,
                         ObjectStatus.ACTIVE,
-                        org.springframework.data.domain.PageRequest.of(0, limit > 0 ? limit : 100));
+                        org.springframework.data.domain.PageRequest.of(safePage, safeLimit));
         for (ObjectMeta meta : page.getContent()) {
             metadataIntegrityService.verifyOrThrow(meta);
         }

@@ -221,6 +221,36 @@ class ContainerAndNetworkHardeningTest {
         assertEquals("DENY", health.getHeaders().getFirst("X-Frame-Options"));
         assertEquals("no-referrer", health.getHeaders().getFirst("Referrer-Policy"));
         assertNotNull(health.getHeaders().getFirst("Content-Security-Policy"));
+
+        // OPTIONS preflight must never be blocked with 401/403 by ApiKeyFilter or S3AuthenticationFilter
+        ResponseEntity<String> apiOptions = restTemplate.exchange(
+                "http://127.0.0.1:" + publicPort + "/api/v1/objects",
+                HttpMethod.OPTIONS,
+                new HttpEntity<>(new HttpHeaders()),
+                String.class);
+        assertNotEquals(HttpStatus.UNAUTHORIZED, apiOptions.getStatusCode());
+        assertNotEquals(HttpStatus.FORBIDDEN, apiOptions.getStatusCode());
+
+        ResponseEntity<String> s3Options = restTemplate.exchange(
+                "http://127.0.0.1:" + publicPort + "/s3/test-bucket/item.txt",
+                HttpMethod.OPTIONS,
+                new HttpEntity<>(new HttpHeaders()),
+                String.class);
+        assertNotEquals(HttpStatus.UNAUTHORIZED, s3Options.getStatusCode());
+        assertNotEquals(HttpStatus.FORBIDDEN, s3Options.getStatusCode());
+    }
+
+    @Test
+    void staticUiBundleMatchesWebsiteSourceAndAvoidsInlineXssPatterns() throws Exception {
+        for (String name : List.of("index.html", "docs.html", "console.html", "styles.css")) {
+            byte[] webBytes = Files.readAllBytes(resolveRepoFile("website/" + name));
+            byte[] staticBytes = Files.readAllBytes(resolveRepoFile("vault-node/src/main/resources/static/" + name));
+            assertArrayEquals(webBytes, staticBytes,
+                    "vault-node/src/main/resources/static/" + name + " must stay byte-identical to website/" + name);
+        }
+        String consoleHtml = Files.readString(resolveRepoFile("website/console.html"), StandardCharsets.UTF_8);
+        assertFalse(consoleHtml.contains("innerHTML"), "console.html must use DOM APIs / textContent instead of innerHTML");
+        assertFalse(consoleHtml.contains("onclick="), "console.html must not use inline onclick= handlers");
     }
 
     private static Path resolveRepoFile(String relative) {

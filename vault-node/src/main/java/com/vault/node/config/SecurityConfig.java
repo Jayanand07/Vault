@@ -16,6 +16,9 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
 import org.springframework.util.StringUtils;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+import org.springframework.web.filter.CorsFilter;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -45,6 +48,9 @@ public class SecurityConfig {
     @Value("${vault.s3.legacy-api-key-auth:false}")
     private boolean s3LegacyApiKeyAuth;
 
+    @Value("${vault.cors.allowed-origins:}")
+    private String corsAllowedOrigins;
+
     @Bean
     public FilterRegistrationBean<RequestCorrelationFilter> requestCorrelationFilter() {
         FilterRegistrationBean<RequestCorrelationFilter> registrationBean = new FilterRegistrationBean<>();
@@ -60,6 +66,47 @@ public class SecurityConfig {
         registrationBean.setFilter(new SecurityHeadersFilter());
         registrationBean.addUrlPatterns("/*");
         registrationBean.setOrder(Ordered.HIGHEST_PRECEDENCE + 1);
+        return registrationBean;
+    }
+
+    /**
+     * Explicit servlet-level CORS filter executed BEFORE auth and rate-limit filters so browser
+     * OPTIONS preflights work cleanly when {@code vault.cors.allowed-origins} is configured.
+     * Defaults to same-origin only (empty allowlist) and never exposes {@code /internal/*} or {@code /api/v1/admin/*}.
+     */
+    @Bean
+    public FilterRegistrationBean<CorsFilter> corsFilter() {
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        if (StringUtils.hasText(corsAllowedOrigins)) {
+            List<String> origins = Arrays.stream(corsAllowedOrigins.split(","))
+                    .map(String::trim)
+                    .filter(StringUtils::hasText)
+                    .toList();
+            if (!origins.isEmpty()) {
+                CorsConfiguration config = new CorsConfiguration();
+                config.setAllowedOrigins(origins);
+                config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"));
+                config.setAllowedHeaders(List.of(
+                        "X-API-Key", "X-Idempotency-Key", "X-Vault-Durability", "X-Request-Id",
+                        "Content-Type", "Range", "Authorization", "x-amz-date", "x-amz-content-sha256",
+                        "x-amz-checksum-crc32", "x-amz-checksum-crc32c", "x-amz-checksum-sha256"));
+                config.setExposedHeaders(List.of(
+                        "ETag", "Content-Range", "Accept-Ranges", "Content-Length",
+                        "X-Idempotency-Replayed", "X-Request-Id", "X-Vault-Version",
+                        "X-Vault-Checksum", "X-Vault-Consistency-Mode", "X-Vault-Leader-Address"));
+                config.setAllowCredentials(false);
+                config.setMaxAge(3600L);
+                source.registerCorsConfiguration("/api/v1/objects", config);
+                source.registerCorsConfiguration("/api/v1/objects/**", config);
+                source.registerCorsConfiguration("/api/v1/cluster/**", config);
+                source.registerCorsConfiguration("/s3", config);
+                source.registerCorsConfiguration("/s3/**", config);
+            }
+        }
+        FilterRegistrationBean<CorsFilter> registrationBean = new FilterRegistrationBean<>();
+        registrationBean.setFilter(new CorsFilter(source));
+        registrationBean.addUrlPatterns("/*");
+        registrationBean.setOrder(Ordered.HIGHEST_PRECEDENCE + 2);
         return registrationBean;
     }
 

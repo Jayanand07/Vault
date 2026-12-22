@@ -58,6 +58,9 @@ public class S3CompatibleController {
     private final ObjectProvider<S3LeaderForwarder> s3LeaderForwarderProvider;
     private final ObjectProvider<S3MultipartService> s3MultipartServiceProvider;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vault.node.metrics.VaultMetrics vaultMetrics;
+
     @GetMapping({"", "/"})
     public ResponseEntity<?> listBuckets(HttpServletRequest request) {
         try {
@@ -232,9 +235,15 @@ public class S3CompatibleController {
                 byte[] bodyBytes = readBoundedBytes(request.getInputStream(), MAX_COMPLETE_XML_BYTES);
                 S3MultipartService mp = requireMultipart();
                 S3LeaderForwarder forwarder = s3LeaderForwarderProvider.getIfAvailable();
-                String finalEtag = (forwarder != null && !forwarder.isLeader())
-                        ? forwarder.forwardMultipartComplete(bucket, rawKey, objectId, uploadId, bodyBytes)
-                        : mp.completeUpload(bucket, rawKey, objectId, uploadId, bodyBytes).etag();
+                String finalEtag;
+                if (forwarder != null && !forwarder.isLeader()) {
+                    finalEtag = forwarder.forwardMultipartComplete(bucket, rawKey, objectId, uploadId, bodyBytes);
+                } else {
+                    finalEtag = mp.completeUpload(bucket, rawKey, objectId, uploadId, bodyBytes).etag();
+                    if (vaultMetrics != null) {
+                        vaultMetrics.incrementWrites();
+                    }
+                }
 
                 String location = request.getRequestURL().toString();
                 String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
@@ -449,13 +458,16 @@ public class S3CompatibleController {
             String contentType = (meta.getContentType() != null && !meta.getContentType().isBlank())
                     ? meta.getContentType()
                     : MediaType.APPLICATION_OCTET_STREAM_VALUE;
-            return ResponseEntity.ok()
+            var headBuilder = ResponseEntity.ok()
                     .header("Content-Length", String.valueOf(totalSize))
                     .header("Accept-Ranges", "bytes")
                     .header("ETag", "\"" + effectiveEtag(meta) + "\"")
                     .header("Last-Modified", formatHttpDate(meta.getCreatedAt()))
-                    .header("Content-Type", contentType)
-                    .build();
+                    .header("Content-Type", contentType);
+            if (meta.getChecksumSha256() != null && !meta.getChecksumSha256().isBlank()) {
+                headBuilder.header("x-amz-meta-sha256", meta.getChecksumSha256());
+            }
+            return headBuilder.build();
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().build();
         } catch (Exception e) {

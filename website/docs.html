@@ -10,7 +10,7 @@
         .docs-container {
             max-width: 1000px;
             margin: 0 auto;
-            padding: 4rem 5%;
+            padding: 3rem 5%;
         }
         .docs-section {
             background: var(--surface-color);
@@ -18,133 +18,160 @@
             -webkit-backdrop-filter: blur(12px);
             border: 1px solid var(--surface-border);
             border-radius: 12px;
-            padding: 2.5rem;
-            margin-bottom: 3rem;
+            padding: 2rem;
+            margin-bottom: 2rem;
         }
         .docs-section h2 {
             color: var(--primary-color);
-            margin-bottom: 1.5rem;
+            margin-bottom: 1.25rem;
             border-bottom: 1px solid var(--surface-border);
             padding-bottom: 0.5rem;
         }
         .docs-section h3 {
             color: #fff;
-            margin: 2rem 0 1rem;
+            margin: 1.5rem 0 0.75rem;
         }
-        .docs-section p {
-            margin-bottom: 1rem;
+        .docs-section p, .docs-section li {
+            margin-bottom: 0.75rem;
             color: var(--text-secondary);
+            line-height: 1.6;
         }
         .code-block {
             background: #000;
             border: 1px solid var(--surface-border);
-            padding: 1.5rem;
+            padding: 1rem 1.25rem;
             border-radius: 8px;
             overflow-x: auto;
             font-family: 'JetBrains Mono', monospace;
-            font-size: 0.9rem;
-            margin: 1.5rem 0;
+            font-size: 0.85rem;
+            margin: 1rem 0;
             color: #fff;
+            white-space: pre;
         }
         .method {
             display: inline-block;
-            padding: 0.25rem 0.5rem;
+            padding: 0.2rem 0.5rem;
             border-radius: 4px;
-            font-weight: bold;
-            font-size: 0.85rem;
+            font-weight: 700;
+            font-size: 0.8rem;
             margin-right: 0.5rem;
+            min-width: 64px;
+            text-align: center;
         }
         .method.post { background: #27c93f; color: #000; }
         .method.get { background: #66fcf1; color: #000; }
         .method.delete { background: #ff5f56; color: #000; }
-        
         .api-endpoint {
             display: flex;
             align-items: center;
-            background: rgba(0,0,0,0.3);
-            padding: 0.75rem;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+            background: rgba(0,0,0,0.35);
+            padding: 0.65rem 0.85rem;
             border-radius: 6px;
             border: 1px solid var(--surface-border);
-            margin-bottom: 1rem;
+            margin-bottom: 0.65rem;
             font-family: 'JetBrains Mono', monospace;
+            font-size: 0.85rem;
+        }
+        .docs-links {
+            display: flex;
+            gap: 1rem;
+            flex-wrap: wrap;
+            margin-top: 1rem;
         }
     </style>
 </head>
 <body>
     <nav class="navbar">
         <div class="logo">Vault Docs</div>
+        <button type="button" class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false">&#9776;</button>
         <ul class="nav-links">
             <li><a href="index.html">Home</a></li>
-            <li><a href="console.html" style="color: var(--primary-color); font-weight: 600;">S3 Console</a></li>
+            <li><a href="console.html" style="color: var(--primary-color); font-weight: 600;">Ops Console</a></li>
+            <li><a id="nav-grafana" href="http://localhost:3000" target="_blank" rel="noopener noreferrer">Grafana</a></li>
+            <li><a href="/actuator/health" target="_blank" rel="noopener noreferrer">Health</a></li>
         </ul>
     </nav>
 
-    <div class="docs-container">
-        
-        <div class="docs-section" id="quickstart">
+    <main class="docs-container">
+        <section class="docs-section" id="quickstart">
             <h2>Quickstart Guide</h2>
-            <p>Vault is a highly available distributed storage engine. It runs best in a containerized environment. This guide shows how to spin up a local 3-node cluster.</p>
-            
-            <h3>1. Prerequisites</h3>
-            <p>You must have <a href="https://www.docker.com/products/docker-desktop/" target="_blank" style="color:var(--primary-color)">Docker</a> and Docker Compose installed on your system.</p>
-
-            <h3>2. Launch the Cluster</h3>
-            <p>Navigate to the project root directory and run:</p>
-            <div class="code-block">docker-compose up -d --build</div>
-            <p>This spins up:</p>
+            <p>Vault is a PostgreSQL-coordinated distributed object storage engine supporting both native REST APIs and AWS SigV4-compatible S3 clients (up to 5 GiB streamed into 64 MiB replicated chunks).</p>
+            <h3>1. Launch the 3-Node Compose Cluster</h3>
+            <div class="code-block">cp .env.example .env   # populate strong secrets (never defaults)
+docker compose up -d --build</div>
             <ul>
-                <li style="color:var(--text-secondary); margin-left: 1.5rem;">3 Vault Nodes (Ports: 8081, 8082, 8083)</li>
-                <li style="color:var(--text-secondary); margin-left: 1.5rem;">1 PostgreSQL instance (Port: 5432)</li>
-                <li style="color:var(--text-secondary); margin-left: 1.5rem;">Prometheus & Grafana (Port: 3000)</li>
+                <li>3 Vault nodes: client ports <code>8081</code>, <code>8082</code>, <code>8083</code> (internal replication &amp; metrics isolated on port <code>8090</code>)</li>
+                <li>PostgreSQL 15 metadata store (<code>5432</code>, bound to <code>127.0.0.1</code>)</li>
+                <li>Prometheus (<code>9090</code>, scrapes <code>:8090/actuator/prometheus</code>) &amp; Grafana (<code>3000</code>, bound to <code>127.0.0.1</code>)</li>
             </ul>
-
-            <h3>3. Verify Cluster Health</h3>
-            <p>Check the custom health endpoint to ensure the cluster has elected a leader and established quorum:</p>
+            <h3>2. Verify Health &amp; Observability</h3>
             <div class="code-block">curl -s http://localhost:8081/actuator/health</div>
-            <p>You should see <code>"status": "UP"</code> along with cluster topology details.</p>
-        </div>
+            <p><strong>Security note:</strong> Outside the <code>dev</code> profile, <code>/actuator/health</code> returns summary status only (<code>show-details: when_authorized</code>). <code>/actuator/metrics</code> and <code>/actuator/prometheus</code> are blocked (<code>404</code>) on client ports and served only on the internal port (<code>8090</code>).</p>
+            <div class="docs-links">
+                <a class="btn primary-btn-sm" href="console.html">Open Ops Console</a>
+                <a id="docs-grafana-link" class="btn secondary-btn" href="http://localhost:3000" target="_blank" rel="noopener noreferrer">Open Grafana Dashboard</a>
+            </div>
+        </section>
 
-        <div class="docs-section" id="api">
+        <section class="docs-section" id="rest-api">
+            <h2>Native REST &amp; Admin APIs (<code>X-API-Key</code>)</h2>
+            <p>Native REST and admin routes enforce scoped API keys via the <code>X-API-Key</code> header (<code>read</code>, <code>write</code>, or <code>admin</code> scope). Errors return structured JSON: <code>{"code","message","requestId"}</code> with an <code>X-Request-Id</code> response header.</p>
+            <div class="api-endpoint"><span class="method post">PUT</span><span>/api/v1/objects?key={id}</span><span>(write scope, raw binary, optional <code>X-Idempotency-Key</code> &amp; <code>X-Vault-Durability</code>)</span></div>
+            <div class="api-endpoint"><span class="method get">GET</span><span>/api/v1/objects?prefix=&amp;limit=100&amp;page=0</span><span>(read scope, paginated latest ACTIVE objects)</span></div>
+            <div class="api-endpoint"><span class="method get">GET</span><span>/api/v1/objects?key={id}</span><span>(read scope, checksum pre-verified stream)</span></div>
+            <div class="api-endpoint"><span class="method get">GET</span><span>/api/v1/objects/inspect?key={id}</span><span>(read scope, chunked &amp; replica health + node addresses)</span></div>
+            <div class="api-endpoint"><span class="method delete">DELETE</span><span>/api/v1/objects?key={id}</span><span>(write scope, tombstone version + GC)</span></div>
+            <div class="api-endpoint"><span class="method get">GET</span><span>/api/v1/cluster/status</span><span>(read scope, leader, term, node statuses, quorum, disk stats)</span></div>
+            <div class="api-endpoint"><span class="method get">GET</span><span>/api/v1/cluster/leader</span><span>(read scope, current leader ID and address)</span></div>
+            <div class="api-endpoint"><span class="method post">POST</span><span>/api/v1/admin/keys</span><span>(admin scope, issue scoped API key — raw key shown once)</span></div>
+            <div class="api-endpoint"><span class="method delete">DELETE</span><span>/api/v1/admin/keys/{id}</span><span>(admin scope, immediate revocation)</span></div>
+            <div class="api-endpoint"><span class="method post">POST</span><span>/api/v1/admin/s3-credentials</span><span>(admin scope, issue AES-256-GCM encrypted S3 SigV4 keypair)</span></div>
+            <div class="api-endpoint"><span class="method delete">DELETE</span><span>/api/v1/admin/s3-credentials/{accessKeyId}</span><span>(admin scope, immediate revocation)</span></div>
+            <div class="code-block">curl -X PUT -L "http://localhost:8081/api/v1/objects?key=demo/hello.txt" \
+  -H "X-API-Key: $VAULT_API_KEY" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @hello.txt</div>
+        </section>
+
+        <section class="docs-section" id="s3-api">
             <h2>S3-Compatible API Reference (AWS SigV4)</h2>
-            <p>Vault exposes a path-style S3-compatible endpoint verified against unmodified <code>boto3</code> and <code>aws-cli</code> using AWS Signature Version 4 (header and presigned URLs). Legacy <code>X-API-Key</code> fallback on <code>/s3/*</code> is disabled outside the <code>dev</code> profile.</p>
+            <p>Path-style <code>/s3/{bucket}/{key}</code> endpoints are verified against unmodified <code>boto3</code> and <code>aws-cli</code> using AWS Signature Version 4 (header and presigned URLs), Range GET (<code>206</code>), <code>HEAD</code> (with <code>x-amz-meta-sha256</code>), <code>CopyObject</code>, <code>ListObjectsV2</code>, and chunked zero-reassembly multipart uploads. Errors return S3-style XML with <code>RequestId</code>. Follower nodes transparently forward mutating S3 calls to the leader.</p>
+            <div class="code-block">aws --endpoint-url http://localhost:8081/s3 s3 cp ./file.bin s3://my-bucket/folder/file.bin
+aws --endpoint-url http://localhost:8081/s3 s3 cp s3://my-bucket/folder/file.bin ./downloaded.bin
+aws --endpoint-url http://localhost:8081/s3 s3 rm s3://my-bucket/folder/file.bin</div>
+            <p>Legacy <code>X-API-Key</code> fallback on <code>/s3/*</code> is disabled outside the <code>dev</code> profile.</p>
+        </section>
 
-            <h3>Upload an Object</h3>
-            <div class="api-endpoint">
-                <span class="method post">PUT</span>
-                <span>/s3/{bucket}/{key}</span>
-            </div>
-            <p>Accepts raw binary payloads up to 5 GiB (streamed into 64 MiB replicated chunks; multipart forms return HTTP 415) and replicates via cluster quorum.</p>
-            <div class="code-block">aws --endpoint-url http://localhost:8081/s3 s3 cp ./local-image.png s3://my-bucket/folder/image.png</div>
-            <p><strong>Note:</strong> <code>/api/*</code> routes enforce <code>X-API-Key</code> authentication (DB-backed scoped keys or bootstrap <code>VAULT_API_KEYS</code>); <code>/s3/*</code> routes enforce AWS SigV4 credentials issued via <code>/api/v1/admin/s3-credentials</code>.</p>
-
-            <h3>Download an Object</h3>
-            <div class="api-endpoint">
-                <span class="method get">GET</span>
-                <span>/s3/{bucket}/{key}</span>
-            </div>
-            <p>Streams the verified object from storage.</p>
-            <div class="code-block">aws --endpoint-url http://localhost:8081/s3 s3 cp s3://my-bucket/folder/image.png ./downloaded-image.png</div>
-
-            <h3>Delete an Object</h3>
-            <div class="api-endpoint">
-                <span class="method delete">DELETE</span>
-                <span>/s3/{bucket}/{key}</span>
-            </div>
-            <p>Creates a tombstone version marked for asynchronous garbage collection.</p>
-            <div class="code-block">aws --endpoint-url http://localhost:8081/s3 s3 rm s3://my-bucket/folder/image.png</div>
-        </div>
-
-        <div class="docs-section" id="architecture">
-            <h2>Postgres-Native Architecture</h2>
-            <p>Vault is engineered for apps that already use PostgreSQL.</p>
-            <br>
+        <section class="docs-section" id="architecture">
+            <h2>Architecture &amp; Integrity Guarantees</h2>
             <ul>
-                <li style="color:var(--text-secondary); margin-bottom: 0.8rem;"><strong>Relational Integrity:</strong> File metadata lives in the <code>objects</code> and <code>replicas</code> tables in your database. You can join your app tables with Vault's tables cleanly.</li>
-                <li style="color:var(--text-secondary); margin-bottom: 0.8rem;"><strong>Bounded Streaming:</strong> Files stream to local disk via collision-free <code>SHA-256(key)</code> object locators in bounded 8 KB chunks without buffering entire payloads in heap.</li>
-                <li style="color:var(--text-secondary); margin-bottom: 0.8rem;"><strong>PostgreSQL-Coordinated Leader Lease:</strong> Nodes use Postgres <code>election_state</code> leases and monotonic terms for leader coordination.</li>
-                <li style="color:var(--text-secondary); margin-bottom: 0.8rem;"><strong>Self-Healing:</strong> Background scrubbers verify SHA-256 checksums against metadata and trigger repair from peer replicas.</li>
+                <li><strong>PostgreSQL-Coordinated Metadata:</strong> Versioned <code>objects</code>, <code>replicas</code>, <code>object_chunks</code>, <code>object_chunk_replicas</code>, <code>credential_usage</code>, and <code>s3_buckets</code> tables managed by Flyway (<code>V1..V16</code>).</li>
+                <li><strong>Bounded Streaming:</strong> Payloads stream via 8 KiB buffers into <code>&lt;data-dir&gt;/tmp</code> and collision-free <code>SHA-256(key)</code> shard files (default 64 MiB chunks, 5 GiB max object).</li>
+                <li><strong>Signed Metadata &amp; Self-Healing:</strong> Every <code>ObjectMeta</code> row is HMAC-SHA-256 signed; reads verify checksums prior to serving and trigger quarantine + peer repair on bit-rot.</li>
+                <li><strong>Per-Credential Quotas &amp; Disk Headroom:</strong> Atomic SQL reservations return <code>507 Insufficient Storage</code> before exhausting node disk or tenant quotas.</li>
             </ul>
-        </div>
-    </div>
+        </section>
+    </main>
+
+    <script>
+        (function () {
+            var host = window.location.hostname || 'localhost';
+            var grafanaUrl = (window.location.protocol === 'https:' ? 'https://' : 'http://') + host + ':3000';
+            ['nav-grafana', 'docs-grafana-link'].forEach(function (id) {
+                var a = document.getElementById(id);
+                if (a) a.href = grafanaUrl;
+            });
+            var toggle = document.querySelector('.nav-toggle');
+            var links = document.querySelector('.nav-links');
+            if (toggle && links) {
+                toggle.addEventListener('click', function () {
+                    var open = links.classList.toggle('open');
+                    toggle.setAttribute('aria-expanded', String(open));
+                });
+            }
+        })();
+    </script>
 </body>
 </html>
