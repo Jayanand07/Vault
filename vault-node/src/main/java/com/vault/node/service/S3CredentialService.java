@@ -47,11 +47,7 @@ public class S3CredentialService {
     private static final char[] ACCESS_KEY_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".toCharArray();
     private static final Pattern HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]+$");
     private static final Pattern KEY_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
-    private static final Set<String> WEAK_LITERAL_KEYS = Set.of(
-            "changeme", "vault_secret", "vault-secret", "secret", "secret123",
-            "password", "admin", "test-key", "vault-dev-key", "dev-only-node-secret",
-            "dev-only-s3-master-key", "00000000000000000000000000000000"
-    );
+    private static final Set<String> WEAK_LITERAL_KEYS = com.vault.node.security.WeakSecretPolicy.EXPOSED_DEFAULT_KEY_MATERIAL;
     private static final SecureRandom RANDOM = new SecureRandom();
 
     public record IssuedS3Credential(

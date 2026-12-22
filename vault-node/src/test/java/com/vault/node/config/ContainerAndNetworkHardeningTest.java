@@ -197,6 +197,30 @@ class ContainerAndNetworkHardeningTest {
                 .block();
         assertNotNull(internalResp);
         assertEquals(HttpStatus.OK, internalResp.getStatusCode());
+
+        // Sensitive Actuator endpoints must return 404 on published client port and 200 on INTERNAL_PORT
+        ResponseEntity<String> publicProm = restTemplate.getForEntity(
+                "http://127.0.0.1:" + publicPort + "/actuator/prometheus", String.class);
+        assertEquals(HttpStatus.NOT_FOUND, publicProm.getStatusCode(),
+                "/actuator/prometheus must not be exposed on the published client port");
+
+        ResponseEntity<String> publicMetrics = restTemplate.getForEntity(
+                "http://127.0.0.1:" + publicPort + "/actuator/metrics", String.class);
+        assertEquals(HttpStatus.NOT_FOUND, publicMetrics.getStatusCode(),
+                "/actuator/metrics must not be exposed on the published client port");
+
+        ResponseEntity<String> internalMetrics = restTemplate.getForEntity(
+                "http://127.0.0.1:" + INTERNAL_PORT + "/actuator/metrics", String.class);
+        assertEquals(HttpStatus.OK, internalMetrics.getStatusCode(),
+                "/actuator/metrics must remain reachable on INTERNAL_PORT for monitoring");
+
+        // Security headers must be attached across responses
+        ResponseEntity<String> health = restTemplate.getForEntity(
+                "http://127.0.0.1:" + publicPort + "/actuator/health", String.class);
+        assertEquals("nosniff", health.getHeaders().getFirst("X-Content-Type-Options"));
+        assertEquals("DENY", health.getHeaders().getFirst("X-Frame-Options"));
+        assertEquals("no-referrer", health.getHeaders().getFirst("Referrer-Policy"));
+        assertNotNull(health.getHeaders().getFirst("Content-Security-Policy"));
     }
 
     private static Path resolveRepoFile(String relative) {

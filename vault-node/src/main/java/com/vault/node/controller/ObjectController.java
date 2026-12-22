@@ -955,8 +955,9 @@ public class ObjectController {
             return com.vault.node.security.ErrorResponses.entity(
                     HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
         } catch (com.vault.common.exception.InsufficientQuorumException e) {
+            log.warn("Insufficient quorum while reading object {}: {}", objectId, e.getMessage());
             return com.vault.node.security.ErrorResponses.entity(
-                    HttpStatus.INTERNAL_SERVER_ERROR, "INSUFFICIENT_QUORUM", e.getMessage());
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INSUFFICIENT_QUORUM", "Insufficient verified replicas available");
         } catch (MetadataIntegrityException e) {
             log.error("Metadata integrity check failed while reading object {}", objectId);
             return com.vault.node.security.ErrorResponses.entity(
@@ -964,7 +965,7 @@ public class ObjectController {
         } catch (Exception e) {
             log.error("Failed to read object {}", objectId, e);
             return com.vault.node.security.ErrorResponses.entity(
-                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", e.getMessage());
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to read object");
         }
     }
 
@@ -1212,10 +1213,10 @@ public class ObjectController {
             log.error("Failed to delete object {}", objectId, e);
             if (e instanceof com.vault.common.exception.InsufficientQuorumException) {
                 return com.vault.node.security.ErrorResponses.entity(
-                        HttpStatus.INSUFFICIENT_STORAGE, "INSUFFICIENT_QUORUM", e.getMessage());
+                        HttpStatus.INSUFFICIENT_STORAGE, "INSUFFICIENT_QUORUM", "Insufficient verified replicas available");
             }
             return com.vault.node.security.ErrorResponses.entity(
-                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", e.getMessage());
+                    HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Failed to delete object");
         }
     }
 }

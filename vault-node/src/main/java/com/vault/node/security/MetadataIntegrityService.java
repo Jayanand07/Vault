@@ -45,11 +45,7 @@ public class MetadataIntegrityService {
 
     private static final Pattern HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]+$");
     private static final Pattern KEY_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
-    private static final Set<String> WEAK_LITERAL_KEYS = Set.of(
-            "changeme", "secret", "secret123", "vault_secret", "vault-secret",
-            "password", "admin", "postgres", "test-key", "vault-dev-key",
-            "dev-only-node-secret", "dev-only-hmac-key"
-    );
+    private static final Set<String> WEAK_LITERAL_KEYS = WeakSecretPolicy.EXPOSED_DEFAULT_KEY_MATERIAL;
 
     private final boolean enabled;
     private final String activeKeyId;

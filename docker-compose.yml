@@ -1,120 +1,71 @@
+x-vault-node-env: &vault-node-env
+  VAULT_CLUSTER_SEEDS: "vault-node-1:8080,vault-node-2:8080,vault-node-3:8080"
+  SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/vault"
+  VAULT_DATA_DIR: "/data/vault"
+  VAULT_NODE_SECRET: "${VAULT_NODE_SECRET:?Set VAULT_NODE_SECRET in .env}"
+  VAULT_NODE_SECRET_PREVIOUS: "${VAULT_NODE_SECRET_PREVIOUS:-}"
+  VAULT_API_KEYS: "${VAULT_API_KEYS:?Set VAULT_API_KEYS in .env}"
+  VAULT_METADATA_HMAC_KEY: "${VAULT_METADATA_HMAC_KEY:?Set VAULT_METADATA_HMAC_KEY in .env}"
+  VAULT_METADATA_HMAC_KEY_ID: "${VAULT_METADATA_HMAC_KEY_ID:-v1}"
+  VAULT_METADATA_HMAC_VERIFICATION_KEYS: "${VAULT_METADATA_HMAC_VERIFICATION_KEYS:-}"
+  VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED: "${VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED:-false}"
+  VAULT_S3_MASTER_KEY: "${VAULT_S3_MASTER_KEY:?Set VAULT_S3_MASTER_KEY in .env}"
+  VAULT_S3_MASTER_KEY_ID: "${VAULT_S3_MASTER_KEY_ID:-s3k1}"
+  VAULT_S3_MASTER_VERIFICATION_KEYS: "${VAULT_S3_MASTER_VERIFICATION_KEYS:-}"
+  VAULT_INTERNAL_PORT: "8090"
+
+x-vault-node-common: &vault-node-common
+  image: vault-node:local
+  build:
+    context: .
+    target: ${VAULT_DOCKER_TARGET:-build-from-source}
+  expose: [ "8090" ]
+  networks:
+    - vault-public
+    - vault-internal
+  depends_on:
+    postgres: { condition: service_healthy }
+  secrets:
+    - db_password
+  cap_drop: [ "ALL" ]
+  security_opt: [ "no-new-privileges:true" ]
+  pids_limit: 512
+  healthcheck:
+    test: [ "CMD", "wget", "--spider", "-q", "http://localhost:8080/actuator/health" ]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+
 services:
   vault-node-1:
-    image: vault-node:local
-    build:
-      context: .
-      target: ${VAULT_DOCKER_TARGET:-build-from-source}
+    <<: *vault-node-common
     container_name: vault-node-1
     environment:
+      <<: *vault-node-env
       VAULT_NODE_ID: "11111111-1111-1111-1111-111111111111"
       VAULT_NODE_ADDRESS: "vault-node-1:8080"
-      VAULT_CLUSTER_SEEDS: "vault-node-1:8080,vault-node-2:8080,vault-node-3:8080"
-      SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/vault"
-      VAULT_DATA_DIR: "/data/vault"
-      VAULT_NODE_SECRET: "${VAULT_NODE_SECRET:?Set VAULT_NODE_SECRET in .env}"
-      VAULT_NODE_SECRET_PREVIOUS: "${VAULT_NODE_SECRET_PREVIOUS:-}"
-      VAULT_API_KEYS: "${VAULT_API_KEYS:?Set VAULT_API_KEYS in .env}"
-      VAULT_METADATA_HMAC_KEY: "${VAULT_METADATA_HMAC_KEY:?Set VAULT_METADATA_HMAC_KEY in .env}"
-      VAULT_METADATA_HMAC_KEY_ID: "${VAULT_METADATA_HMAC_KEY_ID:-v1}"
-      VAULT_METADATA_HMAC_VERIFICATION_KEYS: "${VAULT_METADATA_HMAC_VERIFICATION_KEYS:-}"
-      VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED: "${VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED:-false}"
-      VAULT_S3_MASTER_KEY: "${VAULT_S3_MASTER_KEY:?Set VAULT_S3_MASTER_KEY in .env}"
-      VAULT_S3_MASTER_KEY_ID: "${VAULT_S3_MASTER_KEY_ID:-s3k1}"
-      VAULT_S3_MASTER_VERIFICATION_KEYS: "${VAULT_S3_MASTER_VERIFICATION_KEYS:-}"
-      VAULT_INTERNAL_PORT: "8090"
     ports: [ "8081:8080" ]
-    expose: [ "8090" ]
     volumes: [ "vault-data-1:/data/vault" ]
-    networks:
-      - vault-public
-      - vault-internal
-    depends_on:
-      postgres: { condition: service_healthy }
-    secrets:
-      - db_password
-    healthcheck:
-      test: [ "CMD", "wget", "--spider", "-q", "http://localhost:8080/actuator/health" ]
-      interval: 10s
-      timeout: 5s
-      retries: 3
 
   vault-node-2:
-    image: vault-node:local
-    build:
-      context: .
-      target: ${VAULT_DOCKER_TARGET:-build-from-source}
+    <<: *vault-node-common
     container_name: vault-node-2
     environment:
+      <<: *vault-node-env
       VAULT_NODE_ID: "22222222-2222-2222-2222-222222222222"
       VAULT_NODE_ADDRESS: "vault-node-2:8080"
-      VAULT_CLUSTER_SEEDS: "vault-node-1:8080,vault-node-2:8080,vault-node-3:8080"
-      SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/vault"
-      VAULT_DATA_DIR: "/data/vault"
-      VAULT_NODE_SECRET: "${VAULT_NODE_SECRET:?Set VAULT_NODE_SECRET in .env}"
-      VAULT_NODE_SECRET_PREVIOUS: "${VAULT_NODE_SECRET_PREVIOUS:-}"
-      VAULT_API_KEYS: "${VAULT_API_KEYS:?Set VAULT_API_KEYS in .env}"
-      VAULT_METADATA_HMAC_KEY: "${VAULT_METADATA_HMAC_KEY:?Set VAULT_METADATA_HMAC_KEY in .env}"
-      VAULT_METADATA_HMAC_KEY_ID: "${VAULT_METADATA_HMAC_KEY_ID:-v1}"
-      VAULT_METADATA_HMAC_VERIFICATION_KEYS: "${VAULT_METADATA_HMAC_VERIFICATION_KEYS:-}"
-      VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED: "${VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED:-false}"
-      VAULT_S3_MASTER_KEY: "${VAULT_S3_MASTER_KEY:?Set VAULT_S3_MASTER_KEY in .env}"
-      VAULT_S3_MASTER_KEY_ID: "${VAULT_S3_MASTER_KEY_ID:-s3k1}"
-      VAULT_S3_MASTER_VERIFICATION_KEYS: "${VAULT_S3_MASTER_VERIFICATION_KEYS:-}"
-      VAULT_INTERNAL_PORT: "8090"
     ports: [ "8082:8080" ]
-    expose: [ "8090" ]
     volumes: [ "vault-data-2:/data/vault" ]
-    networks:
-      - vault-public
-      - vault-internal
-    depends_on:
-      postgres: { condition: service_healthy }
-    secrets:
-      - db_password
-    healthcheck:
-      test: [ "CMD", "wget", "--spider", "-q", "http://localhost:8080/actuator/health" ]
-      interval: 10s
-      timeout: 5s
-      retries: 3
 
   vault-node-3:
-    image: vault-node:local
-    build:
-      context: .
-      target: ${VAULT_DOCKER_TARGET:-build-from-source}
+    <<: *vault-node-common
     container_name: vault-node-3
     environment:
+      <<: *vault-node-env
       VAULT_NODE_ID: "33333333-3333-3333-3333-333333333333"
       VAULT_NODE_ADDRESS: "vault-node-3:8080"
-      VAULT_CLUSTER_SEEDS: "vault-node-1:8080,vault-node-2:8080,vault-node-3:8080"
-      SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/vault"
-      VAULT_DATA_DIR: "/data/vault"
-      VAULT_NODE_SECRET: "${VAULT_NODE_SECRET:?Set VAULT_NODE_SECRET in .env}"
-      VAULT_NODE_SECRET_PREVIOUS: "${VAULT_NODE_SECRET_PREVIOUS:-}"
-      VAULT_API_KEYS: "${VAULT_API_KEYS:?Set VAULT_API_KEYS in .env}"
-      VAULT_METADATA_HMAC_KEY: "${VAULT_METADATA_HMAC_KEY:?Set VAULT_METADATA_HMAC_KEY in .env}"
-      VAULT_METADATA_HMAC_KEY_ID: "${VAULT_METADATA_HMAC_KEY_ID:-v1}"
-      VAULT_METADATA_HMAC_VERIFICATION_KEYS: "${VAULT_METADATA_HMAC_VERIFICATION_KEYS:-}"
-      VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED: "${VAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED:-false}"
-      VAULT_S3_MASTER_KEY: "${VAULT_S3_MASTER_KEY:?Set VAULT_S3_MASTER_KEY in .env}"
-      VAULT_S3_MASTER_KEY_ID: "${VAULT_S3_MASTER_KEY_ID:-s3k1}"
-      VAULT_S3_MASTER_VERIFICATION_KEYS: "${VAULT_S3_MASTER_VERIFICATION_KEYS:-}"
-      VAULT_INTERNAL_PORT: "8090"
     ports: [ "8083:8080" ]
-    expose: [ "8090" ]
     volumes: [ "vault-data-3:/data/vault" ]
-    networks:
-      - vault-public
-      - vault-internal
-    depends_on:
-      postgres: { condition: service_healthy }
-    secrets:
-      - db_password
-    healthcheck:
-      test: [ "CMD", "wget", "--spider", "-q", "http://localhost:8080/actuator/health" ]
-      interval: 10s
-      timeout: 5s
-      retries: 3
 
   postgres:
     image: postgres:15-alpine
@@ -130,6 +81,7 @@ services:
       - vault-internal
     secrets:
       - db_password
+    security_opt: [ "no-new-privileges:true" ]
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U vault" ]
       interval: 5s
@@ -137,29 +89,32 @@ services:
       retries: 5
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.17.0
     container_name: vault-prometheus
     volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
       - "127.0.0.1:9090:9090"
     networks:
       - vault-public
       - vault-internal
+    cap_drop: [ "ALL" ]
+    security_opt: [ "no-new-privileges:true" ]
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.4.0
     container_name: vault-grafana
     environment:
       - GF_SECURITY_ADMIN_PASSWORD=${GF_SECURITY_ADMIN_PASSWORD:?Set GF_SECURITY_ADMIN_PASSWORD in .env}
     volumes:
-      - ./grafana/provisioning:/etc/grafana/provisioning
-      - ./grafana/dashboards:/var/lib/grafana/dashboards
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
       - "127.0.0.1:3000:3000"
     networks:
       - vault-public
       - vault-internal
+    security_opt: [ "no-new-privileges:true" ]
     depends_on:
       - prometheus
 

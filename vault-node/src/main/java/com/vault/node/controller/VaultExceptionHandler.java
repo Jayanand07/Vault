@@ -27,7 +27,10 @@ public class VaultExceptionHandler {
             MissingRequestHeaderException.class
     })
     public ResponseEntity<?> handleBadRequest(Exception ex, HttpServletRequest request) {
-        return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "INVALID_REQUEST", ex.getMessage());
+        String message = (ex instanceof HttpMessageNotReadableException)
+                ? "Malformed request body"
+                : "Missing required request parameter or header";
+        return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "INVALID_REQUEST", message);
     }
 
     @ExceptionHandler(NoResourceFoundException.class)

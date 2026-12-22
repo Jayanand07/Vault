@@ -80,6 +80,9 @@ vault:
   debug:
     enabled: false                      # enables PFD signal injection endpoint (NEVER in prod)
 
+server:
+  shutdown: graceful
+
 spring:
   servlet:
     multipart:
@@ -113,5 +116,7 @@ management:
   endpoint:
     health:
       show-details: ${VAULT_HEALTH_SHOW_DETAILS:when_authorized}
+      status:
+        order: DOWN,OUT_OF_SERVICE,DEGRADED,UP,UNKNOWN
       probes:
         enabled: true

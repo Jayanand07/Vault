@@ -1,6 +1,7 @@
 package com.vault.node.config;
 
 import com.vault.node.security.MetadataIntegrityService;
+import com.vault.node.security.WeakSecretPolicy;
 import com.vault.node.service.S3CredentialService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.InitializingBean;
@@ -22,17 +23,9 @@ import java.util.Set;
 @Component
 public class ProductionSafetyCheck implements InitializingBean {
 
-    private static final Set<String> EXPOSED_DEFAULT_DB_PASSWORDS = Set.of(
-            "vault_secret", "changeme", "password", "admin", "postgres", "secret"
-    );
-
-    private static final Set<String> EXPOSED_DEFAULT_NODE_SECRETS = Set.of(
-            "changeme", "vault_secret", "secret", "secret123", "dev-only-node-secret"
-    );
-
-    private static final Set<String> EXPOSED_DEFAULT_API_KEYS = Set.of(
-            "vault-dev-key", "test-key", "changeme", "vault-secret"
-    );
+    private static final Set<String> EXPOSED_DEFAULT_DB_PASSWORDS = WeakSecretPolicy.EXPOSED_DEFAULT_DB_PASSWORDS;
+    private static final Set<String> EXPOSED_DEFAULT_NODE_SECRETS = WeakSecretPolicy.EXPOSED_DEFAULT_NODE_SECRETS;
+    private static final Set<String> EXPOSED_DEFAULT_API_KEYS = WeakSecretPolicy.EXPOSED_DEFAULT_API_KEYS;
 
     private final Environment environment;
     private final String dbPassword;
@@ -97,7 +90,14 @@ public class ProductionSafetyCheck implements InitializingBean {
         S3CredentialService.validateRequiredConfiguration(s3MasterKey, s3MasterKeyId, s3MasterVerificationKeys);
 
         if (!metadataHmacEnabled) {
-            log.warn("SECURITY WARNING: Metadata HMAC integrity protection is explicitly disabled outside dev profile.");
+            boolean allowDisabled = environment.getProperty(
+                    "vault.security.metadata-hmac.allow-disabled-outside-dev", Boolean.class, false);
+            if (!allowDisabled) {
+                throw new IllegalStateException(
+                        "Refusing to start outside dev profile: vault.security.metadata-hmac.enabled=false requires "
+                                + "vault.security.metadata-hmac.allow-disabled-outside-dev=true.");
+            }
+            log.warn("SECURITY WARNING: Metadata HMAC integrity protection is explicitly disabled via break-glass flag.");
         }
 
         if (!StringUtils.hasText(dbPassword)) {
@@ -108,6 +108,11 @@ public class ProductionSafetyCheck implements InitializingBean {
             throw new IllegalStateException(
                     "Refusing to start outside dev profile: spring.datasource.password uses a known exposed default.");
         }
+        if (dbPassword.trim().length() < WeakSecretPolicy.MIN_SECRET_LENGTH_OUTSIDE_DEV) {
+            throw new IllegalStateException(
+                    "Refusing to start outside dev profile: DB_PASSWORD must be at least "
+                            + WeakSecretPolicy.MIN_SECRET_LENGTH_OUTSIDE_DEV + " characters.");
+        }
 
         if (!StringUtils.hasText(nodeSecret)) {
             throw new IllegalStateException(
@@ -116,6 +121,11 @@ public class ProductionSafetyCheck implements InitializingBean {
         if (EXPOSED_DEFAULT_NODE_SECRETS.contains(nodeSecret.trim())) {
             throw new IllegalStateException(
                     "Refusing to start outside dev profile: vault.cluster.node-secret uses a known exposed default.");
+        }
+        if (nodeSecret.trim().length() < WeakSecretPolicy.MIN_SECRET_LENGTH_OUTSIDE_DEV) {
+            throw new IllegalStateException(
+                    "Refusing to start outside dev profile: VAULT_NODE_SECRET must be at least "
+                            + WeakSecretPolicy.MIN_SECRET_LENGTH_OUTSIDE_DEV + " characters.");
         }
         if (StringUtils.hasText(previousNodeSecrets)) {
             for (String prev : previousNodeSecrets.split(",")) {
@@ -139,6 +149,11 @@ public class ProductionSafetyCheck implements InitializingBean {
             if (EXPOSED_DEFAULT_API_KEYS.contains(key)) {
                 throw new IllegalStateException(
                         "Refusing to start outside dev profile: vault.security.api-keys contains a known exposed dev key.");
+            }
+            if (key.length() < WeakSecretPolicy.MIN_SECRET_LENGTH_OUTSIDE_DEV) {
+                throw new IllegalStateException(
+                        "Refusing to start outside dev profile: each VAULT_API_KEYS entry must be at least "
+                                + WeakSecretPolicy.MIN_SECRET_LENGTH_OUTSIDE_DEV + " characters.");
             }
         }
     }

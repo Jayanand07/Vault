@@ -155,6 +155,31 @@ class SecurityDefaultsRegressionTest {
     }
 
     @Test
+    void productionSafetyCheckRejectsShortSecretsAndDisabledHmacOutsideDev() {
+        contextRunner
+                .withPropertyValues(
+                        "spring.datasource.password=short-pw",
+                        "vault.cluster.node-secret=" + TestEphemeralCredentials.nodeCredential(),
+                        "vault.security.api-keys=" + TestEphemeralCredentials.clientKey(),
+                        "vault.security.metadata-hmac.key=" + TestEphemeralCredentials.metadataHmacKey(),
+                        "vault.s3.master-key=" + TestEphemeralCredentials.metadataHmacKey()
+                )
+                .run(context -> assertNotNull(context.getStartupFailure(),
+                        "Node must reject <16-char DB_PASSWORD outside dev profile"));
+
+        contextRunner
+                .withPropertyValues(
+                        "spring.datasource.password=" + TestEphemeralCredentials.dbCredential(),
+                        "vault.cluster.node-secret=" + TestEphemeralCredentials.nodeCredential(),
+                        "vault.security.api-keys=" + TestEphemeralCredentials.clientKey(),
+                        "vault.security.metadata-hmac.enabled=false",
+                        "vault.s3.master-key=" + TestEphemeralCredentials.metadataHmacKey()
+                )
+                .run(context -> assertNotNull(context.getStartupFailure(),
+                        "Node must reject disabled metadata HMAC outside dev without explicit break-glass flag"));
+    }
+
+    @Test
     void devProfileSuppliesDevDefaultsAndAllowsLocalStartup() {
         contextRunner
                 .withPropertyValues("spring.profiles.active=dev")
