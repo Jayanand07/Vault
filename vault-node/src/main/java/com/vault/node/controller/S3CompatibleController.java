@@ -5,6 +5,7 @@ import com.vault.node.model.ObjectMeta;
 import com.vault.node.security.AwsSigV4Verifier;
 import com.vault.node.security.ErrorResponses;
 import com.vault.node.security.ObjectIdValidator;
+import com.vault.node.service.AuditEventService;
 import com.vault.node.service.S3CatalogService;
 import com.vault.node.service.S3LeaderForwarder;
 import com.vault.node.service.S3MultipartService;
@@ -61,11 +62,57 @@ public class S3CompatibleController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.vault.node.metrics.VaultMetrics vaultMetrics;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private AuditEventService auditEventService;
+
+    @org.springframework.beans.factory.annotation.Value("${vault.security.enforce-bucket-acls:false}")
+    private boolean enforceBucketAcls = false;
+
+    private static String actorIdOf(HttpServletRequest request) {
+        if (request == null) return null;
+        Object attr = request.getAttribute(com.vault.node.security.ApiKeyFilter.REQUEST_API_KEY_ID_ATTR);
+        return attr != null ? attr.toString() : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean isAdminOf(HttpServletRequest request) {
+        if (request == null) return false;
+        Object attr = request.getAttribute(com.vault.node.security.ApiKeyFilter.REQUEST_API_KEY_SCOPES_ATTR);
+        if (attr instanceof java.util.Collection<?> scopes) {
+            return scopes.contains("admin");
+        }
+        return false;
+    }
+
+    private ResponseEntity<?> authorizeBucket(String bucket, HttpServletRequest request, boolean headOnly) {
+        if (!enforceBucketAcls) {
+            return null;
+        }
+        S3CatalogService catalog = s3CatalogServiceProvider.getIfAvailable();
+        if (catalog == null) {
+            return null;
+        }
+        String actorId = actorIdOf(request);
+        boolean isAdmin = isAdminOf(request);
+        if (!catalog.canAccessBucket(bucket, actorId, isAdmin)) {
+            if (auditEventService != null) {
+                auditEventService.record(actorId, "BUCKET_ACCESS_DENIED", "BUCKET", bucket, "DENIED",
+                        request.getMethod() + " denied by bucket ownership ACL");
+            }
+            return headOnly
+                    ? ResponseEntity.status(HttpStatus.FORBIDDEN).build()
+                    : ErrorResponses.entity(request, HttpStatus.FORBIDDEN, "AccessDenied", "Access Denied");
+        }
+        return null;
+    }
+
     @GetMapping({"", "/"})
     public ResponseEntity<?> listBuckets(HttpServletRequest request) {
         try {
             S3CatalogService catalog = requireCatalog();
-            List<S3CatalogService.BucketEntry> buckets = catalog.listBuckets();
+            List<S3CatalogService.BucketEntry> buckets = enforceBucketAcls
+                    ? catalog.listBuckets(actorIdOf(request), isAdminOf(request))
+                    : catalog.listBuckets();
             StringBuilder xml = new StringBuilder();
             xml.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
                     .append("<ListAllMyBucketsResult xmlns=\"").append(S3_XML_NS).append("\">")
@@ -91,6 +138,10 @@ public class S3CompatibleController {
     public ResponseEntity<?> headBucket(@PathVariable String bucket, HttpServletRequest request) {
         try {
             S3CatalogService catalog = requireCatalog();
+            ResponseEntity<?> denied = authorizeBucket(bucket, request, true);
+            if (denied != null) {
+                return denied;
+            }
             return catalog.bucketExists(bucket)
                     ? ResponseEntity.ok().build()
                     : ResponseEntity.notFound().build();
@@ -106,10 +157,21 @@ public class S3CompatibleController {
     public ResponseEntity<?> createBucket(@PathVariable String bucket, HttpServletRequest request) {
         try {
             S3CatalogService catalog = requireCatalog();
-            catalog.createBucket(bucket);
+            String actorId = actorIdOf(request);
+            boolean isAdmin = isAdminOf(request);
+            catalog.createBucket(bucket, actorId, enforceBucketAcls ? isAdmin : true);
+            if (auditEventService != null) {
+                auditEventService.record(actorId, "BUCKET_CREATE", "BUCKET", bucket, "SUCCESS", null);
+            }
             return ResponseEntity.ok()
                     .header("Location", "/" + bucket)
                     .build();
+        } catch (S3CatalogService.BucketAccessDeniedException e) {
+            if (auditEventService != null) {
+                auditEventService.record(actorIdOf(request), "BUCKET_ACCESS_DENIED", "BUCKET", bucket, "DENIED",
+                        "CreateBucket on bucket owned by another credential");
+            }
+            return ErrorResponses.entity(request, HttpStatus.FORBIDDEN, "AccessDenied", "Access Denied");
         } catch (IllegalArgumentException e) {
             return ErrorResponses.entity(request, HttpStatus.BAD_REQUEST, "InvalidBucketName", e.getMessage());
         } catch (Exception e) {
@@ -122,7 +184,15 @@ public class S3CompatibleController {
     public ResponseEntity<?> deleteBucket(@PathVariable String bucket, HttpServletRequest request) {
         try {
             S3CatalogService catalog = requireCatalog();
-            return switch (catalog.deleteBucket(bucket)) {
+            ResponseEntity<?> denied = authorizeBucket(bucket, request, false);
+            if (denied != null) {
+                return denied;
+            }
+            S3CatalogService.DeleteBucketOutcome outcome = catalog.deleteBucket(bucket);
+            if (outcome == S3CatalogService.DeleteBucketOutcome.DELETED && auditEventService != null) {
+                auditEventService.record(actorIdOf(request), "BUCKET_DELETE", "BUCKET", bucket, "SUCCESS", null);
+            }
+            return switch (outcome) {
                 case DELETED -> ResponseEntity.noContent().build();
                 case NOT_FOUND -> ErrorResponses.entity(
                         request, HttpStatus.NOT_FOUND, "NoSuchBucket", "The specified bucket does not exist");
@@ -147,6 +217,10 @@ public class S3CompatibleController {
             HttpServletRequest request) {
         try {
             S3CatalogService catalog = requireCatalog();
+            ResponseEntity<?> denied = authorizeBucket(bucket, request, false);
+            if (denied != null) {
+                return denied;
+            }
             S3CatalogService.ListV2Page page =
                     catalog.listObjectsV2(bucket, prefix, delimiter, maxKeys, continuationToken);
 
@@ -211,6 +285,10 @@ public class S3CompatibleController {
         }
         try {
             String objectId = buildAndValidateObjectId(bucket, rawKey);
+            ResponseEntity<?> denied = authorizeBucket(bucket, request, false);
+            if (denied != null) {
+                return denied;
+            }
             if (request.getParameter("uploads") != null) {
                 S3MultipartService mp = requireMultipart();
                 S3LeaderForwarder forwarder = s3LeaderForwarderProvider.getIfAvailable();
@@ -218,6 +296,10 @@ public class S3CompatibleController {
                 String uploadId = (forwarder != null && !forwarder.isLeader())
                         ? forwarder.forwardMultipartCreate(request, bucket, objectId, request.getContentType(), apiKeyId)
                         : mp.initiateUpload(bucket, objectId, request.getContentType(), apiKeyId);
+                S3CatalogService catalog = s3CatalogServiceProvider.getIfAvailable();
+                if (catalog != null) {
+                    catalog.ensureBucketNamespace(bucket, apiKeyId);
+                }
 
                 String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
                         + "<InitiateMultipartUploadResult xmlns=\"" + S3_XML_NS + "\">"
@@ -230,7 +312,11 @@ public class S3CompatibleController {
                         .body(xml);
             }
 
-            String uploadId = request.getParameter("uploadId");
+            ResponseEntity<?> putDenied = authorizeBucket(bucket, request, false);
+        if (putDenied != null) {
+            return putDenied;
+        }
+        String uploadId = request.getParameter("uploadId");
             if (uploadId != null && !uploadId.isBlank()) {
                 byte[] bodyBytes = readBoundedBytes(request.getInputStream(), MAX_COMPLETE_XML_BYTES);
                 S3MultipartService mp = requireMultipart();
@@ -284,6 +370,10 @@ public class S3CompatibleController {
             return createBucket(bucket, request);
         }
 
+        ResponseEntity<?> putDenied = authorizeBucket(bucket, request, false);
+        if (putDenied != null) {
+            return putDenied;
+        }
         String uploadId = request.getParameter("uploadId");
         String partNumRaw = request.getParameter("partNumber");
         if (uploadId != null && partNumRaw != null) {
@@ -305,7 +395,7 @@ public class S3CompatibleController {
             if (storeResp.getStatusCode().is2xxSuccessful()) {
                 S3CatalogService catalog = s3CatalogServiceProvider.getIfAvailable();
                 if (catalog != null) {
-                    catalog.ensureBucketNamespace(bucket);
+                    catalog.ensureBucketNamespace(bucket, actorIdOf(request));
                 }
                 ResponseEntity.BodyBuilder ok = ResponseEntity.ok()
                         .header("ETag", "\"" + decoded.md5Hex() + "\"");
@@ -359,6 +449,10 @@ public class S3CompatibleController {
                     request);
         }
 
+        ResponseEntity<?> getDenied = authorizeBucket(bucket, request, false);
+        if (getDenied != null) {
+            return getDenied;
+        }
         String uploadId = request.getParameter("uploadId");
         if (uploadId != null && !uploadId.isBlank()) {
             return handleListParts(bucket, rawKey, uploadId, request);
@@ -450,6 +544,10 @@ public class S3CompatibleController {
         }
         try {
             String objectId = buildAndValidateObjectId(bucket, rawKey);
+            ResponseEntity<?> denied = authorizeBucket(bucket, request, true);
+            if (denied != null) {
+                return denied;
+            }
             ObjectMeta meta = vaultController.findLatestActiveMeta(objectId);
             if (meta == null) {
                 return ResponseEntity.notFound().build();
@@ -484,6 +582,10 @@ public class S3CompatibleController {
         if (rawKey.isEmpty()) {
             return deleteBucket(bucket, request);
         }
+        ResponseEntity<?> delDenied = authorizeBucket(bucket, request, false);
+        if (delDenied != null) {
+            return delDenied;
+        }
         String uploadId = request.getParameter("uploadId");
         if (uploadId != null && !uploadId.isBlank()) {
             return handleAbortMultipart(bucket, rawKey, uploadId, request);
@@ -496,6 +598,9 @@ public class S3CompatibleController {
                     : vaultController.deleteObject(objectId);
 
             if (response.getStatusCode().is2xxSuccessful()) {
+                if (auditEventService != null) {
+                    auditEventService.record(actorIdOf(request), "OBJECT_DELETE", "OBJECT", objectId, "SUCCESS", "via s3");
+                }
                 return ResponseEntity.noContent().build();
             }
             return ErrorResponses.adaptS3Response(request, response);
@@ -523,6 +628,13 @@ public class S3CompatibleController {
         ObjectController.VerifiedObjectRead resolved = null;
         try {
             validator.validateOrThrow(srcObjectId);
+            int srcSlash = srcObjectId.indexOf('/');
+            if (srcSlash > 0) {
+                ResponseEntity<?> srcDenied = authorizeBucket(srcObjectId.substring(0, srcSlash), request, false);
+                if (srcDenied != null) {
+                    return srcDenied;
+                }
+            }
             String destObjectId = buildAndValidateObjectId(destBucket, rawDestKey);
 
             resolved = vaultController.resolveVerifiedObject(srcObjectId);
@@ -559,7 +671,7 @@ public class S3CompatibleController {
 
             S3CatalogService catalog = s3CatalogServiceProvider.getIfAvailable();
             if (catalog != null) {
-                catalog.ensureBucketNamespace(destBucket);
+                catalog.ensureBucketNamespace(destBucket, actorIdOf(request));
             }
 
             String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"

@@ -23,6 +23,9 @@ public class S3Bucket {
     @Column(name = "created_at", nullable = false)
     private OffsetDateTime createdAt;
 
+    @Column(name = "owner_credential_id", length = 128)
+    private String ownerCredentialId;
+
     @PrePersist
     protected void onCreate() {
         if (createdAt == null) {
