@@ -1182,6 +1182,22 @@ public class ObjectController {
         return deleteObject(objectId);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vault.node.service.AuditEventService auditEventService;
+
+    private void recordObjectDeleteAudit(String objectId) {
+        if (auditEventService == null) {
+            return;
+        }
+        String actorId = null;
+        var attrs = org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+        if (attrs instanceof org.springframework.web.context.request.ServletRequestAttributes sra) {
+            Object attr = sra.getRequest().getAttribute(com.vault.node.security.ApiKeyFilter.REQUEST_API_KEY_ID_ATTR);
+            actorId = attr != null ? attr.toString() : null;
+        }
+        auditEventService.record(actorId, "OBJECT_DELETE", "OBJECT", objectId, "SUCCESS", null);
+    }
+
     @DeleteMapping("/{*objectPath}")
     public ResponseEntity<?> deleteObjectByPath(@PathVariable String objectPath) {
         return deleteObject(normalizePathKey(objectPath));
@@ -1211,6 +1227,7 @@ public class ObjectController {
 
             objectService.delete(objectId);
             vaultMetrics.incrementDeletes();
+            recordObjectDeleteAudit(objectId);
             return ResponseEntity.noContent().build();
             
         } catch (IllegalArgumentException e) {

@@ -40,6 +40,12 @@ public class S3CatalogService {
 
     private static final Pattern VALID_BUCKET = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$");
 
+    public static class BucketAccessDeniedException extends RuntimeException {
+        public BucketAccessDeniedException(String message) {
+            super(message);
+        }
+    }
+
     public record BucketEntry(String name, OffsetDateTime createdAt) {}
 
     public record ListV2Page(
@@ -69,9 +75,17 @@ public class S3CatalogService {
     }
 
     public BucketEntry createBucket(String bucket) {
+        return createBucket(bucket, null, true);
+    }
+
+    public BucketEntry createBucket(String bucket, String ownerCredentialId, boolean isAdmin) {
         validateBucketName(bucket);
         S3Bucket existing = bucketRepository.findById(bucket).orElse(null);
         if (existing != null) {
+            if (!isAdmin && existing.getOwnerCredentialId() != null
+                    && !existing.getOwnerCredentialId().equals(ownerCredentialId)) {
+                throw new BucketAccessDeniedException("Access Denied: bucket belongs to another credential");
+            }
             return new BucketEntry(existing.getName(), existing.getCreatedAt());
         }
         try {
@@ -83,17 +97,30 @@ public class S3CatalogService {
                 S3Bucket entity = new S3Bucket();
                 entity.setName(bucket);
                 entity.setCreatedAt(OffsetDateTime.now());
+                entity.setOwnerCredentialId(ownerCredentialId);
                 return bucketRepository.saveAndFlush(entity);
             });
+            if (!isAdmin && saved.getOwnerCredentialId() != null
+                    && !saved.getOwnerCredentialId().equals(ownerCredentialId)) {
+                throw new BucketAccessDeniedException("Access Denied: bucket belongs to another credential");
+            }
             return new BucketEntry(saved.getName(), saved.getCreatedAt());
         } catch (DataIntegrityViolationException ignored) {
             S3Bucket winner = bucketRepository.findById(bucket)
                     .orElseThrow(() -> new IllegalStateException("Bucket disappeared after concurrent create: " + bucket));
+            if (!isAdmin && winner.getOwnerCredentialId() != null
+                    && !winner.getOwnerCredentialId().equals(ownerCredentialId)) {
+                throw new BucketAccessDeniedException("Access Denied: bucket belongs to another credential");
+            }
             return new BucketEntry(winner.getName(), winner.getCreatedAt());
         }
     }
 
     public void ensureBucketNamespace(String bucket) {
+        ensureBucketNamespace(bucket, null);
+    }
+
+    public void ensureBucketNamespace(String bucket, String ownerCredentialId) {
         if (bucket == null || !VALID_BUCKET.matcher(bucket).matches() || bucketRepository.existsById(bucket)) {
             return;
         }
@@ -105,6 +132,7 @@ public class S3CatalogService {
                     S3Bucket entity = new S3Bucket();
                     entity.setName(bucket);
                     entity.setCreatedAt(OffsetDateTime.now());
+                    entity.setOwnerCredentialId(ownerCredentialId);
                     bucketRepository.saveAndFlush(entity);
                 }
                 return null;
@@ -112,6 +140,18 @@ public class S3CatalogService {
         } catch (DataIntegrityViolationException ignored) {
             // Concurrent PutObject / CreateBucket auto-registering the same bucket is benign.
         }
+    }
+
+    @Transactional(readOnly = true)
+    public boolean canAccessBucket(String bucket, String actorId, boolean isAdmin) {
+        if (isAdmin) {
+            return true;
+        }
+        S3Bucket existing = bucketRepository.findById(bucket).orElse(null);
+        if (existing == null || existing.getOwnerCredentialId() == null) {
+            return true;
+        }
+        return existing.getOwnerCredentialId().equals(actorId);
     }
 
     private <T> T runInRequiresNew(Supplier<T> work) {
@@ -155,8 +195,18 @@ public class S3CatalogService {
 
     @Transactional(readOnly = true)
     public List<BucketEntry> listBuckets() {
+        return listBuckets(null, true);
+    }
+
+    @Transactional(readOnly = true)
+    public List<BucketEntry> listBuckets(String actorId, boolean isAdmin) {
         Map<String, OffsetDateTime> buckets = new TreeMap<>();
+        Set<String> deniedNamespaces = new LinkedHashSet<>();
         for (S3Bucket b : bucketRepository.findAllByOrderByNameAsc()) {
+            if (!isAdmin && b.getOwnerCredentialId() != null && !b.getOwnerCredentialId().equals(actorId)) {
+                deniedNamespaces.add(b.getName());
+                continue;
+            }
             buckets.put(b.getName(), b.getCreatedAt());
         }
         List<ObjectMeta> allLatest = entityManager.createQuery(
@@ -173,6 +223,9 @@ public class S3CatalogService {
             int slash = meta.getObjectId().indexOf('/');
             if (slash > 0) {
                 String ns = meta.getObjectId().substring(0, slash);
+                if (deniedNamespaces.contains(ns)) {
+                    continue;
+                }
                 OffsetDateTime ts = meta.getCreatedAt() != null ? meta.getCreatedAt() : OffsetDateTime.now();
                 buckets.merge(ns, ts, (oldTs, newTs) -> newTs.isBefore(oldTs) ? newTs : oldTs);
             }

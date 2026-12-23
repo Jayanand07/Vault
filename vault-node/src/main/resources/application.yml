@@ -46,6 +46,7 @@ vault:
 
   security:
     api-keys: ${VAULT_API_KEYS:}                     # comma-separated client API keys (required outside dev profile)
+    enforce-bucket-acls: ${VAULT_ENFORCE_BUCKET_ACLS:false} # opt-in multi-tenant mode: restrict S3 buckets to owner credential or admin scope
     rate-limit-write-per-sec: 100
     rate-limit-read-per-sec: 500
     metadata-hmac:
