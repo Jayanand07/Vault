@@ -72,6 +72,12 @@ vault:
     max-per-key-bytes: ${VAULT_MAX_PER_KEY_BYTES:10737418240}          # 10 GiB retained storage cap per object key
     max-per-credential-bytes: ${VAULT_MAX_PER_CREDENTIAL_BYTES:21474836480} # 20 GiB total storage cap per API/S3 credential
 
+  encryption:
+    enabled: ${VAULT_ENCRYPTION_ENABLED:false}                         # opt-in AES-256-GCM envelope encryption at rest
+    master-key-id: ${VAULT_ENCRYPTION_MASTER_KEY_ID:ek1}
+    master-key: ${VAULT_ENCRYPTION_MASTER_KEY:}                        # >= 256-bit hex or base64 KEK (never logged)
+    verification-keys: ${VAULT_ENCRYPTION_VERIFICATION_KEYS:}          # optional keyId=key,... entries for rotation
+
   idempotency:
     lease-ms: ${VAULT_IDEMPOTENCY_LEASE_MS:15000}
 
