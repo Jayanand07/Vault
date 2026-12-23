@@ -255,7 +255,7 @@ class SelfHealingRegressionTest {
 
         Replica replicaA = replica("rebalance/active.bin", 1L, NODE_A_ID, checksum, ReplicaStatus.HEALTHY);
         when(nodeRegistryService.getActiveNodes()).thenReturn(List.of(nodeA, nodeB));
-        when(metadataService.findAllActive()).thenReturn(List.of(activeMeta));
+        when(metadataService.findActiveBatchAfterCursor(anyString(), anyInt())).thenReturn(List.of(activeMeta));
         when(replicaRepository.findByObjectIdAndVersion("rebalance/active.bin", 1L))
                 .thenReturn(List.of(replicaA));
         when(nodeRepository.findById(NODE_A_ID)).thenReturn(Optional.of(nodeA));

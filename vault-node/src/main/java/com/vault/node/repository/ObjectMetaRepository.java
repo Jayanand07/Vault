@@ -21,6 +21,12 @@ public interface ObjectMetaRepository extends JpaRepository<ObjectMeta, ObjectMe
     Optional<ObjectMeta> findFirstByObjectIdOrderByVersionDesc(String objectId);
     @org.springframework.data.jpa.repository.Query("SELECT m FROM ObjectMeta m WHERE m.version = (SELECT MAX(m2.version) FROM ObjectMeta m2 WHERE m2.objectId = m.objectId AND m2.status IN (com.vault.common.model.ObjectStatus.ACTIVE, com.vault.common.model.ObjectStatus.TOMBSTONED)) AND m.status = :status")
     java.util.List<ObjectMeta> findByStatusOnlyLatest(@org.springframework.data.repository.query.Param("status") ObjectStatus status);
+
+    @org.springframework.data.jpa.repository.Query("SELECT m FROM ObjectMeta m WHERE m.objectId > :cursor AND m.version = (SELECT MAX(m2.version) FROM ObjectMeta m2 WHERE m2.objectId = m.objectId AND m2.status IN (com.vault.common.model.ObjectStatus.ACTIVE, com.vault.common.model.ObjectStatus.TOMBSTONED)) AND m.status = :status ORDER BY m.objectId ASC")
+    java.util.List<ObjectMeta> findLatestByStatusAfterCursor(
+            @org.springframework.data.repository.query.Param("status") ObjectStatus status,
+            @org.springframework.data.repository.query.Param("cursor") String cursor,
+            org.springframework.data.domain.Pageable pageable);
     
     @org.springframework.data.jpa.repository.Query("SELECT m FROM ObjectMeta m WHERE m.objectId LIKE CONCAT(:prefix, '%') ESCAPE '\\' AND m.version = (SELECT MAX(m2.version) FROM ObjectMeta m2 WHERE m2.objectId = m.objectId AND m2.status IN (com.vault.common.model.ObjectStatus.ACTIVE, com.vault.common.model.ObjectStatus.TOMBSTONED)) AND m.status = :status")
     org.springframework.data.domain.Page<ObjectMeta> findByObjectIdStartingWithAndStatusOnlyLatest(@org.springframework.data.repository.query.Param("prefix") String prefix, @org.springframework.data.repository.query.Param("status") ObjectStatus status, org.springframework.data.domain.Pageable pageable);

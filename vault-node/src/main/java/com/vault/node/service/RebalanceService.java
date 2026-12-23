@@ -37,6 +37,15 @@ public class RebalanceService {
     @Value("${vault.rebalance.rate-limit-objects-per-sec:10}")
     private int rateLimitObjectsPerSec = 10;
 
+    @Value("${vault.rebalance.batch-size:0}")
+    private int configuredBatchSize = 0;
+
+    private volatile String lastCursor = "";
+
+    public String getLastCursor() {
+        return lastCursor;
+    }
+
     public RebalanceService(
             MetadataService metadataService,
             NodeRegistryService nodeRegistryService,
@@ -80,24 +89,39 @@ public class RebalanceService {
             return;
         }
 
-        List<ObjectMeta> allActive;
+        int maxActionsPerCycle = Math.max(1, rateLimitObjectsPerSec);
+        int batchSize = configuredBatchSize > 0
+                ? configuredBatchSize
+                : Math.max(10, Math.min(250, maxActionsPerCycle * 5));
+
+        List<ObjectMeta> activeBatch;
         try {
-            allActive = metadataService.findAllActive();
+            activeBatch = metadataService.findActiveBatchAfterCursor(lastCursor, batchSize);
+            if (activeBatch.isEmpty() && !lastCursor.isEmpty()) {
+                lastCursor = "";
+                activeBatch = metadataService.findActiveBatchAfterCursor("", batchSize);
+            }
         } catch (com.vault.node.security.MetadataIntegrityException e) {
             log.error("Aborting rebalance cycle: metadata integrity verification failed");
             return;
         }
+        if (activeBatch.isEmpty()) {
+            return;
+        }
 
-        int maxActionsPerCycle = Math.max(1, rateLimitObjectsPerSec);
         int actionsQueued = 0;
         int repairsQueued = 0;
         int removalsQueued = 0;
+        boolean hitLimit = false;
+        String processedLastKey = lastCursor;
 
-        for (ObjectMeta obj : allActive) {
+        for (ObjectMeta obj : activeBatch) {
             if (actionsQueued >= maxActionsPerCycle) {
+                hitLimit = true;
                 log.info("Rebalance cycle reached per-cycle limit ({}); deferring remaining objects.", maxActionsPerCycle);
                 break;
             }
+            processedLastKey = obj.getObjectId();
             List<Node> shouldBeOn = hashRing.getTargetNodes(
                     obj.getObjectId(), obj.getDurabilityTier().getN(), obj.getDurabilityTier());
             Set<UUID> shouldBeOnIds = shouldBeOn.stream().map(Node::getNodeId).collect(Collectors.toSet());
@@ -185,6 +209,14 @@ public class RebalanceService {
                     }
                 }
             }
+        }
+
+        if (hitLimit) {
+            lastCursor = processedLastKey;
+        } else if (activeBatch.size() < batchSize) {
+            lastCursor = "";
+        } else {
+            lastCursor = activeBatch.get(activeBatch.size() - 1).getObjectId();
         }
 
         if (repairsQueued > 0 || removalsQueued > 0) {

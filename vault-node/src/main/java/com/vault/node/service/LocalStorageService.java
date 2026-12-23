@@ -387,12 +387,44 @@ public class LocalStorageService {
             }
 
             channel.position(0);
-            return Channels.newInputStream(channel);
+            return new SeekableChannelInputStream(channel);
         } catch (Throwable t) {
             try {
                 channel.close();
             } catch (IOException ignored) {}
             throw t;
+        }
+    }
+
+    public record DigestResult(String sha256, long sizeBytes) {}
+
+    /**
+     * Computes SHA-256 and byte length of a stored local replica or chunk without loading it into memory.
+     *
+     * @return digest and size, or {@code null} if the file does not exist locally
+     */
+    public DigestResult computeDigest(String objectId, long version, Integer chunkIndex)
+            throws IOException, NoSuchAlgorithmException {
+        Path path = chunkIndex != null
+                ? getChunkFilePath(objectId, version, chunkIndex)
+                : getFilePath(objectId, version);
+        if (!Files.exists(path)) {
+            return null;
+        }
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            long size = channel.size();
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            ByteBuffer buffer = ByteBuffer.allocate(8192);
+            while (channel.read(buffer) != -1) {
+                buffer.flip();
+                digest.update(buffer);
+                buffer.clear();
+            }
+            StringBuilder sb = new StringBuilder(64);
+            for (byte b : digest.digest()) {
+                sb.append(String.format("%02x", b));
+            }
+            return new DigestResult(sb.toString(), size);
         }
     }
 
