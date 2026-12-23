@@ -198,8 +198,8 @@ class SecurityDefaultsRegressionTest {
             pom = Path.of("vault-node", "pom.xml");
         }
         String xml = Files.readString(pom, StandardCharsets.UTF_8);
-        assertFalse(xml.contains("flyway-database-postgresql"),
-                "Mixed Flyway 10 flyway-database-postgresql module must not be present with Boot 3.2.4 flyway-core 9.x");
+        assertTrue(xml.contains("flyway-database-postgresql"),
+                "Spring Boot 3.4 / Flyway 10 requires flyway-database-postgresql for PostgreSQL 15 migrations");
         assertTrue(xml.contains("<goal>repackage</goal>"),
                 "spring-boot-maven-plugin must configure repackage execution for runnable fat JAR");
     }
