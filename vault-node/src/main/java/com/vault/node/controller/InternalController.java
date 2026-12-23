@@ -468,6 +468,67 @@ public class InternalController {
         return getInternalObject(objectId, version, null, secret);
     }
 
+    @GetMapping("/verify-digest")
+    public ResponseEntity<java.util.Map<String, Object>> verifyDigest(
+            @RequestParam("key") String objectId,
+            @RequestParam long version,
+            @RequestParam(value = "chunkIndex", required = false) Integer chunkIndex,
+            @RequestParam(value = "expectedChecksum", required = false) String expectedChecksum,
+            @RequestParam(value = "expectedSizeBytes", defaultValue = "-1") long expectedSizeBytes,
+            @RequestHeader("X-Vault-Node-Secret") String secret) {
+
+        if (!isAuthorized(secret)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        try {
+            objectIdValidator.validateOrThrow(objectId);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().build();
+        }
+
+        try {
+            String rowChecksum;
+            if (chunkIndex != null) {
+                if (objectChunkReplicaRepository == null) {
+                    return ResponseEntity.ok(java.util.Map.of("status", "MISSING"));
+                }
+                rowChecksum = objectChunkReplicaRepository
+                        .findById(new ObjectChunkReplicaId(
+                                objectId, version, chunkIndex, nodeRegistryService.getSelfNodeId()))
+                        .map(ObjectChunkReplica::getChecksumSha256)
+                        .orElse(null);
+            } else {
+                rowChecksum = replicaRepository
+                        .findById(new com.vault.node.model.ReplicaId(
+                                objectId, version, nodeRegistryService.getSelfNodeId()))
+                        .map(com.vault.node.model.Replica::getChecksumSha256)
+                        .orElse(null);
+            }
+            if (rowChecksum == null) {
+                return ResponseEntity.ok(java.util.Map.of("status", "MISSING"));
+            }
+
+            LocalStorageService.DigestResult digest =
+                    localStorageService.computeDigest(objectId, version, chunkIndex);
+            if (digest == null) {
+                return ResponseEntity.ok(java.util.Map.of("status", "MISSING"));
+            }
+
+            boolean sizeOk = expectedSizeBytes < 0 || digest.sizeBytes() == expectedSizeBytes;
+            boolean rowHashOk = digest.sha256().equalsIgnoreCase(rowChecksum);
+            boolean expectedHashOk = expectedChecksum == null || expectedChecksum.isBlank()
+                    || digest.sha256().equalsIgnoreCase(expectedChecksum);
+            String status = (sizeOk && rowHashOk && expectedHashOk) ? "VERIFIED" : "CORRUPT";
+            return ResponseEntity.ok(java.util.Map.of(
+                    "status", status,
+                    "actualChecksum", digest.sha256(),
+                    "actualSizeBytes", digest.sizeBytes()));
+        } catch (Exception e) {
+            log.error("Failed verifying local digest for {} v{} c{}", objectId, version, chunkIndex, e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+        }
+    }
+
     @GetMapping("/objects")
     public ResponseEntity<InputStreamResource> getInternalObject(
             @RequestParam("key") String objectId,

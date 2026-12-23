@@ -89,7 +89,8 @@ public class PeerObjectClient {
     }
 
     /**
-     * Verifies a peer's copy checksum without keeping a temp file afterwards (used for STRONG read quorum checks).
+     * Verifies a peer's copy checksum via lightweight {@code /internal/verify-digest} without transferring
+     * payload bytes over the network (falling back to streaming verify on 404/405 for rolling upgrades).
      */
     public FetchStatus verifyRemoteChecksum(
             Node sourceNode,
@@ -97,7 +98,7 @@ public class PeerObjectClient {
             long version,
             String expectedChecksum,
             long expectedSizeBytes) {
-        return fetchAndVerify(sourceNode, objectId, version, null, expectedChecksum, expectedSizeBytes, false).status();
+        return verifyRemoteDigest(sourceNode, objectId, version, null, expectedChecksum, expectedSizeBytes);
     }
 
     public FetchStatus verifyRemoteChunkChecksum(
@@ -107,8 +108,63 @@ public class PeerObjectClient {
             int chunkIndex,
             String expectedChecksum,
             long expectedSizeBytes) {
-        return fetchAndVerify(
-                sourceNode, objectId, version, chunkIndex, expectedChecksum, expectedSizeBytes, false).status();
+        return verifyRemoteDigest(sourceNode, objectId, version, chunkIndex, expectedChecksum, expectedSizeBytes);
+    }
+
+    private FetchStatus verifyRemoteDigest(
+            Node sourceNode,
+            String objectId,
+            long version,
+            Integer chunkIndex,
+            String expectedChecksum,
+            long expectedSizeBytes) {
+        if (sourceNode == null || sourceNode.getAddress() == null || sourceNode.getAddress().isBlank()) {
+            return FetchStatus.UNREACHABLE_OR_ERROR;
+        }
+        UriComponentsBuilder uriBuilder = UriComponentsBuilder
+                .fromHttpUrl("http://" + sourceNode.getAddress() + "/internal/verify-digest")
+                .queryParam("key", objectId)
+                .queryParam("version", version);
+        if (chunkIndex != null) {
+            uriBuilder.queryParam("chunkIndex", chunkIndex);
+        }
+        if (expectedChecksum != null && !expectedChecksum.isBlank()) {
+            uriBuilder.queryParam("expectedChecksum", expectedChecksum);
+        }
+        if (expectedSizeBytes >= 0) {
+            uriBuilder.queryParam("expectedSizeBytes", expectedSizeBytes);
+        }
+        URI uri = uriBuilder.build().encode().toUri();
+        try {
+            java.util.Map<String, Object> resp = internalWebClient.get()
+                    .uri(uri)
+                    .header("X-Vault-Node-Secret", nodeSecret)
+                    .retrieve()
+                    .bodyToMono(new org.springframework.core.ParameterizedTypeReference<java.util.Map<String, Object>>() {})
+                    .block();
+            if (resp == null || resp.get("status") == null) {
+                return FetchStatus.UNREACHABLE_OR_ERROR;
+            }
+            return switch (String.valueOf(resp.get("status"))) {
+                case "VERIFIED" -> FetchStatus.VERIFIED;
+                case "CORRUPT" -> FetchStatus.CORRUPT;
+                default -> FetchStatus.UNREACHABLE_OR_ERROR;
+            };
+        } catch (org.springframework.web.reactive.function.client.WebClientResponseException e) {
+            int code = e.getStatusCode().value();
+            if (code == 404 || code == 405) {
+                // Rolling-upgrade compatibility with peers that predate /internal/verify-digest
+                return fetchAndVerify(
+                        sourceNode, objectId, version, chunkIndex, expectedChecksum, expectedSizeBytes, false).status();
+            }
+            log.warn("Digest verification failed on peer {} for {} v{}: HTTP {}",
+                    sourceNode.getAddress(), objectId, version, code);
+            return FetchStatus.UNREACHABLE_OR_ERROR;
+        } catch (Exception e) {
+            log.warn("Digest verification failed on peer {} for {} v{}: {}",
+                    sourceNode.getAddress(), objectId, version, e.getMessage());
+            return FetchStatus.UNREACHABLE_OR_ERROR;
+        }
     }
 
     private FetchResult fetchAndVerify(
@@ -215,20 +271,11 @@ public class PeerObjectClient {
     }
 
     /**
-     * Opens an InputStream on {@code tempFile} that deletes {@code tempFile} when closed.
+     * Opens a seekable InputStream on {@code tempFile} that deletes {@code tempFile} when closed.
      */
     public InputStream openDeleteOnCloseStream(Path tempFile) throws IOException {
-        InputStream raw = Files.newInputStream(tempFile);
-        return new FilterInputStream(raw) {
-            @Override
-            public void close() throws IOException {
-                try {
-                    super.close();
-                } finally {
-                    deleteQuietly(tempFile);
-                }
-            }
-        };
+        FileChannel channel = FileChannel.open(tempFile, StandardOpenOption.READ);
+        return new SeekableChannelInputStream(channel, () -> deleteQuietly(tempFile));
     }
 
     public static void deleteQuietly(Path path) {

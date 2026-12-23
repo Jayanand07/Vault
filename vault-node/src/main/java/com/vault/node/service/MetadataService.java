@@ -535,6 +535,24 @@ public class MetadataService {
         return results;
     }
 
+    /**
+     * Keyset-paginated read of latest ACTIVE objects strictly after {@code cursor}
+     * (empty string starts from the beginning) so background scanners stay bounded in memory.
+     */
+    @Transactional(readOnly = true)
+    public List<ObjectMeta> findActiveBatchAfterCursor(String cursor, int batchSize) {
+        String safeCursor = cursor != null ? cursor : "";
+        int safeLimit = Math.max(1, Math.min(batchSize, 1000));
+        List<ObjectMeta> results = objectMetaRepository.findLatestByStatusAfterCursor(
+                ObjectStatus.ACTIVE,
+                safeCursor,
+                org.springframework.data.domain.PageRequest.of(0, safeLimit));
+        for (ObjectMeta meta : results) {
+            metadataIntegrityService.verifyOrThrow(meta);
+        }
+        return results;
+    }
+
     @Transactional(readOnly = true)
     public org.springframework.data.domain.Page<ObjectMeta> listObjects(String prefix, int limit) {
         return listObjects(prefix, limit, 0);

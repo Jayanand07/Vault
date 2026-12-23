@@ -343,7 +343,7 @@ class EarlyQuorumAndTopologyRegressionTest {
             m.setStatus(ObjectStatus.ACTIVE);
             activeObjects.add(m);
         }
-        when(metadataService.findAllActive()).thenReturn(activeObjects);
+        when(metadataService.findActiveBatchAfterCursor(anyString(), anyInt())).thenReturn(activeObjects);
 
         rebalanceService.reconcile();
         // rate-limit-objects-per-sec=2 caps total queued operations per cycle at 2 (instead of 4*3=12)
