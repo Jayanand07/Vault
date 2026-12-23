@@ -1,7 +1,7 @@
 # Vault — Implemented Features & Current Status
 
-> **Baseline Branch:** `main` (through PRs `#11`–`#17`: Java 17, Spring Boot 3.2.4, PostgreSQL 15, Flyway `V1..V16`, release tag `v0.5.0`)
-> **Release Posture:** **Phase 2 Chunking, Security Hardening & Unified Console Verified** — **Batches A–D**, Phase 0.5/0.9, Phase 1 S3 SigV4, Phase 2 Chunking/Quota (`V14`–`V15`), P0/P1 audit fixes (`V16`), security/actuator hardening, and the XSS-free Ops Console + expanded Grafana dashboard are merged and green on `main`. See [`RUNBOOK.md`](RUNBOOK.md) and [`../SECURITY.md`](../SECURITY.md).
+> **Baseline Branch:** `main` (through PRs `#11`–`#22`: Java 17, Spring Boot 3.4.13, PostgreSQL 15, Flyway `V1..V17`, release tags `v0.4.0`–`v0.6.0`)
+> **Release Posture:** **Phase 2 Chunking, Security Hardening, Unified Console, mTLS, Audit/ACLs & Envelope Encryption** — **Batches A–D**, Phase 0.5/0.9, Phase 1 S3 SigV4, Phase 2 Chunking/Quota (`V14`–`V15`), P0/P1 audit fixes (`V16`), opt-in internal mTLS, `/internal/verify-digest` + O(1) `FileChannel` seeks + keyset rebalance cursor, opt-in `V17` bucket ownership ACLs + append-only `audit_events`, opt-in `VLTENC01` AES-256-GCM envelope encryption at rest, and Spring Boot `3.4.13` are in place. See [`RUNBOOK.md`](RUNBOOK.md) and [`../SECURITY.md`](../SECURITY.md).
 > **See Also:** [`FUTURE_SCOPE.md`](FUTURE_SCOPE.md) · [`MTLS_PLAN.md`](MTLS_PLAN.md) · [`SECURITY_THREATS_AND_MITIGATIONS.md`](SECURITY_THREATS_AND_MITIGATIONS.md)
 
 ---
@@ -10,7 +10,7 @@
 
 ### Core Architecture & Database (`vault-common`, `vault-node`, `db/migration`)
 - **Two-Module Maven Build:** `vault-common` (DTOs, enums, exceptions, `ChecksumUtil`, SHA-256 hashed `ObjectKey`) and `vault-node` (Spring Boot node).
-- **PostgreSQL Schema (`V1`–`V16`):**
+- **PostgreSQL Schema (`V1`–`V17`):**
   - `V1`–`V7`: `nodes` (`UP`/`DEGRADED`/`SUSPECT`/`DOWN`), `objects` (versioned `PENDING`/`ACTIVE`/`TOMBSTONED`/`FAILED`, normalized `checksum_sha256` `VARCHAR(64)`), `replicas`, `election_state`, `idempotency_keys`.
   - `V8`: Object metadata integrity columns (`metadata_hmac`, `metadata_hmac_key_id`) + `idx_objects_unsigned_metadata`.
   - `V9`: Scoped idempotency (`fingerprint`, `owner_token`, `lease_expires_at`) + `idx_idempotency_lease_expires`.
@@ -21,6 +21,7 @@
   - `V14`: Fixed-size chunked storage (`objects.chunk_size`, `objects.chunk_count`, `object_chunks` with `chunk_order`, `object_chunk_replicas`, `multipart_uploads.version`/`term`/`next_chunk_index`, `multipart_parts.chunk_indices`).
   - `V15`: Per-credential storage quota (`credential_usage`: `used_bytes`, `reserved_bytes`, `quota_bytes`, `updated_at`; `objects.owner_credential_id`, `objects.quota_reserved_bytes`; `multipart_uploads.owner_credential_id`).
   - `V16`: Operational indexes for GC, `PENDING`, pattern-prefix, HMAC key-rotation, replica, and multipart lookups; widens `multipart_parts.chunk_indices` to `TEXT`.
+  - `V17`: `s3_buckets.owner_credential_id` (+ index) for opt-in bucket ownership ACLs and append-only `audit_events` table (+ time/actor indexes).
 - **PostgreSQL-Coordinated Leader Lease:** Atomic leader election, lease renewal, and term fencing in `ElectionService` / `ElectionRepository` + `HeartbeatService`.
 - **Consistent Hash Ring Placement:** `ConsistentHashRing` selects target nodes per durability tier (`TEMPORARY`, `STANDARD`, `CRITICAL`).
 
@@ -65,8 +66,9 @@
 | **Phase 0.9 Foundations** | LF `.gitattributes` + fail-closed `smoke_compose.sh` + scheduling default; `V10` `api_keys` store + `/api/v1/admin/keys`; rotating node secrets + `MTLS_PLAN.md`; JSON/S3 XML error contract + `X-Request-Id`; `soak_compose.py` (30m / 5m CI) | **Done** (verified in CI run [`47552823605`](https://github.com/Jayanand07/Vault/actions/runs/47552823605)) |
 | **Phase 1 S3 Compatibility** | `V11` AES-256-GCM `s3_credentials` + `/api/v1/admin/s3-credentials`; AWS SigV4 header & presigned auth; bounded `aws-chunked` + trailer checksums; `V12` buckets + `PutObject`/`GetObject` (`Range`)/`HeadObject`/`DeleteObject`/`CopyObject`/`ListObjectsV2`; `V13` Multipart Uploads (`Create`/`UploadPart`/`Complete`/`Abort`/`ListParts`) + follower forwarding + GC; live 3-node `boto3` & `aws-cli` CI verification (`verify_s3_compat.py`) | **Done** (verified in CI run [`47792342361`](https://github.com/Jayanand07/Vault/actions/runs/47792342361)) |
 | **Phase 2 Chunking & Quota Hardening** | `V14` `object_chunks` / `object_chunk_replicas` (64 MiB default, 5 GiB max object size); bounded 8 KB stream + deferred spool cleanup; cross-chunk Range `206`; zero-reassembly S3 multipart + concurrent `UploadPart` `REQUIRES_NEW` allocation; `V15` `credential_usage` atomic quota + replica disk headroom (`507`) + equal-size key overwrite fix; `open-in-view: false` + `READ_COMMITTED` claim; 20 concurrent single-credential S3 PUTs & 1 GiB bounded-heap CI verification (`verify_chunking_compose.py`) | **Done** (3 green runs on `03ca8d2`: [`48967134849`](https://github.com/Jayanand07/Vault/actions/runs/48967134849), [`48967150871`](https://github.com/Jayanand07/Vault/actions/runs/48967150871), [`48968477782`](https://github.com/Jayanand07/Vault/actions/runs/48968477782)) |
-| **Audit Hardening (PRs `#14`–`#17`)** | P0 data-integrity fixes (scrubber race, multipart MD5, forwarder abort/timeout, atomic PG15 quota upsert, dedicated heartbeat pool); P1 correctness + `V16` indexes/TEXT widening; security headers, actuator isolation, `WeakSecretPolicy`, pinned Compose hardening; XSS-free Ops Console, servlet `CorsFilter`, enriched APIs, expanded 11-panel Grafana dashboard | **Done** (`f70e1ba`, all 4 PRs 2/2 green in CI) |
-| **Remaining Scale/Enterprise Epics** | Internal mTLS (`MTLS_PLAN.md`), tenant/bucket ACLs, KMS/envelope encryption at rest, multi-leader placement groups, erasure coding | **Open** |
+| **Audit Hardening (PRs `#14`–`#18`)** | P0 data-integrity fixes; P1 correctness + `V16` indexes/TEXT widening; security headers, actuator isolation, `WeakSecretPolicy`, pinned Compose hardening; XSS-free Ops Console, servlet `CorsFilter`, enriched APIs, 11-panel Grafana dashboard; hardened scripts, compiler/Lombok config, `SECURITY.md`, `RUNBOOK.md`, unit tests | **Done** (`a90a571`, tag `v0.6.0`, all 5 PRs 2/2 green) |
+| **Scale & Enterprise Security Foundations (PRs `#19`–`#22`)** | Opt-in internal mTLS (`InternalTlsConfig`, Tomcat HTTPS, `WebClient`/`S3LeaderForwarder`, `gen_internal_mtls_certs.sh`); `/internal/verify-digest`, `SeekableChannelInputStream`, keyset `RebalanceService` cursor; `V17` opt-in bucket ownership ACLs + append-only `audit_events` + `405` handler; opt-in `VLTENC01` framed AES-256-GCM envelope encryption + pluggable `KeyManagementProvider` | **Done** (`6f8fc01`, all 4 PRs 2/2 green) |
+| **Remaining Long-Term Architectural Epics** | Multi-leader placement groups (replacing `election_state(id=1)` mutex), sharded quota counters, erasure coding (`RS(8,4)`), segment packing, OIDC SSO, distributed gateway rate limiting, external KMS adapter | **Open** |
 
 ### Phase 0.5, 0.9, 1 & 2 Resolution Notes
 - **PR #5 (`phase0-hardening`):** Fixed PR #4 test wiring, made `EarlyQuorumAndTopologyRegressionTest` deterministic, verified `V8 -> V9` migration, quarantine self-healing, GC resilience, Prometheus/network isolation, and `chaos_compose_leader_kill.py`.

@@ -5,7 +5,7 @@
 
 [![Vault CI](https://github.com/Jayanand07/Vault/actions/workflows/ci.yml/badge.svg)](https://github.com/Jayanand07/Vault/actions/workflows/ci.yml)
 [![Java](https://img.shields.io/badge/Java-17%20%7C%2021-ED8B00?style=flat&logo=openjdk&logoColor=white)](https://openjdk.org/)
-[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2.4-6DB33F?style=flat&logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
+[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.4.13-6DB33F?style=flat&logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15-4169E1?style=flat&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![S3 Adapter](https://img.shields.io/badge/S3%20Compatibility-SigV4%20%26%20Multipart%20Verified-FF9900?style=flat&logo=amazons3&logoColor=white)](docs/API_REFERENCE.md)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -190,7 +190,7 @@ curl -H "X-API-Key: $VAULT_API_KEY" "http://localhost:8081/api/v1/objects?key=re
 
 | Tool | Command | Description |
 | :--- | :--- | :--- |
-| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V16`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
+| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V17`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
 | **3-Node Compose Smoke** | `bash scripts/smoke_compose.sh` | Boots 3 Vault nodes + PostgreSQL 15 via Docker Compose and verifies PUT, idempotency replay, GET, `/inspect`, container disk bit-rot fallback, and DELETE -> 404. |
 | **Benchmark Suite** | `python scripts/benchmark.py -c 4 -n 100 -s 64` | Measures throughput (ops/sec, MB/s) and latency percentiles (p50, p95, p99). |
 | **Chaos Harness** | `python scripts/chaos_test.py` | Injects 1-bit corruption on disk and asserts transparent read-repair. |
@@ -243,10 +243,10 @@ vault/
 | [**consistency-model.md**](docs/consistency-model.md) | Consistency semantics, read/write quorum guarantees, and leader-fencing invariants. |
 | [**SECRETS_REMEDIATION.md**](docs/SECRETS_REMEDIATION.md) | Secret rotation, credential hygiene, and Git history cleanup procedure. |
 | [**MTLS_PLAN.md**](docs/MTLS_PLAN.md) | Planned internal node-to-node mTLS migration guide for port `8090`. |
-| [**RUNBOOK.md**](docs/RUNBOOK.md) | Operational alert triage, backup/restore, rolling upgrades (`V1..V16`), and capacity baseline. |
+| [**RUNBOOK.md**](docs/RUNBOOK.md) | Operational alert triage, backup/restore, rolling upgrades (`V1..V17`), and capacity baseline. |
 | [**SECURITY.md**](SECURITY.md) | Vulnerability reporting policy and deployment security checklist. |
 | [**SECURITY_THREATS_AND_MITIGATIONS.md**](docs/SECURITY_THREATS_AND_MITIGATIONS.md) | Threat model and recommended safeguards for metadata and storage boundaries. |
-| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V16`) and Phase/batch readiness status. |
+| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V17`) and Phase/batch readiness status. |
 | [**FUTURE_SCOPE.md**](docs/FUTURE_SCOPE.md) | Remaining security, encryption-at-rest, multi-tenancy, and scale-out roadmap. |
 
 ---
