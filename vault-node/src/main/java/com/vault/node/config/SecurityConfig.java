@@ -1,5 +1,6 @@
 package com.vault.node.config;
 
+import com.vault.node.metrics.VaultMetrics;
 import com.vault.node.security.ApiKeyFilter;
 import com.vault.node.security.AwsSigV4Verifier;
 import com.vault.node.security.InternalEndpointFilter;
@@ -111,9 +112,15 @@ public class SecurityConfig {
     }
 
     @Bean
-    public FilterRegistrationBean<InternalEndpointFilter> internalEndpointFilter() {
+    public FilterRegistrationBean<InternalEndpointFilter> internalEndpointFilter(
+            ObjectProvider<InternalTlsConfig> internalTlsConfigProvider,
+            ObjectProvider<VaultMetrics> vaultMetricsProvider) {
+        InternalTlsConfig tlsConfig = internalTlsConfigProvider.getIfAvailable();
+        boolean mtlsEnabled = tlsConfig != null && tlsConfig.isEnabled();
+        boolean clientAuthRequired = tlsConfig != null && tlsConfig.isClientAuthRequired();
         FilterRegistrationBean<InternalEndpointFilter> registrationBean = new FilterRegistrationBean<>();
-        registrationBean.setFilter(new InternalEndpointFilter(internalPort));
+        registrationBean.setFilter(new InternalEndpointFilter(
+                internalPort, mtlsEnabled, clientAuthRequired, vaultMetricsProvider.getIfAvailable()));
         registrationBean.addUrlPatterns(
                 "/internal/*",
                 "/actuator/metrics",

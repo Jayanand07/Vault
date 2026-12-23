@@ -89,6 +89,24 @@ public class ProductionSafetyCheck implements InitializingBean {
 
         S3CredentialService.validateRequiredConfiguration(s3MasterKey, s3MasterKeyId, s3MasterVerificationKeys);
 
+        boolean mtlsEnabled = environment.getProperty("vault.internal.mtls.enabled", Boolean.class, false);
+        boolean requireMtlsOutsideDev = environment.getProperty(
+                "vault.internal.mtls.require-mtls-outside-dev", Boolean.class, false);
+        if (requireMtlsOutsideDev && !mtlsEnabled) {
+            throw new IllegalStateException(
+                    "Refusing to start outside dev profile: vault.internal.mtls.require-mtls-outside-dev=true "
+                            + "requires vault.internal.mtls.enabled=true.");
+        }
+        if (mtlsEnabled) {
+            InternalTlsConfig.validateConfiguration(
+                    true,
+                    environment.getProperty("vault.internal.mtls.client-auth", "need"),
+                    environment.getProperty("vault.internal.mtls.key-store", ""),
+                    environment.getProperty("vault.internal.mtls.trust-store", ""),
+                    environment.getProperty("vault.internal.mtls.key-store-type", "PKCS12"),
+                    environment.getProperty("vault.internal.mtls.trust-store-type", "PKCS12"));
+        }
+
         if (!metadataHmacEnabled) {
             boolean allowDisabled = environment.getProperty(
                     "vault.security.metadata-hmac.allow-disabled-outside-dev", Boolean.class, false);

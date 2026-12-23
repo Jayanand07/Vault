@@ -76,6 +76,16 @@ vault:
 
   internal:
     port: ${VAULT_INTERNAL_PORT:0}
+    mtls:
+      enabled: ${VAULT_INTERNAL_MTLS_ENABLED:false}
+      client-auth: ${VAULT_INTERNAL_MTLS_CLIENT_AUTH:need} # 'need' or 'want' (Phase A rollout)
+      key-store: ${VAULT_INTERNAL_MTLS_KEY_STORE:}
+      key-store-password: ${VAULT_INTERNAL_MTLS_KEY_STORE_PASSWORD:}
+      key-store-type: ${VAULT_INTERNAL_MTLS_KEY_STORE_TYPE:PKCS12}
+      trust-store: ${VAULT_INTERNAL_MTLS_TRUST_STORE:}
+      trust-store-password: ${VAULT_INTERNAL_MTLS_TRUST_STORE_PASSWORD:}
+      trust-store-type: ${VAULT_INTERNAL_MTLS_TRUST_STORE_TYPE:PKCS12}
+      require-mtls-outside-dev: ${VAULT_INTERNAL_MTLS_REQUIRED:false}
 
   cors:
     allowed-origins: ${VAULT_CORS_ALLOWED_ORIGINS:}  # comma-separated explicit browser origins (empty = same-origin only)
