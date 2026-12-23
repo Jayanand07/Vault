@@ -3,8 +3,10 @@ package com.vault.node.service;
 import com.vault.common.dto.WriteResult;
 import com.vault.common.util.ChecksumUtil;
 import com.vault.common.util.ObjectKey;
+import com.vault.node.security.EnvelopeCipher;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -33,6 +35,13 @@ public class LocalStorageService {
     private Path tmpDir;
     private Path tombstonesDir;
     private Path quarantineDir;
+
+    @Autowired(required = false)
+    private EnvelopeCipher envelopeCipher;
+
+    public void setEnvelopeCipher(EnvelopeCipher envelopeCipher) {
+        this.envelopeCipher = envelopeCipher;
+    }
 
     @PostConstruct
     public void init() throws IOException {
@@ -84,13 +93,13 @@ public class LocalStorageService {
             String objectId, long version, Integer chunkIndex, Path finalPath, InputStream data)
             throws IOException, NoSuchAlgorithmException {
         String label = formatLabel(objectId, version, chunkIndex);
-        StagedWrite staged = writeToTempAndHash(objectId, version, data);
+        StagedWrite staged = writeToTempAndHash(objectId, version, chunkIndex, data);
         Files.createDirectories(finalPath.getParent());
 
         java.util.concurrent.locks.Lock lock = publishLocks.get(finalPath.toString());
         lock.lock();
         try {
-            return publishImmutableLocked(staged, finalPath, label, version);
+            return publishImmutableLocked(objectId, chunkIndex, staged, finalPath, label, version);
         } finally {
             lock.unlock();
             cleanupTempQuietly(staged.tempPath());
@@ -128,7 +137,7 @@ public class LocalStorageService {
         }
         String label = formatLabel(objectId, version, chunkIndex);
 
-        StagedWrite staged = writeToTempAndHash(objectId, version, data);
+        StagedWrite staged = writeToTempAndHash(objectId, version, chunkIndex, data);
         if (!expectedChecksum.equals(staged.checksum())) {
             cleanupTempQuietly(staged.tempPath());
             log.error("Refusing replaceCorrupt for {}: stream sha256={} != expected={}",
@@ -144,9 +153,14 @@ public class LocalStorageService {
         lock.lock();
         try {
             if (Files.exists(finalPath)) {
-                String existingChecksum = ChecksumUtil.sha256File(finalPath);
+                String existingChecksum;
+                try {
+                    existingChecksum = computePlaintextDigestForPath(objectId, version, chunkIndex, finalPath).sha256();
+                } catch (CorruptReplicaException cre) {
+                    existingChecksum = "CORRUPT_AEAD";
+                }
                 if (expectedChecksum.equals(existingChecksum)) {
-                    long existingSize = Files.size(finalPath);
+                    long existingSize = computePlaintextDigestForPath(objectId, version, chunkIndex, finalPath).sizeBytes();
                     log.debug("Local replica {} is already healthy ({}); skipping quarantine/replace",
                             label, expectedChecksum);
                     return new WriteResult(existingChecksum, existingSize);
@@ -165,7 +179,7 @@ public class LocalStorageService {
                         label, existingChecksum, expectedChecksum, quarantinedPath.getFileName());
             }
 
-            return publishImmutableLocked(staged, finalPath, label, version);
+            return publishImmutableLocked(objectId, chunkIndex, staged, finalPath, label, version);
         } finally {
             lock.unlock();
             cleanupTempQuietly(staged.tempPath());
@@ -176,7 +190,7 @@ public class LocalStorageService {
         return chunkIndex == null ? (objectId + " v" + version) : (objectId + " v" + version + " c" + chunkIndex);
     }
 
-    private StagedWrite writeToTempAndHash(String objectId, long version, InputStream data)
+    private StagedWrite writeToTempAndHash(String objectId, long version, Integer chunkIndex, InputStream data)
             throws IOException, NoSuchAlgorithmException {
         String keyHash = ObjectKey.keyHash(objectId);
         Path tempPath = tmpDir.resolve(keyHash + ".v" + version + "." + UUID.randomUUID() + ".partial");
@@ -189,14 +203,18 @@ public class LocalStorageService {
                  FileChannel channel = FileChannel.open(tempPath,
                          StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
 
-                byte[] buffer = new byte[8192];
-                int bytesRead;
-                while ((bytesRead = dis.read(buffer)) != -1) {
-                    ByteBuffer bb = ByteBuffer.wrap(buffer, 0, bytesRead);
-                    while (bb.hasRemaining()) {
-                        channel.write(bb);
+                if (envelopeCipher != null && envelopeCipher.isEnabled()) {
+                    sizeBytes = envelopeCipher.encryptToChannel(objectId, version, chunkIndex, dis, channel);
+                } else {
+                    byte[] buffer = new byte[8192];
+                    int bytesRead;
+                    while ((bytesRead = dis.read(buffer)) != -1) {
+                        ByteBuffer bb = ByteBuffer.wrap(buffer, 0, bytesRead);
+                        while (bb.hasRemaining()) {
+                            channel.write(bb);
+                        }
+                        sizeBytes += bytesRead;
                     }
-                    sizeBytes += bytesRead;
                 }
                 channel.force(true);
             }
@@ -214,7 +232,8 @@ public class LocalStorageService {
     }
 
     private WriteResult publishImmutableLocked(
-            StagedWrite staged, Path finalPath, String objectId, long version) throws IOException {
+            String objectId, Integer chunkIndex, StagedWrite staged, Path finalPath, String label, long version)
+            throws IOException, NoSuchAlgorithmException {
         boolean alreadyExists = Files.exists(finalPath);
         if (!alreadyExists) {
             try {
@@ -235,23 +254,22 @@ public class LocalStorageService {
         }
 
         if (alreadyExists) {
-            String existingChecksum = ChecksumUtil.sha256File(finalPath);
-            if (staged.checksum().equals(existingChecksum)) {
-                long existingSize = Files.size(finalPath);
+            DigestResult existing = computePlaintextDigestForPath(objectId, version, chunkIndex, finalPath);
+            if (staged.checksum().equals(existing.sha256())) {
                 log.info("Immutable version {} (v{}) already exists with matching checksum {}; skipping overwrite",
-                        objectId, version, staged.checksum());
-                return new WriteResult(staged.checksum(), existingSize);
+                        label, version, staged.checksum());
+                return new WriteResult(staged.checksum(), existing.sizeBytes());
             }
             log.error("Immutable version conflict for {} (v{}): existing sha256={}, incoming sha256={}",
-                    objectId, version, existingChecksum, staged.checksum());
+                    label, version, existing.sha256(), staged.checksum());
             throw new FileAlreadyExistsException(
                     finalPath.toString(),
                     null,
-                    "Immutable version " + objectId + " v" + version + " already exists with different content");
+                    "Immutable version " + label + " v" + version + " already exists with different content");
         }
 
         log.info("Stored file locally: {} (v{}), path: {}, size: {} bytes, sha256: {}",
-                objectId, version, finalPath.getFileName(), staged.sizeBytes(), staged.checksum());
+                label, version, finalPath.getFileName(), staged.sizeBytes(), staged.checksum());
         return new WriteResult(staged.checksum(), staged.sizeBytes());
     }
 
@@ -329,6 +347,9 @@ public class LocalStorageService {
             String expectedChecksum,
             long expectedSizeBytes) throws IOException, NoSuchAlgorithmException {
         return openVerifiedPath(
+                objectId,
+                version,
+                null,
                 formatLabel(objectId, version, null),
                 getFilePath(objectId, version),
                 expectedChecksum,
@@ -342,6 +363,9 @@ public class LocalStorageService {
             String expectedChecksum,
             long expectedSizeBytes) throws IOException, NoSuchAlgorithmException {
         return openVerifiedPath(
+                objectId,
+                version,
+                chunkIndex,
                 formatLabel(objectId, version, chunkIndex),
                 getChunkFilePath(objectId, version, chunkIndex),
                 expectedChecksum,
@@ -349,12 +373,22 @@ public class LocalStorageService {
     }
 
     private InputStream openVerifiedPath(
+            String objectId,
+            long version,
+            Integer chunkIndex,
             String label,
             Path path,
             String expectedChecksum,
             long expectedSizeBytes) throws IOException, NoSuchAlgorithmException {
         if (!Files.exists(path)) {
             return null;
+        }
+        if (EnvelopeCipher.isEncryptedFile(path)) {
+            if (envelopeCipher == null) {
+                throw new CorruptReplicaException("Encrypted replica encountered without EnvelopeCipher: " + label);
+            }
+            return envelopeCipher.openVerifiedDecryptedStream(
+                    objectId, version, chunkIndex, path, expectedChecksum, expectedSizeBytes);
         }
 
         FileChannel channel = FileChannel.open(path, StandardOpenOption.READ);
@@ -410,6 +444,18 @@ public class LocalStorageService {
                 : getFilePath(objectId, version);
         if (!Files.exists(path)) {
             return null;
+        }
+        return computePlaintextDigestForPath(objectId, version, chunkIndex, path);
+    }
+
+    private DigestResult computePlaintextDigestForPath(
+            String objectId, long version, Integer chunkIndex, Path path)
+            throws IOException, NoSuchAlgorithmException {
+        if (EnvelopeCipher.isEncryptedFile(path)) {
+            if (envelopeCipher == null) {
+                throw new CorruptReplicaException("Encrypted replica encountered without EnvelopeCipher");
+            }
+            return envelopeCipher.computePlaintextDigest(objectId, version, chunkIndex, path);
         }
         try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
             long size = channel.size();

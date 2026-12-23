@@ -107,6 +107,15 @@ public class ProductionSafetyCheck implements InitializingBean {
                     environment.getProperty("vault.internal.mtls.trust-store-type", "PKCS12"));
         }
 
+        boolean encEnabled = environment.getProperty("vault.encryption.enabled", Boolean.class, false);
+        if (encEnabled) {
+            com.vault.node.security.LocalKeyManagementProvider.validateConfiguration(
+                    true,
+                    environment.getProperty("vault.encryption.master-key-id", "ek1"),
+                    environment.getProperty("vault.encryption.master-key", ""),
+                    environment.getProperty("vault.encryption.verification-keys", ""));
+        }
+
         if (!metadataHmacEnabled) {
             boolean allowDisabled = environment.getProperty(
                     "vault.security.metadata-hmac.allow-disabled-outside-dev", Boolean.class, false);

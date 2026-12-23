@@ -109,7 +109,8 @@ public class BackgroundScrubber {
                     version = Long.parseLong(baseName.substring(vIndex + 2));
                 }
 
-                String actualChecksum = ChecksumUtil.sha256File(file);
+                boolean isEncrypted = com.vault.node.security.EnvelopeCipher.isEncryptedFile(file);
+                String actualChecksum = isEncrypted ? null : ChecksumUtil.sha256File(file);
 
                 if (chunkIndex != null) {
                     ObjectChunkReplica chunkReplica = chunkLookup.get(fileName);
@@ -149,6 +150,15 @@ public class BackgroundScrubber {
                             log.error("Failed to clean stale chunk replica: {}", file, e);
                         }
                         continue;
+                    }
+                    if (isEncrypted) {
+                        try {
+                            LocalStorageService.DigestResult d =
+                                    localStorageService.computeDigest(objectId, version, chunkIndex);
+                            actualChecksum = d != null ? d.sha256() : "MISSING";
+                        } catch (LocalStorageService.CorruptReplicaException cre) {
+                            actualChecksum = "CORRUPT_AEAD";
+                        }
                     }
                     if (!actualChecksum.equals(chunkReplica.getChecksumSha256())) {
                         corrupt++;
@@ -207,7 +217,16 @@ public class BackgroundScrubber {
                     }
                     continue;
                 }
-                
+
+                if (isEncrypted) {
+                    try {
+                        LocalStorageService.DigestResult d =
+                                localStorageService.computeDigest(replica.getObjectId(), version, null);
+                        actualChecksum = d != null ? d.sha256() : "MISSING";
+                    } catch (LocalStorageService.CorruptReplicaException cre) {
+                        actualChecksum = "CORRUPT_AEAD";
+                    }
+                }
                 if (!actualChecksum.equals(replica.getChecksumSha256())) {
                     corrupt++;
                     log.error("Scrubber found CORRUPT file: {}. Expected {}, got {}", file, replica.getChecksumSha256(), actualChecksum);
