@@ -32,6 +32,9 @@ public class Node {
     private Long diskUsedBytes = 0L;
     private Long objectCount = 0L;
 
+    @Column(name = "pool_name", length = 64)
+    private String poolName = "default";
+
     private OffsetDateTime lastHeartbeat;
     private OffsetDateTime joinedAt;
     private OffsetDateTime updatedAt;

@@ -167,7 +167,7 @@ public class SecurityConfig {
     public FilterRegistrationBean<RateLimitFilter> rateLimitFilter() {
         FilterRegistrationBean<RateLimitFilter> registrationBean = new FilterRegistrationBean<>();
         registrationBean.setFilter(new RateLimitFilter(rateLimitWrite, rateLimitRead));
-        registrationBean.addUrlPatterns("/api/*", "/s3", "/s3/*");
+        registrationBean.addUrlPatterns("/api/*", "/s3", "/s3/*", "/s/*");
         registrationBean.setOrder(2); // Execute after auth
         return registrationBean;
     }

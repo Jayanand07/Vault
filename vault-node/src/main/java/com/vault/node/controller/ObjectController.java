@@ -582,6 +582,9 @@ public class ObjectController {
         if (idempotencyClaimed) {
             idempotencyService.releaseKey(claimedScopedKey, claimedOwnerToken);
         }
+        if (e instanceof com.vault.node.service.RetentionPolicyViolationException) {
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.FORBIDDEN, "RETENTION_LOCKED", e.getMessage());
+        }
         if (e instanceof IllegalArgumentException) {
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
         }
@@ -666,7 +669,12 @@ public class ObjectController {
         if (meta == null) {
             return null;
         }
+        return resolveVerifiedObjectForMeta(meta, startOffset, requestedLength);
+    }
 
+    public VerifiedObjectRead resolveVerifiedObjectForMeta(
+            ObjectMeta meta, long startOffset, long requestedLength) throws Exception {
+        String objectId = meta.getObjectId();
         long expectedVersion = meta.getVersion();
         UUID selfId = nodeRegistryService.getSelfNodeId();
         com.vault.common.model.ConsistencyMode mode = adaptiveConsistencyEngine.determineConsistency(meta.getDurabilityTier());
@@ -1230,6 +1238,8 @@ public class ObjectController {
             recordObjectDeleteAudit(objectId);
             return ResponseEntity.noContent().build();
             
+        } catch (com.vault.node.service.RetentionPolicyViolationException e) {
+            return com.vault.node.security.ErrorResponses.entity(HttpStatus.FORBIDDEN, "RETENTION_LOCKED", e.getMessage());
         } catch (IllegalArgumentException e) {
             return com.vault.node.security.ErrorResponses.entity(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", e.getMessage());
         } catch (com.vault.common.exception.StaleLeaderException e) {
