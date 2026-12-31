@@ -13,6 +13,9 @@ import java.io.IOException;
  */
 public class SecurityHeadersFilter extends OncePerRequestFilter {
 
+    private static final String USER_CONTENT_POLICY =
+            "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+
     private static final String CSP_POLICY =
             "default-src 'self'; "
                     + "img-src 'self' data: blob:; "
@@ -32,7 +35,9 @@ public class SecurityHeadersFilter extends OncePerRequestFilter {
         response.setHeader("X-Frame-Options", "DENY");
         response.setHeader("Referrer-Policy", "no-referrer");
         response.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-        response.setHeader("Content-Security-Policy", CSP_POLICY);
+        String normalizedPath = RequestPaths.normalized(request);
+        boolean userContent = normalizedPath.startsWith("/s/") || normalizedPath.startsWith("/s3/");
+        response.setHeader("Content-Security-Policy", userContent ? USER_CONTENT_POLICY : CSP_POLICY);
         filterChain.doFilter(request, response);
     }
 }

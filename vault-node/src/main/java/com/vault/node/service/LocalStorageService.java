@@ -501,6 +501,12 @@ public class LocalStorageService {
         }
     }
 
+    public boolean isDataFileMissing(String objectId, long version, Integer chunkIndex) {
+        return !Files.exists(chunkIndex == null
+                ? getFilePath(objectId, version)
+                : getChunkFilePath(objectId, version, chunkIndex));
+    }
+
     public java.util.List<Path> listAllDataFiles() {
         try (java.util.stream.Stream<Path> stream = Files.walk(objectsDir)) {
             return stream.filter(Files::isRegularFile)

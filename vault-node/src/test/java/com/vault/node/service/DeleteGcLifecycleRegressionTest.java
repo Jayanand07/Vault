@@ -141,6 +141,26 @@ class DeleteGcLifecycleRegressionTest {
     }
 
     @Test
+    void gcKeepsAnOldFileThatWasOverwrittenMinutesAgo() throws Exception {
+        byte[] v1 = "written-last-month".getBytes(StandardCharsets.UTF_8);
+        byte[] v2 = "overwritten-by-mistake-just-now".getBytes(StandardCharsets.UTF_8);
+        localStorageService.store("docs/recent.txt", 1L, new ByteArrayInputStream(v1));
+        localStorageService.store("docs/recent.txt", 2L, new ByteArrayInputStream(v2));
+        saveObjectMeta("docs/recent.txt", 1L, v1.length, ChecksumUtil.sha256(v1), ObjectStatus.ACTIVE,
+                OffsetDateTime.now().minusDays(30));
+        saveReplica("docs/recent.txt", 1L, SELF_ID, ChecksumUtil.sha256(v1));
+        saveObjectMeta("docs/recent.txt", 2L, v2.length, ChecksumUtil.sha256(v2), ObjectStatus.ACTIVE,
+                OffsetDateTime.now().minusMinutes(5));
+        saveReplica("docs/recent.txt", 2L, SELF_ID, ChecksumUtil.sha256(v2));
+
+        when(nodeState.isLeader()).thenReturn(true);
+        garbageCollector.sweep();
+
+        assertTrue(Files.exists(localStorageService.getFilePath("docs/recent.txt", 1L)),
+                "The previous version must survive for the full keep window after the overwrite");
+    }
+
+    @Test
     void gcSweepPurgesTombstonedWithOldVersionReplicasAndSupersededVersionsWithoutFkCrash() throws Exception {
         byte[] v1Data = "tombstoned-v1-payload".getBytes(StandardCharsets.UTF_8);
         String v1Hash = ChecksumUtil.sha256(v1Data);
@@ -167,7 +187,7 @@ class DeleteGcLifecycleRegressionTest {
                 OffsetDateTime.now().minusHours(48));
         saveReplica("docs/overwritten.txt", 1L, SELF_ID, ChecksumUtil.sha256(ov1));
         saveObjectMeta("docs/overwritten.txt", 2L, ov2.length, ChecksumUtil.sha256(ov2), ObjectStatus.ACTIVE,
-                OffsetDateTime.now());
+                OffsetDateTime.now().minusHours(30));
         saveReplica("docs/overwritten.txt", 2L, SELF_ID, ChecksumUtil.sha256(ov2));
 
         // 1. Non-leader must NOT run sweep (V-12)

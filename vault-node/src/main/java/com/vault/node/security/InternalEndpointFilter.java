@@ -88,11 +88,6 @@ public class InternalEndpointFilter extends OncePerRequestFilter {
     }
 
     private static String normalizePath(HttpServletRequest request) {
-        String raw = request.getRequestURI();
-        if (raw == null) {
-            return null;
-        }
-        // Strip matrix params and collapse duplicate slashes to prevent filter-bypass tricks
-        return raw.replaceAll(";[^/]*", "").replaceAll("/{2,}", "/");
+        return RequestPaths.normalized(request);
     }
 }

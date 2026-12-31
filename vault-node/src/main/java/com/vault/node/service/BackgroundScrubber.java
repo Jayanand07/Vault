@@ -243,7 +243,47 @@ public class BackgroundScrubber {
             }
         }
 
-        log.info("Scrub complete: checked={}, corrupt={}, orphaned={}", checked, corrupt, orphaned);
+        int missing = markMissingReplicas(replicaLookup.values(), chunkLookup.values());
+        log.info("Scrub complete: checked={}, corrupt={}, orphaned={}, missing={}", checked, corrupt, orphaned, missing);
+    }
+
+    private int markMissingReplicas(
+            java.util.Collection<Replica> replicas, java.util.Collection<ObjectChunkReplica> chunkReplicas) {
+        int missing = 0;
+        for (Replica r : replicas) {
+            if (r.getStatus() != ReplicaStatus.HEALTHY || "TOMBSTONE".equals(r.getChecksumSha256())
+                    || !localStorageService.isDataFileMissing(r.getObjectId(), r.getVersion(), null)
+                    || (objectChunkRepository != null
+                            && !objectChunkRepository.findOrderedChunks(r.getObjectId(), r.getVersion()).isEmpty())
+                    || !replicaRepository.existsById(new ReplicaId(r.getObjectId(), r.getVersion(), r.getNodeId()))) {
+                continue;
+            }
+            try {
+                r.setStatus(ReplicaStatus.MISSING);
+                replicaRepository.save(r);
+                missing++;
+            } catch (Exception e) {
+                log.debug("Row for {} v{} changed during scrub: {}", r.getObjectId(), r.getVersion(), e.getMessage());
+            }
+        }
+        if (objectChunkReplicaRepository != null) {
+            for (ObjectChunkReplica cr : chunkReplicas) {
+                if (cr.getStatus() == ReplicaStatus.HEALTHY && localStorageService.isDataFileMissing(
+                        cr.getObjectId(), cr.getVersion(), cr.getChunkIndex())
+                        && objectChunkReplicaRepository.existsById(new com.vault.node.model.ObjectChunkReplicaId(
+                                cr.getObjectId(), cr.getVersion(), cr.getChunkIndex(), cr.getNodeId()))) {
+                    try {
+                        cr.setStatus(ReplicaStatus.MISSING);
+                        objectChunkReplicaRepository.save(cr);
+                        missing++;
+                    } catch (Exception e) {
+                        log.debug("Row for {} v{} c{} changed during scrub: {}",
+                                cr.getObjectId(), cr.getVersion(), cr.getChunkIndex(), e.getMessage());
+                    }
+                }
+            }
+        }
+        return missing;
     }
 
     private java.util.Map<String, Replica> loadReplicaLookup(UUID selfId) {

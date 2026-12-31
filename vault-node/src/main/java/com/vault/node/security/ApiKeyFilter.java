@@ -25,6 +25,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
     public static final String REQUEST_API_KEY_SCOPES_ATTR = "vault.auth.scopes";
     public static final String REQUEST_JWT_SUBJECT_ATTR = "vault.auth.jwtSubject";
     public static final String REQUEST_TENANT_ID_ATTR = "vault.auth.tenantId";
+    public static final String REQUEST_JWT_OWNER_ATTR = "vault.auth.jwtOwner";
 
     private final List<String> bootstrapAdminKeys;
     private final ApiKeyService apiKeyService;
@@ -48,7 +49,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
             throws ServletException, IOException {
 
-        String path = request.getRequestURI();
+        String path = RequestPaths.normalized(request);
 
         // Protect external API paths (/s3 is guarded by S3AuthenticationFilter); allow CORS preflight OPTIONS
         if ("OPTIONS".equalsIgnoreCase(request.getMethod()) || !path.startsWith("/api/")) {
@@ -68,7 +69,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             HttpServletRequest request,
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
-        String path = request.getRequestURI();
+        String path = RequestPaths.normalized(request);
 
         boolean jwtEnabled = jwtVerifier != null && jwtVerifier.isEnabled();
         if (bootstrapAdminKeys.isEmpty() && apiKeyService == null && !jwtEnabled) {
@@ -111,6 +112,8 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             }
             request.setAttribute(REQUEST_API_KEY_ID_ATTR, "jwt:" + jwt.subject());
             request.setAttribute(REQUEST_JWT_SUBJECT_ATTR, jwt.subject());
+            request.setAttribute(REQUEST_JWT_OWNER_ATTR,
+                    jwt.tenantId() != null ? "tenant:" + jwt.tenantId() : "jwt:" + jwt.subject());
             request.setAttribute(REQUEST_API_KEY_SCOPES_ATTR, jwt.scopes());
             if (jwt.tenantId() != null) {
                 request.setAttribute(REQUEST_TENANT_ID_ATTR, jwt.tenantId());

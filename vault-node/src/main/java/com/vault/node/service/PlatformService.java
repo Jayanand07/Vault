@@ -115,6 +115,9 @@ public class PlatformService {
             latest.setRetentionUntil(retentionUntil);
         }
         if (legalHold != null) {
+            if (!isAdmin && !legalHold && Boolean.TRUE.equals(latest.getLegalHold())) {
+                throw new RetentionPolicyViolationException("Releasing a legal hold requires admin privileges");
+            }
             latest.setLegalHold(legalHold);
         }
         metadataIntegrityService.sign(latest);
