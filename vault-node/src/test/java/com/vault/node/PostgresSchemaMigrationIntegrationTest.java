@@ -177,6 +177,8 @@ class PostgresSchemaMigrationIntegrationTest {
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.Tenant.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ShareLink.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.BucketLifecycleRule.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.Webhook.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.WebhookDelivery.class));
             } finally {
                 emf.close();
             }
@@ -186,8 +188,12 @@ class PostgresSchemaMigrationIntegrationTest {
             assertEquals("character varying", columnDataType(ds, "nodes", "pool_name"));
             assertEquals("integer", columnDataType(ds, "s3_buckets", "soft_delete_retention_days"));
             assertEquals("uuid", columnDataType(ds, "tenants", "id"));
+            assertEquals("character varying", columnDataType(ds, "tenants", "kms_key_alias"));
             assertEquals("character varying", columnDataType(ds, "share_links", "token_hash"));
             assertEquals("uuid", columnDataType(ds, "bucket_lifecycle_rules", "id"));
+            assertEquals("bytea", columnDataType(ds, "webhooks", "secret_encrypted"));
+            assertEquals("ARRAY", columnDataType(ds, "webhooks", "events"));
+            assertEquals("text", columnDataType(ds, "webhook_deliveries", "payload_json"));
         });
     }
 
