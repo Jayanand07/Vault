@@ -77,8 +77,8 @@ jobs:
         VAULT_MTLS_STORE_PASSWORD="ci-$(openssl rand -hex 12)" bash scripts/gen_internal_mtls_certs.sh "$TEST_MTLS"
         chmod 644 "$TEST_MTLS/ca.crt" "$TEST_MTLS/prometheus.crt" "$TEST_MTLS/prometheus.key"
         docker run --rm -v "$PWD:/cfg:ro" --entrypoint promtool prom/prometheus:v3.17.0 check rules /cfg/prometheus/alerts.yml
-        docker run --rm -v "$PWD:/cfg:ro" --entrypoint promtool prom/prometheus:v3.17.0 check config /cfg/prometheus.yml
-        docker run --rm -v "$PWD:/cfg:ro" -v "$TEST_MTLS:/etc/prometheus/tls:ro" --entrypoint promtool prom/prometheus:v3.17.0 check config /cfg/prometheus-mtls.yml
+        docker run --rm -v "$PWD:/cfg:ro" -v "$PWD/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" --entrypoint promtool prom/prometheus:v3.17.0 check config /cfg/prometheus.yml
+        docker run --rm -v "$PWD:/cfg:ro" -v "$PWD/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" -v "$TEST_MTLS:/etc/prometheus/tls:ro" --entrypoint promtool prom/prometheus:v3.17.0 check config /cfg/prometheus-mtls.yml
         TEST_URL="$(mktemp)"
         printf 'http://127.0.0.1:9999/alerts' > "$TEST_URL"
         chmod 644 "$TEST_URL"
