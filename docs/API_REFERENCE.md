@@ -115,3 +115,25 @@ Slash-containing object keys (e.g., `reports/q3-summary.pdf`) are supported both
   ]
 }
 ```
+
+### C. Platform, Versioning, WORM, Trash, Sync & Share APIs (`V18`)
+All `/api/v1/**` routes accept `X-API-Key` or (when `VAULT_JWT_ENABLED=true`) `Authorization: Bearer <RS256/ES256 JWT>` verified against `VAULT_JWT_JWKS_URI`.
+
+*   `GET /api/v1/platform/versions?key={objectId}`: lists `ACTIVE`/`TOMBSTONED` versions (newest first).
+*   `POST /api/v1/platform/restore?key={objectId}&version={n}` (leader-only): restores an active prior version as the new latest version (`201 Created`).
+*   `PUT /api/v1/platform/metadata?key={objectId}`: sets JSON key/value custom metadata (max 32 keys, 8 KiB total).
+*   `PUT /api/v1/platform/retention?key={objectId}`: updates WORM `{ "retentionUntil", "legalHold" }` (non-admin cannot shorten active lock; protected writes/deletes return `403 RETENTION_LOCKED`).
+*   `GET /api/v1/platform/search?q={term}&prefix={prefix}&limit={n}`: escaped `LIKE` search across keys and JSON custom metadata.
+*   `GET /api/v1/sync/changes?cursor={seq}&limit={n}`: monotonic `change_seq` delta feed for offline sync clients.
+*   `PUT /api/v1/buckets/{bucket}/soft-delete`: `{ "retentionDays": 0..365 }` (retains prior versions on delete when `> 0`; default buckets purge immediately).
+*   `POST|GET /api/v1/buckets/{bucket}/lifecycle` & `DELETE /api/v1/buckets/{bucket}/lifecycle/{ruleId}`: bucket lifecycle rule CRUD.
+*   `POST /api/v1/shares`: `{ "objectId", "ttlSeconds", "maxDownloads", "allowDownload", "password" }` → `201 Created` (raw token returned once; SHA-256 hash stored).
+*   `GET /api/v1/shares?key={objectId}` & `DELETE /api/v1/shares/{id}`: lists share summaries (no tokens/passwords) and revokes immediately.
+*   `GET /s/{token}` (public, rate-limited; optional `X-Share-Password` header and `?download=true`): streams shared object (`404` unknown, `410` expired/revoked, `403` bad password, `429` download limit exceeded).
+
+### D. Admin Multi-Tenancy, Audit Log, CMEK & Signed Webhooks (`V17`–`V19`, `admin` scope)
+*   `GET /api/v1/admin/audit-events?beforeId={id}&action={action}&limit={n}`: paginated read-only view over append-only `audit_events`.
+*   `POST|GET /api/v1/admin/tenants`: registers and lists tenants (`slug`, `name`, `planTier`, `quotaBytes`).
+*   `PUT /api/v1/admin/tenants/{id}/kms-key`: `{ "kmsKeyAlias": "..." }` assigns/clears per-tenant CMEK/BYOK key alias.
+*   `POST|GET /api/v1/admin/webhooks` & `DELETE /api/v1/admin/webhooks/{id}`: SSRF-safe webhook CRUD (signing secret encrypted at rest with AES-256-GCM, returned once as `whsec_...`).
+*   `POST /api/v1/admin/webhooks/{id}/test` & `GET /api/v1/admin/webhooks/{id}/deliveries?limit={n}`: delivers signed `PING` (`X-Vault-Signature: t=<epoch>,v1=<hmac-sha256>`) and inspects delivery/retry status.

@@ -26,14 +26,18 @@
 4. Back up `VAULT_METADATA_HMAC_KEY`, `VAULT_S3_MASTER_KEY`, and keyring env vars in your external KMS/secrets manager (never alongside the DB backup).
 5. On restore, start PostgreSQL first, verify `SELECT COUNT(*) FROM objects;`, bring up nodes with matching keys, and verify sample reads with SHA-256 checks.
 
-## 3. Rolling Upgrades & Flyway Migrations (`V1..V17`)
+## 3. Rolling Upgrades & Flyway Migrations (`V1..V19`)
 1. Back up PostgreSQL before upgrading.
-2. Flyway 10 runs automatically on startup (`V1..V17` are additive/forward-only; verify `flyway_schema_history`).
+2. Flyway 10 runs automatically on startup (`V1..V19` are additive/forward-only; verify `flyway_schema_history`).
 3. Roll follower nodes first, confirm `/actuator/health` is `UP`, then roll the leader so a standby assumes leadership cleanly (graceful shutdown enabled).
-4. Optional security features:
-   - **Internal mTLS (`8090`):** generate certs via `scripts/gen_internal_mtls_certs.sh`, set `VAULT_INTERNAL_MTLS_ENABLED=true`, rollout Phase A with `VAULT_INTERNAL_MTLS_CLIENT_AUTH=want`, then flip to `need` (+ Prometheus scraper TLS client cert).
+4. Optional security & platform features:
+   - **Internal mTLS (`8090`):** generate certs via `scripts/gen_internal_mtls_certs.sh`, set `VAULT_INTERNAL_MTLS_ENABLED=true`, rollout Phase A with `VAULT_INTERNAL_MTLS_CLIENT_AUTH=want`, then flip to `need` (+ Prometheus scraper TLS client cert). Use `docker-compose.ha-mtls.yml` for self-hosted HA deployments.
+   - **Single-Host SSD Profile:** use `docker-compose.single-ssd.yml` with `VAULT_SSD_DATA_DIR` pointing at your dedicated host SSD mount.
+   - **JWT / OIDC (Supabase):** enable with `VAULT_JWT_ENABLED=true`, HTTPS `VAULT_JWT_JWKS_URI`, and `VAULT_JWT_ISSUER` (enforced by `ProductionSafetyCheck`).
    - **Bucket ACLs:** set `VAULT_ENFORCE_BUCKET_ACLS=true` to isolate buckets by owner credential (`GET /api/v1/admin/audit-events` captures administrative & denial events).
-   - **Envelope Encryption (`VLTENC01`):** set `VAULT_ENCRYPTION_ENABLED=true`, `VAULT_ENCRYPTION_MASTER_KEY_ID`, and `VAULT_ENCRYPTION_MASTER_KEY` (`>= 256-bit` hex/Base64); rotate via `VAULT_ENCRYPTION_VERIFICATION_KEYS`.
+   - **Envelope Encryption (`VLTENC01`):** set `VAULT_ENCRYPTION_ENABLED=true`, `VAULT_ENCRYPTION_MASTER_KEY_ID`, and `VAULT_ENCRYPTION_MASTER_KEY` (`>= 256-bit` hex/Base64); rotate via `VAULT_ENCRYPTION_VERIFICATION_KEYS`. External HashiCorp Vault Transit KMS is available via `VaultTransitKmsProvider`.
+   - **Metadata HMAC v2:** new writes automatically sign with `v2:` (`vault.object-meta.v2`) binding `tenantId`, `customMetadata`, `retentionUntil` (UTC microsecond-normalized), and `legalHold`; legacy `v1` rows continue verifying cleanly.
+   - **Prometheus Alerts:** `prometheus.yml` loads `/etc/prometheus/alerts.yml` (`prometheus/alerts.yml`) covering node reachability, frequent elections, metadata HMAC failures, GC errors, replication failure rate, and HTTP 5xx ratio.
 
 ## 4. Capacity & Sizing Baseline
 - **JVM Heap:** Default streaming uses 8 KiB buffers + 1 in-flight chunk spool file in `<data-dir>/tmp`. CI verifies 1 GiB chunked streaming stays `< 384 MiB` peak heap (`~155–244 MiB` measured).
