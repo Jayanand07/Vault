@@ -58,34 +58,12 @@ class PostgresSchemaMigrationIntegrationTest {
             assertEquals("character", columnDataType(ds, "replicas", "checksum_sha256"));
 
             Throwable err = assertThrows(Throwable.class,
-                    () -> validateHibernateEntities(ds, PreV7ChecksumProbe.class),
+                    () -> validateHibernateEntities(ds, com.vault.probe.PreV7ChecksumProbe.class),
                     "V1..V6 CHAR(64) checksum columns must fail Hibernate ddl-auto=validate");
             String msg = flattenMessages(err).toLowerCase();
             assertTrue(msg.contains("checksum_sha256") && msg.contains("bpchar"),
                     "Expected bpchar/checksum_sha256 validation failure, got: " + msg);
         });
-    }
-
-    /**
-     * Minimal projection of {@code objects} matching V1..V6 columns so Hibernate validates
-     * {@code checksum_sha256} (VARCHAR(64) vs CHAR(64)/bpchar) directly instead of failing
-     * early on alphabetically earlier columns added by later migrations (e.g. {@code change_seq}).
-     */
-    @jakarta.persistence.Entity
-    @jakarta.persistence.Table(name = "objects")
-    @jakarta.persistence.IdClass(com.vault.node.model.ObjectMetaId.class)
-    static class PreV7ChecksumProbe {
-        @jakarta.persistence.Id
-        @jakarta.persistence.Column(name = "object_id")
-        String objectId;
-
-        @jakarta.persistence.Id
-        Long version;
-
-        @jakarta.persistence.Column(name = "checksum_sha256", nullable = false, length = 64)
-        String checksumSha256;
-
-        PreV7ChecksumProbe() {}
     }
 
     @Test
