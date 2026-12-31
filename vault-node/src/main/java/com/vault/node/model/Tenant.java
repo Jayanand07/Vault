@@ -36,6 +36,9 @@ public class Tenant {
     @Column(name = "status", nullable = false, length = 16)
     private String status = "ACTIVE";
 
+    @Column(name = "kms_key_alias", length = 255)
+    private String kmsKeyAlias;
+
     @Column(name = "created_at", nullable = false)
     private OffsetDateTime createdAt;
 
