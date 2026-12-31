@@ -47,22 +47,46 @@ jobs:
         echo "VAULT_IT_POSTGRES_USER=vault" >> "$GITHUB_ENV"
         echo "VAULT_IT_POSTGRES_PASSWORD=$PG_PW" >> "$GITHUB_ENV"
 
-    - name: Run Unit, MVC, and Mandatory PostgreSQL Integration Suites
+    - name: Start Ephemeral HashiCorp Vault Transit KMS Container
+      run: |
+        KMS_TOK="$(openssl rand -hex 16)"
+        docker run -d --name ci-vault-kms -p 127.0.0.1:8200:8200 \
+          -e VAULT_DEV_ROOT_TOKEN_ID="$KMS_TOK" \
+          -e VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200 \
+          hashicorp/vault:1.18
+        for _ in $(seq 1 30); do
+          if curl -fsS http://127.0.0.1:8200/v1/sys/health >/dev/null 2>&1; then
+            break
+          fi
+          sleep 1
+        done
+        curl -fsS -H "X-Vault-Token: $KMS_TOK" -X POST -d '{"type":"transit"}' \
+          http://127.0.0.1:8200/v1/sys/mounts/transit
+        for key in vault-default tenant-a-key tenant-b-key; do
+          curl -fsS -H "X-Vault-Token: $KMS_TOK" -X POST -d '{"derived":true}' \
+            "http://127.0.0.1:8200/v1/transit/keys/${key}"
+        done
+        echo "VAULT_IT_KMS_ADDR=http://127.0.0.1:8200" >> "$GITHUB_ENV"
+        echo "VAULT_IT_KMS_TOKEN=$KMS_TOK" >> "$GITHUB_ENV"
+
+    - name: Run Unit, MVC, and Mandatory PostgreSQL and HashiCorp Vault Integration Suites
       run: |
         mvn -B test -Dvault.postgres-it.required=true --file pom.xml
-        for suite in VaultPostgresIntegrationTest PostgresSchemaMigrationIntegrationTest; do
+        for suite in VaultPostgresIntegrationTest PostgresSchemaMigrationIntegrationTest VaultTransitLiveContainerTest; do
           report="vault-node/target/surefire-reports/TEST-com.vault.node.${suite}.xml"
           test -f "$report" || { echo "Missing report: $report"; exit 1; }
           if grep -qE 'skipped="[1-9]' "$report" || grep -q 'tests="0"' "$report"; then
-            echo "ERROR: Mandatory PostgreSQL suite $suite did not execute cleanly:"
+            echo "ERROR: Mandatory integration suite $suite did not execute cleanly:"
             cat "$report"
             exit 1
           fi
         done
 
-    - name: Stop Ephemeral PostgreSQL 15 Test Container
+    - name: Stop Ephemeral PostgreSQL 15 and Vault KMS Test Containers
       if: always()
-      run: docker rm -f ci-pg-it >/dev/null 2>&1 || true
+      run: |
+        docker rm -f ci-pg-it >/dev/null 2>&1 || true
+        docker rm -f ci-vault-kms >/dev/null 2>&1 || true
 
     - name: Package Application Artifacts
       run: mvn -B package -DskipTests --file pom.xml

@@ -1,8 +1,6 @@
 package com.vault.node.security;
 
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import javax.crypto.Cipher;
@@ -21,7 +19,6 @@ import java.util.Map;
  * via {@code vault.encryption.verification-keys} ({@code keyId=key,...}).
  * Raw master keys are never logged.
  */
-@Component
 @Slf4j
 public class LocalKeyManagementProvider implements KeyManagementProvider {
 
@@ -35,10 +32,10 @@ public class LocalKeyManagementProvider implements KeyManagementProvider {
     private final Map<String, SecretKeySpec> keyring;
 
     public LocalKeyManagementProvider(
-            @Value("${vault.encryption.enabled:false}") boolean enabled,
-            @Value("${vault.encryption.master-key-id:ek1}") String masterKeyId,
-            @Value("${vault.encryption.master-key:}") String masterKey,
-            @Value("${vault.encryption.verification-keys:}") String verificationKeys) {
+            boolean enabled,
+            String masterKeyId,
+            String masterKey,
+            String verificationKeys) {
         validateConfiguration(enabled, masterKeyId, masterKey, verificationKeys);
         this.enabled = enabled;
         this.activeKeyId = masterKeyId == null ? "" : masterKeyId.trim();

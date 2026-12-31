@@ -68,6 +68,9 @@ public class ObjectMeta implements Persistable<ObjectMetaId> {
     @Column(name = "metadata_hmac_key_id", length = 64)
     private String metadataHmacKeyId;
 
+    @Column(name = "kms_key_id", length = 255)
+    private String kmsKeyId;
+
     @Column(name = "tenant_id")
     private java.util.UUID tenantId;
 

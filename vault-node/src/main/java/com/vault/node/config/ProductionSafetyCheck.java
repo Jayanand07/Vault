@@ -109,11 +109,29 @@ public class ProductionSafetyCheck implements InitializingBean {
 
         boolean encEnabled = environment.getProperty("vault.encryption.enabled", Boolean.class, false);
         if (encEnabled) {
-            com.vault.node.security.LocalKeyManagementProvider.validateConfiguration(
-                    true,
-                    environment.getProperty("vault.encryption.master-key-id", "ek1"),
-                    environment.getProperty("vault.encryption.master-key", ""),
-                    environment.getProperty("vault.encryption.verification-keys", ""));
+            String provider = KeyManagementConfig.normalizeProvider(
+                    environment.getProperty("vault.encryption.provider", "local"));
+            if ("vault-transit".equals(provider)) {
+                com.vault.node.security.VaultTransitKmsProvider.validateAddress(
+                        environment.getProperty("vault.encryption.kms.address", ""),
+                        environment.getProperty("vault.encryption.kms.allow-insecure-http", Boolean.class, false));
+                if (!StringUtils.hasText(environment.getProperty("vault.encryption.kms.default-key-name", ""))) {
+                    throw new IllegalStateException(
+                            "Refusing to start outside dev profile: vault.encryption.kms.default-key-name is required "
+                                    + "when vault.encryption.provider=vault-transit.");
+                }
+                if (!StringUtils.hasText(environment.getProperty("vault.encryption.kms.token", ""))) {
+                    throw new IllegalStateException(
+                            "Refusing to start outside dev profile: vault.encryption.kms.token is required "
+                                    + "when vault.encryption.provider=vault-transit.");
+                }
+            } else {
+                com.vault.node.security.LocalKeyManagementProvider.validateConfiguration(
+                        true,
+                        environment.getProperty("vault.encryption.master-key-id", "ek1"),
+                        environment.getProperty("vault.encryption.master-key", ""),
+                        environment.getProperty("vault.encryption.verification-keys", ""));
+            }
         }
 
         boolean jwtEnabled = environment.getProperty("vault.security.jwt.enabled", Boolean.class, false);

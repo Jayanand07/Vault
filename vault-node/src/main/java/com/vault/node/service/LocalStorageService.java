@@ -39,8 +39,31 @@ public class LocalStorageService {
     @Autowired(required = false)
     private EnvelopeCipher envelopeCipher;
 
+    @Autowired(required = false)
+    private com.vault.node.repository.S3BucketRepository s3BucketRepository;
+
+    @Autowired(required = false)
+    private com.vault.node.repository.TenantRepository tenantRepository;
+
     public void setEnvelopeCipher(EnvelopeCipher envelopeCipher) {
         this.envelopeCipher = envelopeCipher;
+    }
+
+    public String resolveTenantKekId(String objectId) {
+        if (s3BucketRepository == null || tenantRepository == null || objectId == null) {
+            return null;
+        }
+        int slash = objectId.indexOf('/');
+        if (slash <= 0) {
+            return null;
+        }
+        return s3BucketRepository.findById(objectId.substring(0, slash))
+                .map(com.vault.node.model.S3Bucket::getTenantId)
+                .flatMap(tenantRepository::findById)
+                .map(com.vault.node.model.Tenant::getKmsKeyAlias)
+                .filter(alias -> alias != null && !alias.isBlank())
+                .map(String::trim)
+                .orElse(null);
     }
 
     @PostConstruct
@@ -204,7 +227,8 @@ public class LocalStorageService {
                          StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
 
                 if (envelopeCipher != null && envelopeCipher.isEnabled()) {
-                    sizeBytes = envelopeCipher.encryptToChannel(objectId, version, chunkIndex, dis, channel);
+                    sizeBytes = envelopeCipher.encryptToChannel(
+                            objectId, version, chunkIndex, dis, channel, resolveTenantKekId(objectId));
                 } else {
                     byte[] buffer = new byte[8192];
                     int bytesRead;

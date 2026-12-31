@@ -83,9 +83,17 @@ vault:
 
   encryption:
     enabled: ${VAULT_ENCRYPTION_ENABLED:false}                         # opt-in AES-256-GCM envelope encryption at rest
+    provider: ${VAULT_ENCRYPTION_PROVIDER:local}                       # 'local' or 'vault-transit'
     master-key-id: ${VAULT_ENCRYPTION_MASTER_KEY_ID:ek1}
     master-key: ${VAULT_ENCRYPTION_MASTER_KEY:}                        # >= 256-bit hex or base64 KEK (never logged)
     verification-keys: ${VAULT_ENCRYPTION_VERIFICATION_KEYS:}          # optional keyId=key,... entries for rotation
+    kms:
+      address: ${VAULT_KMS_ADDRESS:}                                   # https://vault.example.com:8200
+      mount: ${VAULT_KMS_MOUNT:transit}
+      default-key-name: ${VAULT_KMS_DEFAULT_KEY_NAME:}
+      token: ${VAULT_KMS_TOKEN:}                                       # never logged
+      namespace: ${VAULT_KMS_NAMESPACE:}
+      allow-insecure-http: ${VAULT_KMS_ALLOW_INSECURE_HTTP:false}
 
   idempotency:
     lease-ms: ${VAULT_IDEMPOTENCY_LEASE_MS:15000}
