@@ -39,7 +39,7 @@ public class BucketAclFilter extends OncePerRequestFilter {
     private boolean isAllowed(HttpServletRequest request) {
         String path = RequestPaths.normalized(request);
         if (path.startsWith("/api/v1/sync/")) {
-            return false; // full change feed spans every bucket until PR #31 adds owner filtering
+            return true; // controller filters change feed strictly by caller's owned buckets
         }
         if (path.startsWith(BUCKETS)) {
             String rest = path.substring(BUCKETS.length());

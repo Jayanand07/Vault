@@ -11,6 +11,9 @@ docs/
 grafana/
 scripts/
 website/
+web/node_modules
+web/dist
+desktop/
 *.md
 *.log
 *.tmp

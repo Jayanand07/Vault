@@ -138,9 +138,55 @@ public class PlatformService {
     }
 
     @Transactional(readOnly = true)
+    public List<com.vault.node.model.S3Bucket> listBucketsForOwner(String ownerId, boolean unrestricted) {
+        if (s3BucketRepository == null) {
+            return List.of();
+        }
+        if (unrestricted) {
+            return s3BucketRepository.findAllByOrderByNameAsc();
+        }
+        if (ownerId == null || ownerId.isBlank()) {
+            return List.of();
+        }
+        return s3BucketRepository.findByOwnerCredentialIdOrderByNameAsc(ownerId);
+    }
+
+    @Transactional
+    public com.vault.node.model.S3Bucket createOrClaimBucket(String bucketName, String ownerId, boolean isAdmin) {
+        S3CatalogService.validateBucketName(bucketName);
+        if (s3BucketRepository == null) {
+            throw new IllegalStateException("S3BucketRepository unavailable");
+        }
+        com.vault.node.model.S3Bucket existing = s3BucketRepository.findById(bucketName).orElse(null);
+        if (existing != null) {
+            if (!isAdmin && existing.getOwnerCredentialId() != null
+                    && !existing.getOwnerCredentialId().equals(ownerId)) {
+                throw new RetentionPolicyViolationException("Bucket belongs to another owner: " + bucketName);
+            }
+            if (!isAdmin && existing.getOwnerCredentialId() == null) {
+                throw new RetentionPolicyViolationException("Unowned bucket requires admin claim: " + bucketName);
+            }
+            return existing;
+        }
+        com.vault.node.model.S3Bucket bucket = new com.vault.node.model.S3Bucket();
+        bucket.setName(bucketName);
+        bucket.setOwnerCredentialId(ownerId);
+        bucket.setCreatedAt(OffsetDateTime.now());
+        return s3BucketRepository.saveAndFlush(bucket);
+    }
+
+    @Transactional(readOnly = true)
     public Map<String, Object> getSyncChanges(long cursor, int limit) {
+        return getSyncChanges(cursor, limit, null);
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> getSyncChanges(long cursor, int limit, java.util.Set<String> allowedBuckets) {
         long safeCursor = Math.max(0L, cursor);
         int clamped = Math.max(1, Math.min(limit, 500));
+        if (allowedBuckets != null && allowedBuckets.isEmpty()) {
+            return Map.of("changes", List.of(), "nextCursor", safeCursor, "hasMore", false);
+        }
         List<ObjectMeta> rows = objectMetaRepository.findByChangeSeqGreaterThanOrderByChangeSeqAsc(
                 safeCursor, PageRequest.of(0, clamped + 1));
         boolean hasMore = rows.size() > clamped;
@@ -148,13 +194,19 @@ public class PlatformService {
         long nextCursor = safeCursor;
         List<Map<String, Object>> changes = new java.util.ArrayList<>(page.size());
         for (ObjectMeta m : page) {
-            if (m.getStatus() != ObjectStatus.ACTIVE && m.getStatus() != ObjectStatus.TOMBSTONED) {
-                continue;
-            }
-            metadataIntegrityService.verifyOrThrow(m);
             if (m.getChangeSeq() != null && m.getChangeSeq() > nextCursor) {
                 nextCursor = m.getChangeSeq();
             }
+            if (m.getStatus() != ObjectStatus.ACTIVE && m.getStatus() != ObjectStatus.TOMBSTONED) {
+                continue;
+            }
+            if (allowedBuckets != null) {
+                int slash = m.getObjectId() != null ? m.getObjectId().indexOf('/') : -1;
+                if (slash <= 0 || !allowedBuckets.contains(m.getObjectId().substring(0, slash))) {
+                    continue;
+                }
+            }
+            metadataIntegrityService.verifyOrThrow(m);
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("changeSeq", m.getChangeSeq());
             item.put("objectId", m.getObjectId());

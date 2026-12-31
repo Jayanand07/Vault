@@ -154,6 +154,11 @@ public class ShareLinkService {
                 .toList();
     }
 
+    @Transactional(readOnly = true)
+    public java.util.Optional<ShareLink> findById(UUID id) {
+        return shareLinkRepository.findById(id);
+    }
+
     @Transactional
     public boolean revoke(UUID id) {
         ShareLink link = shareLinkRepository.findById(id).orElse(null);

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FileText,
   Folder,
+  FolderPlus,
   History,
   Lock,
   RefreshCw,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   type AuthConfig,
+  type BucketSummary,
   type ObjectMetaItem,
   type SyncChangeItem,
   vaultApi,
@@ -31,7 +33,10 @@ interface DrivePageProps {
 
 export function DrivePage({ auth, notify }: DrivePageProps) {
   const [view, setView] = useState<'files' | 'activity'>('files');
-  const [prefix, setPrefix] = useState('');
+  const [buckets, setBuckets] = useState<BucketSummary[]>([]);
+  const [activeBucket, setActiveBucket] = useState<string>('');
+  const [newBucketName, setNewBucketName] = useState('');
+  const [subPrefix, setSubPrefix] = useState('');
   const [query, setQuery] = useState('');
   const [items, setItems] = useState<ObjectMetaItem[]>([]);
   const [changes, setChanges] = useState<SyncChangeItem[]>([]);
@@ -41,21 +46,37 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const loadBuckets = useCallback(async () => {
+    try {
+      const list = await vaultApi.listBuckets(auth);
+      setBuckets(list);
+      setActiveBucket((prev) => (prev && list.some((b) => b.name === prev) ? prev : list[0]?.name ?? ''));
+    } catch (err: unknown) {
+      notify('err', err instanceof Error ? err.message : 'Failed loading buckets');
+    }
+  }, [auth, notify]);
+
+  const effectivePrefix = activeBucket
+    ? `${activeBucket}/${subPrefix.trim().replace(/^\/+/, '')}`
+    : '';
+
   const loadFiles = useCallback(async () => {
-    if (!auth.credential.trim()) return;
+    if (!activeBucket) {
+      setItems([]);
+      return;
+    }
     setLoading(true);
     try {
-      const res = await vaultApi.searchObjects(auth, query, prefix, 150);
+      const res = await vaultApi.searchObjects(auth, query, effectivePrefix, 150);
       setItems(res.results);
     } catch (err: unknown) {
       notify('err', err instanceof Error ? err.message : 'Failed loading objects');
     } finally {
       setLoading(false);
     }
-  }, [auth, query, prefix, notify]);
+  }, [auth, activeBucket, query, effectivePrefix, notify]);
 
   const loadChanges = useCallback(async () => {
-    if (!auth.credential.trim()) return;
     setLoading(true);
     try {
       const res = await vaultApi.syncChanges(auth, 0, 100);
@@ -68,6 +89,10 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
   }, [auth, notify]);
 
   useEffect(() => {
+    void loadBuckets();
+  }, [loadBuckets]);
+
+  useEffect(() => {
     if (view === 'files') {
       void loadFiles();
     } else {
@@ -75,14 +100,33 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
     }
   }, [view, loadFiles, loadChanges]);
 
+  async function handleCreateBucket(e: React.FormEvent) {
+    e.preventDefault();
+    const cleaned = newBucketName.trim().toLowerCase();
+    if (!cleaned) return;
+    try {
+      await vaultApi.createBucket(auth, cleaned);
+      setNewBucketName('');
+      await loadBuckets();
+      setActiveBucket(cleaned);
+      notify('ok', `Bucket "${cleaned}" ready.`);
+    } catch (err: unknown) {
+      notify('err', err instanceof Error ? err.message : 'Failed creating bucket');
+    }
+  }
+
   async function uploadFiles(fileList: FileList | null) {
     if (!fileList || fileList.length === 0) return;
+    if (!activeBucket) {
+      notify('err', 'Create or select a bucket before uploading.');
+      return;
+    }
     setLoading(true);
     try {
       for (const file of Array.from(fileList)) {
-        const cleanPrefix = prefix.trim().replace(/^\/+/, '');
-        const normalizedPrefix = cleanPrefix && !cleanPrefix.endsWith('/') ? `${cleanPrefix}/` : cleanPrefix;
-        const objectKey = `${normalizedPrefix || 'drive/'}${file.name}`;
+        const cleanSub = subPrefix.trim().replace(/^\/+/, '');
+        const folder = cleanSub && !cleanSub.endsWith('/') ? `${cleanSub}/` : cleanSub;
+        const objectKey = `${activeBucket}/${folder}${file.name}`;
         await vaultApi.uploadObject(auth, objectKey, file, durability, randomIdempotencyKey());
         notify('ok', `Uploaded ${objectKey}`);
       }
@@ -124,7 +168,7 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
         <div>
           <h1 className="text-xl font-semibold text-white">Drive Workspace</h1>
           <p className="text-xs text-slate-400">
-            {items.length} active objects · {formatBytes(totalBytes)} shown
+            {activeBucket ? `Bucket: ${activeBucket}` : 'Select or create a bucket'} · {items.length} objects · {formatBytes(totalBytes)}
           </p>
         </div>
 
@@ -168,12 +212,49 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
           />
           <button
             type="button"
+            disabled={!activeBucket}
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accentHover"
+            className="inline-flex items-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accentHover disabled:opacity-50"
           >
             <Upload className="h-3.5 w-3.5" /> Upload
           </button>
         </div>
+      </div>
+
+      {/* Bucket Selector Bar */}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-borderSubtle bg-panel p-3 text-xs">
+        <span className="font-medium text-slate-400">Your Buckets:</span>
+        {buckets.map((b) => (
+          <button
+            key={b.name}
+            type="button"
+            onClick={() => {
+              setActiveBucket(b.name);
+              setSubPrefix('');
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium transition ${
+              activeBucket === b.name
+                ? 'border-accent bg-accent/15 text-accent'
+                : 'border-borderSubtle bg-card text-slate-300 hover:text-white'
+            }`}
+          >
+            <Folder className="h-3.5 w-3.5" /> {b.name}
+          </button>
+        ))}
+        <form onSubmit={(e) => void handleCreateBucket(e)} className="ml-auto flex gap-1.5">
+          <input
+            value={newBucketName}
+            onChange={(e) => setNewBucketName(e.target.value)}
+            placeholder="new-bucket-name"
+            className="w-40 rounded-lg border border-borderSubtle bg-obsidian px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500"
+          />
+          <button
+            type="submit"
+            className="inline-flex items-center gap-1 rounded-lg border border-borderSubtle bg-card px-2.5 py-1.5 font-medium text-slate-200 hover:border-accent hover:text-accent"
+          >
+            <FolderPlus className="h-3.5 w-3.5" /> Create
+          </button>
+        </form>
       </div>
 
       {view === 'files' && (
@@ -185,7 +266,7 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search keys or JSON metadata..."
+                placeholder={activeBucket ? `Search inside ${activeBucket}/…` : 'Select a bucket first'}
                 className="w-full rounded-lg border border-borderSubtle bg-panel py-2 pl-9 pr-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-accent focus:outline-none"
               />
             </div>
@@ -193,9 +274,9 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
               <Folder className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
               <input
                 type="text"
-                value={prefix}
-                onChange={(e) => setPrefix(e.target.value)}
-                placeholder="Folder prefix (e.g. finance/)"
+                value={subPrefix}
+                onChange={(e) => setSubPrefix(e.target.value)}
+                placeholder="Subfolder (e.g. invoices/)"
                 className="w-full rounded-lg border border-borderSubtle bg-panel py-2 pl-9 pr-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-accent focus:outline-none"
               />
             </div>
@@ -220,9 +301,7 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
               void uploadFiles(e.dataTransfer.files);
             }}
             className={`rounded-xl border transition ${
-              dragOver
-                ? 'border-accent bg-accent/10'
-                : 'border-borderSubtle bg-panel'
+              dragOver ? 'border-accent bg-accent/10' : 'border-borderSubtle bg-panel'
             }`}
           >
             <div className="overflow-x-auto">
@@ -241,9 +320,9 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
                   {items.length === 0 && (
                     <tr>
                       <td colSpan={6} className="px-4 py-14 text-center text-slate-400">
-                        {auth.credential.trim()
-                          ? 'No matching objects yet. Drag & drop files here to upload.'
-                          : 'Enter an API Key or Bearer JWT in the sidebar to connect.'}
+                        {activeBucket
+                          ? `Bucket "${activeBucket}" is empty. Drag & drop files here to upload.`
+                          : 'Create your first bucket above to start uploading files.'}
                       </td>
                     </tr>
                   )}
@@ -303,7 +382,7 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
         <div className="rounded-xl border border-borderSubtle bg-panel">
           <div className="flex items-center justify-between border-b border-borderSubtle px-4 py-3">
             <p className="text-xs font-medium text-slate-300">
-              Monotonic Sync Delta Feed (<code>/api/v1/sync/changes</code>)
+              Your Sync Delta Feed (<code>/api/v1/sync/changes</code>)
             </p>
             <button
               type="button"
@@ -329,7 +408,7 @@ export function DrivePage({ auth, notify }: DrivePageProps) {
                 {changes.length === 0 && (
                   <tr>
                     <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
-                      No sync changes recorded yet.
+                      No sync changes recorded for your buckets yet.
                     </td>
                   </tr>
                 )}

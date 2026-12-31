@@ -2,11 +2,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { HardDrive, LogOut, ShieldCheck, FolderKanban } from 'lucide-react';
 import {
   type AuthConfig,
-  type AuthMode,
   clearSessionAuth,
   loadSessionAuth,
   saveSessionAuth,
 } from './lib/api';
+import { AuthGate } from './components/AuthGate';
 import { DrivePage } from './pages/DrivePage';
 import { AdminPage } from './pages/AdminPage';
 
@@ -17,6 +17,9 @@ export function App() {
     window.location.hash.startsWith('#/admin') ? 'admin' : 'app',
   );
   const [auth, setAuth] = useState<AuthConfig>(() => loadSessionAuth());
+  const [sessionLabel, setSessionLabel] = useState<string>(() =>
+    auth.credential ? (auth.mode === 'bearer' ? 'Signed-in User' : 'Operator API Key') : '',
+  );
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
 
   useEffect(() => {
@@ -30,17 +33,21 @@ export function App() {
     window.setTimeout(() => setToast(null), 4000);
   }, []);
 
-  function updateAuth(patch: Partial<AuthConfig>) {
-    setAuth((prev) => {
-      const next = { ...prev, ...patch };
-      saveSessionAuth(next);
-      return next;
-    });
-  }
-
   function navigate(target: Route) {
     window.location.hash = target === 'admin' ? '#/admin' : '#/app';
     setRoute(target);
+  }
+
+  if (!auth.credential.trim()) {
+    return (
+      <AuthGate
+        onAuthenticated={(next, label) => {
+          saveSessionAuth(next);
+          setAuth(next);
+          setSessionLabel(label);
+        }}
+      />
+    );
   }
 
   return (
@@ -81,47 +88,23 @@ export function App() {
           </button>
         </nav>
 
-        <div className="mt-auto space-y-2.5 border-t border-borderSubtle p-4 text-xs">
-          <p className="font-medium text-slate-300">Session Connection</p>
-          <input
-            type="text"
-            value={auth.baseUrl}
-            onChange={(e) => updateAuth({ baseUrl: e.target.value })}
-            placeholder="Same-origin (or http://...)"
-            className="w-full rounded-md border border-borderSubtle bg-obsidian px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500"
-          />
-          <select
-            value={auth.mode}
-            onChange={(e) => updateAuth({ mode: e.target.value as AuthMode })}
-            className="w-full rounded-md border border-borderSubtle bg-obsidian px-2.5 py-1.5 text-slate-100"
-            aria-label="Auth mode"
-          >
-            <option value="api-key">X-API-Key</option>
-            <option value="bearer">Bearer JWT (Supabase/OIDC)</option>
-          </select>
-          <input
-            type="password"
-            value={auth.credential}
-            onChange={(e) => updateAuth({ credential: e.target.value })}
-            placeholder={auth.mode === 'bearer' ? 'Paste JWT token' : 'Paste API key'}
-            className="w-full rounded-md border border-borderSubtle bg-obsidian px-2.5 py-1.5 text-slate-100 placeholder:text-slate-500"
-          />
+        <div className="mt-auto space-y-2 border-t border-borderSubtle p-4 text-xs">
+          <p className="truncate font-medium text-slate-200">{sessionLabel}</p>
           <p className="text-[10px] text-slate-500">
-            Stored in sessionStorage only — cleared when this tab closes.
+            {auth.mode === 'bearer' ? 'JWT Session' : 'API Key'} · sessionStorage only
           </p>
-          {auth.credential && (
-            <button
-              type="button"
-              onClick={() => {
-                clearSessionAuth();
-                setAuth({ baseUrl: '', mode: 'api-key', credential: '' });
-                notify('ok', 'Session cleared.');
-              }}
-              className="flex w-full items-center justify-center gap-1.5 rounded-md border border-borderSubtle py-1.5 text-slate-300 hover:bg-card hover:text-white"
-            >
-              <LogOut className="h-3.5 w-3.5" /> Disconnect
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              clearSessionAuth();
+              setAuth({ baseUrl: '', mode: 'api-key', credential: '' });
+              setSessionLabel('');
+              notify('ok', 'Signed out.');
+            }}
+            className="flex w-full items-center justify-center gap-1.5 rounded-md border border-borderSubtle py-1.5 text-slate-300 hover:bg-card hover:text-white"
+          >
+            <LogOut className="h-3.5 w-3.5" /> Sign Out
+          </button>
         </div>
       </aside>
 

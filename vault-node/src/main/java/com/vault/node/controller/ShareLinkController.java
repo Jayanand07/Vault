@@ -79,9 +79,14 @@ public class ShareLinkController {
     }
 
     @GetMapping("/api/v1/shares")
-    public ResponseEntity<List<ShareLinkService.ShareLinkSummary>> listShareLinks(
-            @RequestParam("key") String objectId) {
+    public ResponseEntity<?> listShareLinks(
+            @RequestParam("key") String objectId,
+            HttpServletRequest request) {
         objectIdValidator.validateOrThrow(objectId);
+        if (bucketAccessGuard != null && !bucketAccessGuard.canAccessObject(request, objectId)) {
+            return ErrorResponses.entity(request, HttpStatus.FORBIDDEN, "FORBIDDEN",
+                    "Access denied: this bucket belongs to another credential");
+        }
         return ResponseEntity.ok(shareLinkService.listForObject(objectId));
     }
 
@@ -93,9 +98,15 @@ public class ShareLinkController {
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Invalid share link UUID: " + rawId);
         }
-        if (!shareLinkService.revoke(id)) {
+        com.vault.node.model.ShareLink existing = shareLinkService.findById(id).orElse(null);
+        if (existing == null) {
             return ErrorResponses.entity(request, HttpStatus.NOT_FOUND, "NOT_FOUND", "Share link not found");
         }
+        if (bucketAccessGuard != null && !bucketAccessGuard.canAccessObject(request, existing.getObjectId())) {
+            return ErrorResponses.entity(request, HttpStatus.FORBIDDEN, "FORBIDDEN",
+                    "Access denied: only the bucket owner or an admin may revoke this share link");
+        }
+        shareLinkService.revoke(id);
         if (auditEventService != null) {
             Object actor = request.getAttribute(ApiKeyFilter.REQUEST_API_KEY_ID_ATTR);
             auditEventService.record(actor != null ? actor.toString() : null,
