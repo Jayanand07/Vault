@@ -71,15 +71,35 @@ jobs:
       run: |
         ! bash scripts/smoke_compose.sh
 
+    - name: Validate Prometheus, mTLS Scrape, and Alertmanager Configs
+      run: |
+        TEST_MTLS="$(mktemp -d)"
+        VAULT_MTLS_STORE_PASSWORD="ci-$(openssl rand -hex 12)" bash scripts/gen_internal_mtls_certs.sh "$TEST_MTLS"
+        chmod 755 "$TEST_MTLS"
+        chmod 644 "$TEST_MTLS/ca.crt" "$TEST_MTLS/prometheus.crt" "$TEST_MTLS/prometheus.key"
+        docker run --rm -v "$PWD:/cfg:ro" --entrypoint promtool prom/prometheus:v3.17.0 check rules /cfg/prometheus/alerts.yml
+        docker run --rm -v "$PWD:/cfg:ro" -v "$PWD/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" --entrypoint promtool prom/prometheus:v3.17.0 check config /cfg/prometheus.yml
+        docker run --rm -v "$PWD:/cfg:ro" -v "$PWD/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" -v "$TEST_MTLS:/etc/prometheus/tls:ro" --entrypoint promtool prom/prometheus:v3.17.0 check config /cfg/prometheus-mtls.yml
+        TEST_URL="$(mktemp)"
+        printf 'http://127.0.0.1:9999/alerts' > "$TEST_URL"
+        chmod 644 "$TEST_URL"
+        docker run --rm -v "$PWD:/cfg:ro" -v "$TEST_URL:/run/secrets/alertmanager_webhook_url:ro" --entrypoint amtool prom/alertmanager:v0.29.0 check-config /cfg/prometheus/alertmanager.yml
+        rm -rf "$TEST_MTLS" "$TEST_URL"
+
     - name: Prepare Ephemeral Secrets for Compose CI
       run: |
         mkdir -p secrets
         openssl rand -hex 16 > secrets/db_password.txt
+        printf 'http://vault-alert-sink-ci:9999/alerts' > secrets/alertmanager_webhook_url.txt
+        chmod 644 secrets/alertmanager_webhook_url.txt
         printf 'VAULT_NODE_SECRET=%s\nVAULT_API_KEYS=%s\nVAULT_METADATA_HMAC_KEY_ID=v1\nVAULT_METADATA_HMAC_KEY=%s\nVAULT_METADATA_HMAC_ALLOW_LEGACY_UNSIGNED=false\nVAULT_S3_MASTER_KEY_ID=s3k1\nVAULT_S3_MASTER_KEY=%s\nGF_SECURITY_ADMIN_PASSWORD=%s\n' \
           "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 16)" > .env
 
     - name: Docker Build and 3-Node Compose Smoke Test
       run: bash scripts/smoke_compose.sh
+
+    - name: Verify Backup/Restore Round-Trip and Live Alertmanager Delivery
+      run: bash scripts/verify_monitoring_and_backup.sh
 
     - name: 3-Node Compose Leader-Kill Chaos Test
       run: python3 scripts/chaos_compose_leader_kill.py
@@ -97,7 +117,7 @@ jobs:
 
     - name: Cleanup Ephemeral Compose Secrets
       if: always()
-      run: rm -f .env secrets/db_password.txt
+      run: rm -f .env secrets/db_password.txt secrets/alertmanager_webhook_url.txt
 
     - name: Publish Surefire and Compose Logs on Failure
       if: failure()

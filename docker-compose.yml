@@ -102,6 +102,24 @@ services:
     cap_drop: [ "ALL" ]
     security_opt: [ "no-new-privileges:true" ]
 
+  alertmanager:
+    image: prom/alertmanager:v0.29.0
+    container_name: vault-alertmanager
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ./prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    secrets:
+      - alertmanager_webhook_url
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks:
+      - vault-public
+      - vault-internal
+    cap_drop: [ "ALL" ]
+    security_opt: [ "no-new-privileges:true" ]
+
   grafana:
     image: grafana/grafana:13.4.0
     container_name: vault-grafana
@@ -135,3 +153,5 @@ volumes:
 secrets:
   db_password:
     file: ./secrets/db_password.txt
+  alertmanager_webhook_url:
+    file: ./secrets/alertmanager_webhook_url.txt

@@ -1,12 +1,20 @@
-# Single-host deployment profile backed by a dedicated host SSD (e.g. a 1.5 TB NVMe/SSD mount).
-# Keeps full 3-node quorum durability (STANDARD N=3, W=2) while storing all data directly under
-# VAULT_SSD_DATA_DIR instead of opaque Docker named volumes so capacity and backups stay transparent.
+# Single-host deployment profile backed by ONE host SSD (e.g. a 1.5 TB NVMe/SSD mount).
+#
+# DURABILITY WARNING — READ CAREFULLY:
+#   All three Vault nodes AND PostgreSQL share this ONE physical disk.
+#   - This protects against single-container crashes and silent file bit-rot (via per-node checksums).
+#   - It does NOT protect against physical SSD failure, filesystem corruption, or host loss.
+#   - With STANDARD replication (N=3), a 1.5 TB SSD stores roughly 0.5 TB of unique object data
+#     (minus PostgreSQL WAL, snapshots, and headroom floor).
+#   - Schedule a nightly off-disk or cloud backup using scripts/backup_vault.sh and test restores
+#     regularly with scripts/restore_vault.sh on a clean host.
 #
 # Usage:
 #   1. Copy .env.example to .env and set all required secrets + VAULT_SSD_DATA_DIR (e.g. E:/vault-ssd)
-#   2. Create secrets/db_password.txt
+#   2. Create secrets/db_password.txt and secrets/alertmanager_webhook_url.txt
 #   3. mkdir -p "$VAULT_SSD_DATA_DIR"/{node1,node2,node3,postgres}
 #   4. docker compose -f docker-compose.single-ssd.yml up -d
+#   5. Add cron/Task Scheduler: scripts/backup_vault.sh /mnt/offsite-backup docker-compose.single-ssd.yml
 
 x-vault-node-env: &vault-node-env
   VAULT_CLUSTER_SEEDS: "vault-node-1:8080,vault-node-2:8080,vault-node-3:8080"
@@ -129,6 +137,25 @@ services:
     security_opt: [ "no-new-privileges:true" ]
     restart: unless-stopped
 
+  alertmanager:
+    image: prom/alertmanager:v0.29.0
+    container_name: vault-alertmanager
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ./prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    secrets:
+      - alertmanager_webhook_url
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks:
+      - vault-public
+      - vault-internal
+    cap_drop: [ "ALL" ]
+    security_opt: [ "no-new-privileges:true" ]
+    restart: unless-stopped
+
   grafana:
     image: grafana/grafana:13.4.0
     container_name: vault-grafana
@@ -157,3 +184,5 @@ networks:
 secrets:
   db_password:
     file: ./secrets/db_password.txt
+  alertmanager_webhook_url:
+    file: ./secrets/alertmanager_webhook_url.txt

@@ -128,10 +128,32 @@ services:
     image: prom/prometheus:v3.17.0
     container_name: vault-prometheus
     volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus-mtls.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - "${VAULT_TLS_DIR:?required}/ca.crt:/etc/prometheus/tls/ca.crt:ro"
+      - "${VAULT_TLS_DIR:?required}/prometheus.crt:/etc/prometheus/tls/prometheus.crt:ro"
+      - "${VAULT_TLS_DIR:?required}/prometheus.key:/etc/prometheus/tls/prometheus.key:ro"
     ports:
       - "127.0.0.1:9090:9090"
+    networks:
+      - vault-public
+      - vault-internal
+    cap_drop: [ "ALL" ]
+    security_opt: [ "no-new-privileges:true" ]
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.29.0
+    container_name: vault-alertmanager
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ./prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    secrets:
+      - alertmanager_webhook_url
+    ports:
+      - "127.0.0.1:9093:9093"
     networks:
       - vault-public
       - vault-internal
@@ -173,3 +195,5 @@ volumes:
 secrets:
   db_password:
     file: ./secrets/db_password.txt
+  alertmanager_webhook_url:
+    file: ./secrets/alertmanager_webhook_url.txt
