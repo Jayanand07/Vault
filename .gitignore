@@ -26,3 +26,14 @@ secrets/*
 apache-maven-3.9.6/
 maven.zip
 
+# Web & Desktop Frontend / Rust
+node_modules/
+web/dist/
+desktop/dist/
+desktop/sync-core/target/
+desktop/src-tauri/target/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.tsbuildinfo
+

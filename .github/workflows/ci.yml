@@ -109,3 +109,24 @@ jobs:
           vault-node/target/surefire-reports/**
           vault-node/target/smoke-logs/**
         if-no-files-found: ignore
+
+  web-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'npm'
+        cache-dependency-path: web/package-lock.json
+
+    - name: Install, Typecheck, and Build Web App
+      run: |
+        npm ci
+        npm run typecheck
+        npm run build
