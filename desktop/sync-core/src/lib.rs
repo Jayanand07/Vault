@@ -1,3 +1,5 @@
+pub mod worker;
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +18,14 @@ pub enum SyncError {
     Json(#[from] serde_json::Error),
     #[error("invalid path: {0}")]
     InvalidPath(String),
+    #[error("http error: {0}")]
+    Http(String),
+    #[error("checksum mismatch for {object_id}: expected {expected}, actual {actual}")]
+    ChecksumMismatch {
+        object_id: String,
+        expected: String,
+        actual: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -71,11 +81,23 @@ pub struct PlannedAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ConflictRecord {
+    pub id: i64,
+    pub object_id: String,
+    pub backup_rel_path: String,
+    pub remote_status: String,
+    pub change_seq: i64,
+    pub detected_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncStatusSummary {
     pub cursor: i64,
     pub pending_uploads: i64,
     pub pending_deletes: i64,
     pub indexed_files: i64,
+    pub open_conflicts: i64,
     pub selective_prefixes: Vec<String>,
 }
 
@@ -86,7 +108,9 @@ pub struct SyncStore {
 impl SyncStore {
     pub fn open(db_path: &Path) -> Result<Self, SyncError> {
         if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
@@ -115,7 +139,15 @@ impl SyncStore {
                  last_error       TEXT,
                  status           TEXT NOT NULL DEFAULT 'PENDING'
              );
-             CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox (status, next_retry_epoch);",
+             CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox (status, next_retry_epoch);
+             CREATE TABLE IF NOT EXISTS conflicts (
+                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                 object_id       TEXT NOT NULL,
+                 backup_rel_path TEXT NOT NULL,
+                 remote_status   TEXT NOT NULL,
+                 change_seq      INTEGER NOT NULL,
+                 detected_at     INTEGER NOT NULL
+             );",
         )?;
         Ok(Self { conn })
     }
@@ -304,23 +336,55 @@ impl SyncStore {
         Ok(sha)
     }
 
-    /// Plans local filesystem actions for a batch of remote `/api/v1/sync/changes` deltas.
-    /// When a local file has been modified offline relative to its last synced SHA-256,
-    /// produces a deterministic conflict copy instead of overwriting or deleting user work.
-    pub fn plan_remote_changes(
+    pub fn record_conflict(
+        &self,
+        object_id: &str,
+        backup_rel_path: &str,
+        remote_status: &str,
+        change_seq: i64,
+        detected_at: i64,
+    ) -> Result<i64, SyncError> {
+        self.conn.execute(
+            "INSERT INTO conflicts (object_id, backup_rel_path, remote_status, change_seq, detected_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![object_id, backup_rel_path, remote_status, change_seq, detected_at],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn list_conflicts(&self) -> Result<Vec<ConflictRecord>, SyncError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, object_id, backup_rel_path, remote_status, change_seq, detected_at
+             FROM conflicts
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ConflictRecord {
+                id: row.get(0)?,
+                object_id: row.get(1)?,
+                backup_rel_path: row.get(2)?,
+                remote_status: row.get(3)?,
+                change_seq: row.get(4)?,
+                detected_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn plan_remote_changes_without_advancing(
         &self,
         changes: &[RemoteChange],
         sync_root: &Path,
-    ) -> Result<(Vec<PlannedAction>, i64), SyncError> {
+    ) -> Result<Vec<PlannedAction>, SyncError> {
         let prefixes = self.selective_prefixes()?;
         let mut actions = Vec::with_capacity(changes.len());
-        let mut max_seq = self.cursor()?;
 
         for ch in changes {
             let safe_rel = sanitize_object_id(&ch.object_id)?;
-            if ch.change_seq > max_seq {
-                max_seq = ch.change_seq;
-            }
             if !matches_selective_prefix(&safe_rel, &prefixes) {
                 actions.push(PlannedAction {
                     change_seq: ch.change_seq,
@@ -391,6 +455,24 @@ impl SyncStore {
             }
         }
 
+        Ok(actions)
+    }
+
+    /// Plans local filesystem actions for a batch of remote `/api/v1/sync/changes` deltas.
+    /// When a local file has been modified offline relative to its last synced SHA-256,
+    /// produces a deterministic conflict copy instead of overwriting or deleting user work.
+    pub fn plan_remote_changes(
+        &self,
+        changes: &[RemoteChange],
+        sync_root: &Path,
+    ) -> Result<(Vec<PlannedAction>, i64), SyncError> {
+        let actions = self.plan_remote_changes_without_advancing(changes, sync_root)?;
+        let mut max_seq = self.cursor()?;
+        for ch in changes {
+            if ch.change_seq > max_seq {
+                max_seq = ch.change_seq;
+            }
+        }
         let updated_cursor = self.set_cursor(max_seq)?;
         Ok((actions, updated_cursor))
     }
@@ -409,11 +491,15 @@ impl SyncStore {
         let indexed_files: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM local_index", [], |row| row.get(0))?;
+        let open_conflicts: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM conflicts", [], |row| row.get(0))?;
         Ok(SyncStatusSummary {
             cursor: self.cursor()?,
             pending_uploads,
             pending_deletes,
             indexed_files,
+            open_conflicts,
             selective_prefixes: self.selective_prefixes()?,
         })
     }
@@ -467,6 +553,12 @@ pub fn sha256_file(path: &Path) -> Result<String, SyncError> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
 }
 
 #[cfg(test)]
