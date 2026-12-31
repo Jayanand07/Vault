@@ -23,7 +23,7 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Test vault-sync-core (SQLite outbox, delta cursor, conflict copies)
+      - name: Test vault-sync-core (SQLite outbox, HTTP worker, delta cursor, conflict copies)
         run: cargo test --manifest-path desktop/sync-core/Cargo.toml
 
       - name: Set up Node.js 22
@@ -39,3 +39,41 @@ jobs:
           npm ci
           npm run typecheck
           npm run build
+
+  build-tauri:
+    needs: sync-core-and-ui
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ ubuntu-22.04, windows-latest, macos-latest ]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux Tauri v2 dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils \
+            libssl-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Build Tauri desktop application binary (no code-signing bundle)
+        working-directory: desktop
+        run: |
+          npm ci
+          npx --yes @tauri-apps/cli@2 build --no-bundle
