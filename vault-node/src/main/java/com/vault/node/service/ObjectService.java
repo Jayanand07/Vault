@@ -221,7 +221,7 @@ public class ObjectService {
         }
     }
     
-    private void assertNotRetentionLocked(String objectId) {
+    public void assertNotRetentionLocked(String objectId) {
         com.vault.node.model.ObjectMeta latest = metadataService.findLatestActive(objectId);
         if (latest != null && latest.isRetentionLocked(java.time.OffsetDateTime.now())) {
             throw new RetentionPolicyViolationException(
@@ -355,27 +355,45 @@ public class ObjectService {
             String etag) throws IOException {
         java.util.concurrent.locks.Lock lock = objectLocks.get(objectId);
         lock.lock();
-        long maxPerKey = uploadSpooler.getMaxPerKeyBytes();
-        long inflightPending = maxPerKey > 0 ? metadataService.sumPendingBytesForObject(objectId) : 0L;
-        if (maxPerKey > 0 && inflightPending + firstChunk.sizeBytes() > maxPerKey) {
-            lock.unlock();
-            throw new UploadSpooler.StorageQuotaExceededException(
-                    "Per-key storage quota exceeded for '" + objectId + "' (limit=" + maxPerKey + " bytes).");
-        }
         try {
-            assertNotRetentionLocked(objectId);
-        } catch (RuntimeException ex) {
+            return putMultiChunkLocked(
+                    objectId, firstChunk, remainingInput, sharedBuffer, wholeDigest, tier, contentType, etag);
+        } finally {
             lock.unlock();
-            throw ex;
+        }
+    }
+
+    private WriteResult putMultiChunkLocked(
+            String objectId,
+            UploadSpooler.SpooledChunk firstChunk,
+            PushbackInputStream remainingInput,
+            byte[] sharedBuffer,
+            MessageDigest wholeDigest,
+            DurabilityTier tier,
+            String contentType,
+            String etag) throws IOException {
+        final long maxPerKey = uploadSpooler.getMaxPerKeyBytes();
+        final long term = nodeState.getCurrentTerm();
+        final long chunkSize = uploadSpooler.getChunkSizeBytes();
+        final long inflightPending;
+        final long version;
+        try {
+            inflightPending = maxPerKey > 0 ? metadataService.sumPendingBytesForObject(objectId) : 0L;
+            if (maxPerKey > 0 && inflightPending + firstChunk.sizeBytes() > maxPerKey) {
+                throw new UploadSpooler.StorageQuotaExceededException(
+                        "Per-key storage quota exceeded for '" + objectId + "' (limit=" + maxPerKey + " bytes).");
+            }
+            assertNotRetentionLocked(objectId);
+            S3WriteMetadata initialMetaCtx = PENDING_WRITE_META.get();
+            String ownerCredentialId = initialMetaCtx != null ? initialMetaCtx.ownerCredentialId() : null;
+            version = claimVersionWithRetry(
+                    objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term, tier, chunkSize, 0, ownerCredentialId);
+        } catch (RuntimeException e) {
+            Files.deleteIfExists(firstChunk.file());
+            throw e;
         }
         UploadSpooler.SpooledChunk currentChunk = firstChunk;
         long totalBytes = firstChunk.sizeBytes();
-        long term = nodeState.getCurrentTerm();
-        long chunkSize = uploadSpooler.getChunkSizeBytes();
-        S3WriteMetadata initialMetaCtx = PENDING_WRITE_META.get();
-        String ownerCredentialId = initialMetaCtx != null ? initialMetaCtx.ownerCredentialId() : null;
-        long version = claimVersionWithRetry(
-                objectId, 0L, MetadataService.PENDING_STREAM_CHECKSUM, term, tier, chunkSize, 0, ownerCredentialId);
         try {
             int chunkIndex = 0;
             while (true) {
@@ -452,7 +470,6 @@ public class ObjectService {
                     Files.deleteIfExists(currentChunk.file());
                 } catch (IOException ignored) {}
             }
-            lock.unlock();
         }
     }
 

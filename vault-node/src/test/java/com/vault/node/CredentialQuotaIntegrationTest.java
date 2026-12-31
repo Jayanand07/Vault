@@ -278,6 +278,11 @@ class CredentialQuotaIntegrationTest {
         v1.setCreatedAt(OffsetDateTime.now(ZoneOffset.UTC).minusHours(48));
         metadataIntegrityService.sign(v1);
         objectMetaRepository.saveAndFlush(v1);
+        ObjectMeta v2 = objectMetaRepository.findById(new com.vault.node.model.ObjectMetaId("superseded/item.bin", 2L))
+                .orElseThrow();
+        v2.setCreatedAt(OffsetDateTime.now(ZoneOffset.UTC).minusHours(30));
+        metadataIntegrityService.sign(v2);
+        objectMetaRepository.saveAndFlush(v2);
 
         garbageCollector.sweep();
 

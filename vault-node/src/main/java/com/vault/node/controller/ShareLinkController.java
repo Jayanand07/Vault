@@ -49,14 +49,21 @@ public class ShareLinkController {
     @Autowired(required = false)
     private AuditEventService auditEventService;
 
+    @Autowired(required = false)
+    private com.vault.node.security.BucketAccessGuard bucketAccessGuard;
+
     @PostMapping("/api/v1/shares")
-    public ResponseEntity<ShareLinkService.IssuedShareLink> createShareLink(
+    public ResponseEntity<?> createShareLink(
             @RequestBody CreateShareLinkRequest body,
             HttpServletRequest request) {
         if (body == null || body.objectId() == null || body.objectId().isBlank()) {
             throw new IllegalArgumentException("objectId is required");
         }
         objectIdValidator.validateOrThrow(body.objectId());
+        if (bucketAccessGuard != null && !bucketAccessGuard.canAccessObject(request, body.objectId())) {
+            return ErrorResponses.entity(request, HttpStatus.FORBIDDEN, "FORBIDDEN",
+                    "Access denied: this bucket belongs to another credential");
+        }
         long ttl = body.ttlSeconds() != null ? body.ttlSeconds() : 3600L;
         boolean allowDownload = body.allowDownload() == null || body.allowDownload();
         Object actor = request.getAttribute(ApiKeyFilter.REQUEST_API_KEY_ID_ATTR);
@@ -95,6 +102,12 @@ public class ShareLinkController {
                     "SHARE_LINK_REVOKE", "SHARE_LINK", id.toString(), "SUCCESS", null);
         }
         return ResponseEntity.noContent().build();
+    }
+
+    @org.springframework.web.bind.annotation.RequestMapping(
+            value = "/s/{token}", method = org.springframework.web.bind.annotation.RequestMethod.HEAD)
+    public ResponseEntity<?> headShareLink(@PathVariable("token") String token) {
+        return ResponseEntity.ok().header("Cache-Control", "no-store").build();
     }
 
     @GetMapping("/s/{token}")

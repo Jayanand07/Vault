@@ -824,6 +824,10 @@ public class ObjectController {
                 }
             }
 
+            if (localStream == null && isSelfRingTarget(objectId, meta.getDurabilityTier(), selfId)) {
+                readRepairService.repairChunk(objectId, version, chunkIndex, selfId);
+            }
+
             if (successfulReads >= readQuorum && (localStream != null || stagedFallbackFile != null)) {
                 InputStream body = localStream != null
                         ? localStream
@@ -845,6 +849,10 @@ public class ObjectController {
                 PeerObjectClient.deleteQuietly(stagedFallbackFile);
             }
         }
+    }
+
+    private boolean isSelfRingTarget(String objectId, DurabilityTier tier, UUID selfId) {
+        return ring.getTargetNodes(objectId, tier.getN(), tier).stream().anyMatch(n -> n.getNodeId().equals(selfId));
     }
 
     private InputStream resolveVerifiedSingleFile(
@@ -915,6 +923,10 @@ public class ObjectController {
                         }
                     }
                 }
+            }
+
+            if (localVerifiedStream == null && isSelfRingTarget(objectId, tier, selfId)) {
+                readRepairService.repair(objectId, expectedVersion, selfId);
             }
 
             if (successfulReads >= readQuorum && (localVerifiedStream != null || stagedFallbackFile != null)) {

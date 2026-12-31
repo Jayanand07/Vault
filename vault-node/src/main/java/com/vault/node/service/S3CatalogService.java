@@ -154,6 +154,25 @@ public class S3CatalogService {
         return existing.getOwnerCredentialId().equals(actorId);
     }
 
+    public boolean isOwnedBy(String bucket, String owner, boolean claimIfNew) {
+        S3Bucket existing = bucketRepository.findById(bucket).orElse(null);
+        if (existing == null && claimIfNew && VALID_BUCKET.matcher(bucket).matches() && !hasObjects(bucket)) {
+            ensureBucketNamespace(bucket, owner);
+            existing = bucketRepository.findById(bucket).orElse(null);
+        }
+        return existing != null && owner.equals(existing.getOwnerCredentialId());
+    }
+
+    private boolean hasObjects(String bucket) {
+        String escaped = bucket.replace("_", "\\_");
+        return !entityManager.createQuery(
+                        "SELECT m.objectId FROM ObjectMeta m WHERE m.objectId LIKE :prefix ESCAPE '\\'", String.class)
+                .setParameter("prefix", escaped + "/%")
+                .setMaxResults(1)
+                .getResultList()
+                .isEmpty();
+    }
+
     private <T> T runInRequiresNew(Supplier<T> work) {
         if (transactionManager == null) {
             return work.get();

@@ -189,17 +189,26 @@ public class SecurityConfig {
     @Bean
     public FilterRegistrationBean<S3AuthenticationFilter> s3AuthenticationFilter(
             ObjectProvider<S3CredentialService> s3CredentialServiceProvider,
-            ObjectProvider<ApiKeyService> apiKeyServiceProvider,
-            JwksJwtVerifier jwksJwtVerifier) {
+            ObjectProvider<ApiKeyService> apiKeyServiceProvider) {
         S3CredentialService credService = s3CredentialServiceProvider.getIfAvailable();
         AwsSigV4Verifier verifier = credService != null
                 ? new AwsSigV4Verifier(credService::resolveActiveCredential, s3Region, Duration.ofMinutes(15), Clock.systemUTC())
                 : null;
         FilterRegistrationBean<S3AuthenticationFilter> registrationBean = new FilterRegistrationBean<>();
         registrationBean.setFilter(new S3AuthenticationFilter(
-                verifier, createApiKeyFilter(apiKeyServiceProvider, jwksJwtVerifier), s3LegacyApiKeyAuth));
+                verifier, createApiKeyFilter(apiKeyServiceProvider, null), s3LegacyApiKeyAuth));
         registrationBean.addUrlPatterns("/s3", "/s3/*");
         registrationBean.setOrder(1);
+        return registrationBean;
+    }
+
+    @Bean
+    public FilterRegistrationBean<com.vault.node.security.BucketAclFilter> bucketAclFilter(
+            com.vault.node.security.BucketAccessGuard guard) {
+        FilterRegistrationBean<com.vault.node.security.BucketAclFilter> registrationBean = new FilterRegistrationBean<>();
+        registrationBean.setFilter(new com.vault.node.security.BucketAclFilter(guard));
+        registrationBean.addUrlPatterns("/api/*");
+        registrationBean.setOrder(3);
         return registrationBean;
     }
 

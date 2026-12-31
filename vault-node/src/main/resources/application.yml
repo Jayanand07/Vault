@@ -110,6 +110,7 @@ vault:
 
 server:
   shutdown: graceful
+  forward-headers-strategy: ${VAULT_FORWARD_HEADERS_STRATEGY:native}
 
 spring:
   servlet:

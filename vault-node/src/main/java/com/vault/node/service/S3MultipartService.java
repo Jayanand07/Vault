@@ -338,6 +338,11 @@ public class S3MultipartService {
         if (entityManager != null && entityManager.contains(upload)) {
             entityManager.detach(upload);
         }
+        try {
+            objectService.assertNotRetentionLocked(objectId);
+        } catch (RetentionPolicyViolationException e) {
+            throw new MultipartException(HttpStatus.FORBIDDEN, "AccessDenied", e.getMessage());
+        }
         List<CompletedPartSpec> requested = parseCompleteXml(xmlBody);
         if (requested.isEmpty()) {
             throw new MultipartException(HttpStatus.BAD_REQUEST, "MalformedXML",

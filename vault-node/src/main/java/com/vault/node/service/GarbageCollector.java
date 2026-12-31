@@ -51,6 +51,9 @@ public class GarbageCollector {
     private CredentialQuotaService credentialQuotaService;
 
     @Autowired(required = false)
+    private com.vault.node.repository.S3BucketRepository s3BucketRepository;
+
+    @Autowired(required = false)
     private org.springframework.transaction.PlatformTransactionManager transactionManager;
 
     @Autowired(required = false)
@@ -162,7 +165,7 @@ public class GarbageCollector {
         List<ObjectMeta> versions = objectMetaRepository.findByObjectIdOrderByVersionAsc(objectId);
         for (ObjectMeta oldVer : versions) {
             if (oldVer.getVersion() < beforeExclusiveVersion) {
-                if (!verifyMetadataSafely(oldVer)) {
+                if (!verifyMetadataSafely(oldVer) || oldVer.isRetentionLocked(OffsetDateTime.now())) {
                     continue;
                 }
                 if (purgeReplicasForVersion(oldVer)) {
@@ -170,6 +173,31 @@ public class GarbageCollector {
                 }
             }
         }
+    }
+
+    private long softDeleteDays(String objectId) {
+        int slash = objectId == null ? -1 : objectId.indexOf('/');
+        if (s3BucketRepository == null || slash <= 0) {
+            return 0L;
+        }
+        return s3BucketRepository.findById(objectId.substring(0, slash))
+                .map(b -> b.getSoftDeleteRetentionDays() == null ? 0L : b.getSoftDeleteRetentionDays().longValue())
+                .orElse(0L);
+    }
+
+    private boolean isPastKeepWindow(ObjectMeta oldVer, long ttlHours) {
+        OffsetDateTime replacedAt = objectMetaRepository.findByObjectIdOrderByVersionAsc(oldVer.getObjectId()).stream()
+                .filter(m -> m.getVersion() > oldVer.getVersion())
+                .filter(m -> m.getStatus() == ObjectStatus.ACTIVE || m.getStatus() == ObjectStatus.TOMBSTONED)
+                .map(ObjectMeta::getCreatedAt)
+                .filter(java.util.Objects::nonNull)
+                .findFirst()
+                .orElse(null);
+        if (replacedAt == null) {
+            return true;
+        }
+        long keepHours = Math.max(ttlHours, softDeleteDays(oldVer.getObjectId()) * 24L);
+        return !replacedAt.plusHours(keepHours).isAfter(OffsetDateTime.now());
     }
 
     // Run every 2 minutes by default
@@ -198,11 +226,15 @@ public class GarbageCollector {
                     continue;
                 }
                 if (meta.getStatus() == ObjectStatus.TOMBSTONED) {
+                    if (meta.getCreatedAt() != null
+                            && meta.getCreatedAt().plusDays(softDeleteDays(meta.getObjectId())).isAfter(OffsetDateTime.now())) {
+                        continue;
+                    }
                     boolean priorAllCleared = true;
                     List<ObjectMeta> allVersions = objectMetaRepository.findByObjectIdOrderByVersionAsc(meta.getObjectId());
                     for (ObjectMeta oldVer : allVersions) {
                         if (oldVer.getVersion() < meta.getVersion()) {
-                            if (!verifyMetadataSafely(oldVer)) {
+                            if (!verifyMetadataSafely(oldVer) || oldVer.isRetentionLocked(OffsetDateTime.now())) {
                                 priorAllCleared = false;
                                 continue;
                             }
@@ -240,6 +272,9 @@ public class GarbageCollector {
         for (ObjectMeta oldVer : superseded) {
             try {
                 if (!verifyMetadataSafely(oldVer)) {
+                    continue;
+                }
+                if (oldVer.isRetentionLocked(OffsetDateTime.now()) || !isPastKeepWindow(oldVer, supersededVersionTtlHours)) {
                     continue;
                 }
                 if (purgeReplicasForVersion(oldVer)) {

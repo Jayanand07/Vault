@@ -39,7 +39,7 @@ public class S3AuthenticationFilter extends OncePerRequestFilter {
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
 
-        String path = request.getRequestURI();
+        String path = RequestPaths.normalized(request);
         if ("OPTIONS".equalsIgnoreCase(request.getMethod()) || (!"/s3".equals(path) && !path.startsWith("/s3/"))) {
             filterChain.doFilter(request, response);
             return;
