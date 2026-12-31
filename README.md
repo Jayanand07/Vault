@@ -128,6 +128,14 @@ aws --endpoint-url http://localhost:8081/s3 s3 cp ./README.md s3://quickstart/RE
 ./scripts/run-local.sh single
 ```
 
+### Option C: Dedicated Host SSD (`docker-compose.single-ssd.yml`) & Client HA mTLS (`docker-compose.ha-mtls.yml`)
+- **Single-Host SSD (e.g., 1.5 TB NVMe/SSD):** Set `VAULT_SSD_DATA_DIR` and `VAULT_ENCRYPTION_MASTER_KEY` in `.env` and run `docker compose -f docker-compose.single-ssd.yml up -d`. All three nodes and PostgreSQL bind-mount directly under `$VAULT_SSD_DATA_DIR` with envelope encryption enabled and ports bound to `127.0.0.1`.
+- **Self-Hosted HA + Internal mTLS:** Run `scripts/gen_internal_mtls_certs.sh <tls-dir>`, set `VAULT_TLS_DIR` + keystore/truststore passwords + `VAULT_ENCRYPTION_MASTER_KEY` in `.env`, and run `docker compose -f docker-compose.ha-mtls.yml up -d` (mounts only each node's `<node>.p12` and `truststore.p12`; offline `ca.p12` is never mounted).
+
+### 5. Unified React Web App (`web/`) & Tauri Desktop Sync (`desktop/`)
+- **Web App (`web/`):** React 18 + Vite 6 + Tailwind v3 workspace with `#/app` (Drive browser, drag-and-drop uploads, escaped search, version history & Trash restore, JSON metadata, WORM retention/legal hold, expiring/password share links, sync delta feed) and `#/admin` (cluster/SSD capacity, tenants, API keys & S3 credentials, soft-delete/lifecycle rules, audit log). Run `cd web && npm install && npm run dev`.
+- **Desktop Offline Sync (`desktop/`):** Tauri v2 shell + standalone Rust `desktop/sync-core` crate (bundled SQLite outbox with exponential backoff, monotonic `/api/v1/sync/changes` cursor, selective folder prefixes, conflict-copy planning, path-traversal guards).
+
 ---
 
 ## 💻 4 Ways to Interact with Vault
@@ -190,7 +198,7 @@ curl -H "X-API-Key: $VAULT_API_KEY" "http://localhost:8081/api/v1/objects?key=re
 
 | Tool | Command | Description |
 | :--- | :--- | :--- |
-| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V17`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
+| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V19`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
 | **3-Node Compose Smoke** | `bash scripts/smoke_compose.sh` | Boots 3 Vault nodes + PostgreSQL 15 via Docker Compose and verifies PUT, idempotency replay, GET, `/inspect`, container disk bit-rot fallback, and DELETE -> 404. |
 | **Benchmark Suite** | `python scripts/benchmark.py -c 4 -n 100 -s 64` | Measures throughput (ops/sec, MB/s) and latency percentiles (p50, p95, p99). |
 | **Chaos Harness** | `python scripts/chaos_test.py` | Injects 1-bit corruption on disk and asserts transparent read-repair. |
@@ -222,9 +230,14 @@ vault/
 ├── scripts/                    # Smoke test, chaos, benchmark, DR audit & Python CLI tooling
 ├── secrets/                    # Secret templates (real runtime secrets gitignored)
 ├── website/                    # Static landing page, docs & Web Management Console assets
+├── web/                        # React 18 + Vite 6 + Tailwind v3 unified web app (#/app + #/admin)
+├── desktop/                    # Tauri v2 desktop shell + Rust sync-core (SQLite outbox & conflict copies)
+├── prometheus/alerts.yml       # Prometheus alert rules (node down, elections, HMAC, GC, replication, 5xx)
 ├── docker-compose.yml          # 3-node cluster + PostgreSQL 15 + Prometheus + Grafana stack
+├── docker-compose.single-ssd.yml # Single-host dedicated SSD bind-mount profile (encryption enabled)
+├── docker-compose.ha-mtls.yml  # Self-hosted 3-node HA profile (internal mTLS + encryption enabled)
 ├── Dockerfile                  # Multi-stage Java 17 image build
-└── prometheus.yml              # Scrape configuration for cluster node telemetry
+└── prometheus.yml              # Scrape configuration and rule_files for cluster telemetry
 ```
 
 ---
@@ -243,10 +256,10 @@ vault/
 | [**consistency-model.md**](docs/consistency-model.md) | Consistency semantics, read/write quorum guarantees, and leader-fencing invariants. |
 | [**SECRETS_REMEDIATION.md**](docs/SECRETS_REMEDIATION.md) | Secret rotation, credential hygiene, and Git history cleanup procedure. |
 | [**MTLS_PLAN.md**](docs/MTLS_PLAN.md) | Planned internal node-to-node mTLS migration guide for port `8090`. |
-| [**RUNBOOK.md**](docs/RUNBOOK.md) | Operational alert triage, backup/restore, rolling upgrades (`V1..V17`), and capacity baseline. |
+| [**RUNBOOK.md**](docs/RUNBOOK.md) | Operational alert triage, backup/restore, rolling upgrades (`V1..V19`), and capacity baseline. |
 | [**SECURITY.md**](SECURITY.md) | Vulnerability reporting policy and deployment security checklist. |
 | [**SECURITY_THREATS_AND_MITIGATIONS.md**](docs/SECURITY_THREATS_AND_MITIGATIONS.md) | Threat model and recommended safeguards for metadata and storage boundaries. |
-| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V17`) and Phase/batch readiness status. |
+| [**PROJECT_STATUS.md**](docs/PROJECT_STATUS.md) | Concise inventory of implemented features (`V1`–`V19`) and PR/batch readiness status. |
 | [**FUTURE_SCOPE.md**](docs/FUTURE_SCOPE.md) | Remaining security, encryption-at-rest, multi-tenancy, and scale-out roadmap. |
 
 ---
