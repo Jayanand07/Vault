@@ -4,12 +4,57 @@ groups:
     rules:
       - alert: VaultNodeDown
         expr: up{job="vault-nodes"} == 0
-        for: 1m
+        for: 30s
         labels:
           severity: critical
         annotations:
           summary: "Vault node {{ $labels.instance }} is unreachable"
-          description: "Prometheus has failed to scrape {{ $labels.instance }} for more than 1 minute."
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for more than 30 seconds."
+
+      - alert: VaultNoLeader
+        expr: max(vault_cluster_has_leader) == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Vault cluster has no recognized leader"
+          description: "No reachable Vault node currently recognizes an active leader; writes will be unavailable."
+
+      - alert: VaultDiskNearlyFull
+        expr: (vault_storage_disk_usable_bytes / clamp_min(vault_storage_disk_total_bytes, 1)) < 0.15
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Vault node {{ $labels.instance }} disk below 15% free"
+          description: "Usable space on {{ $labels.instance }} data-dir dropped below 15%."
+
+      - alert: VaultDiskCriticallyFull
+        expr: (vault_storage_disk_usable_bytes / clamp_min(vault_storage_disk_total_bytes, 1)) < 0.05
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Vault node {{ $labels.instance }} disk below 5% free"
+          description: "Writes will be rejected with HTTP 507 once free space falls below headroom floor."
+
+      - alert: VaultInternalMtlsHandshakeFailures
+        expr: increase(vault_internal_mtls_handshake_failures_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Internal mTLS handshake rejected on {{ $labels.instance }}"
+          description: "A peer or scraper attempted to call /internal without a valid client certificate."
+
+      - alert: VaultUnderReplicatedObjects
+        expr: max(vault_storage_under_replicated_objects) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Vault has under-replicated ACTIVE objects"
+          description: "At least one ACTIVE object has fewer healthy replicas than its durability target N for >5m."
 
       - alert: VaultFrequentElections
         expr: increase(vault_elections_total[10m]) > 3

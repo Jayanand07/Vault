@@ -1,0 +1,26 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: 'vault-webhook'
+  group_by: ['alertname', 'instance']
+  group_wait: 5s
+  group_interval: 15s
+  repeat_interval: 4h
+
+receivers:
+  - name: 'vault-webhook'
+    webhook_configs:
+      # Provide the destination URL via Docker secret (e.g. Slack/PagerDuty/Teams/on-call webhook)
+      - url_file: /run/secrets/alertmanager_webhook_url
+        send_resolved: true
+        http_config:
+          follow_redirects: false
+    # Optional SMTP receiver (mount SMTP password via Docker secret file instead of inline config):
+    # email_configs:
+    #   - to: 'ops@example.com'
+    #     from: 'vault-alerts@example.com'
+    #     smarthost: 'smtp.example.com:587'
+    #     auth_username: 'vault-alerts@example.com'
+    #     auth_password_file: /run/secrets/alertmanager_smtp_password
+    #     send_resolved: true

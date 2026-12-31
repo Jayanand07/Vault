@@ -79,4 +79,43 @@ for NODE in "${NODES[@]}"; do
 done
 
 echo "Generated shared truststore: $TRUSTSTORE"
+
+# Also generate a dedicated client certificate + PEM files for Prometheus mTLS scraping
+PROM_KS="$OUT_DIR/prometheus.p12"
+PROM_CSR="$OUT_DIR/prometheus.csr"
+PROM_CRT="$OUT_DIR/prometheus.crt"
+PROM_KEY="$OUT_DIR/prometheus.key"
+rm -f "$PROM_KS" "$PROM_CSR" "$PROM_CRT" "$PROM_KEY"
+
+keytool -genkeypair -alias prometheus \
+  -keyalg EC -groupname secp256r1 -sigalg SHA256withECDSA \
+  -dname "CN=prometheus-scraper" \
+  -validity 365 \
+  -storetype PKCS12 -keystore "$PROM_KS" -storepass "$STORE_PASS" -keypass "$STORE_PASS"
+
+keytool -certreq -alias prometheus \
+  -keystore "$PROM_KS" -storepass "$STORE_PASS" -file "$PROM_CSR"
+
+keytool -gencert -rfc -alias vault-internal-ca \
+  -keystore "$CA_KS" -storepass "$STORE_PASS" \
+  -infile "$PROM_CSR" -outfile "$PROM_CRT" -validity 365 \
+  -ext "san=dns:prometheus,dns:localhost,ip:127.0.0.1,uri:spiffe://vault.internal/scraper/prometheus" \
+  -ext "eku=clientAuth"
+
+keytool -importcert -noprompt -alias vault-internal-ca \
+  -file "$CA_CERT" -keystore "$PROM_KS" -storepass "$STORE_PASS"
+keytool -importcert -noprompt -alias prometheus \
+  -file "$PROM_CRT" -keystore "$PROM_KS" -storepass "$STORE_PASS"
+rm -f "$PROM_CSR"
+
+if command -v openssl >/dev/null 2>&1; then
+  openssl pkcs12 -in "$PROM_KS" -nocerts -nodes -passin "pass:${STORE_PASS}" -out "$PROM_KEY" >/dev/null 2>&1
+  chmod 644 "$CA_CERT" "$PROM_CRT"
+  chmod 600 "$PROM_KEY"
+  echo "Generated Prometheus mTLS PEM files: $CA_CERT, $PROM_CRT, $PROM_KEY"
+  echo "In production, chown 65534:65534 $PROM_KEY (Prometheus runs as UID 65534) while keeping mode 600."
+else
+  echo "WARN: openssl not found; install openssl to export $PROM_KEY for prometheus-mtls.yml." >&2
+fi
+
 echo "Keep $CA_KS offline; mount only <node>.p12 and truststore.p12 into each container."

@@ -61,6 +61,9 @@ public class InternalEndpointFilter extends OncePerRequestFilter {
                     log.debug("Verified internal mTLS peer: {}", InternalTlsConfig.extractPeerIdentity(certs[0]));
                 }
             } else if (clientAuthRequired) {
+                if (vaultMetrics != null) {
+                    vaultMetrics.incrementInternalMtlsHandshakeFailures();
+                }
                 log.warn("Rejected internal request without verified mTLS client certificate on {}", request.getRequestURI());
                 response.sendError(HttpServletResponse.SC_FORBIDDEN);
                 return;
