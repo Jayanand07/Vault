@@ -75,6 +75,7 @@ jobs:
       run: |
         TEST_MTLS="$(mktemp -d)"
         VAULT_MTLS_STORE_PASSWORD="ci-$(openssl rand -hex 12)" bash scripts/gen_internal_mtls_certs.sh "$TEST_MTLS"
+        chmod 755 "$TEST_MTLS"
         chmod 644 "$TEST_MTLS/ca.crt" "$TEST_MTLS/prometheus.crt" "$TEST_MTLS/prometheus.key"
         docker run --rm -v "$PWD:/cfg:ro" --entrypoint promtool prom/prometheus:v3.17.0 check rules /cfg/prometheus/alerts.yml
         docker run --rm -v "$PWD:/cfg:ro" -v "$PWD/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" --entrypoint promtool prom/prometheus:v3.17.0 check config /cfg/prometheus.yml
