@@ -120,7 +120,11 @@ pub fn run_sync_cycle(
                 ) {
                     Ok(code) if (200..300).contains(&code) || code == 404 => {
                         store.mark_outbox_done(entry.id)?;
-                        store.remove_indexed(&entry.object_id)?;
+                        if code == 404 {
+                            store.remove_indexed(&entry.object_id)?;
+                        }
+                        // On 2xx, retain local_index until step 2 sees the TOMBSTONED change
+                        // so clean local files delete cleanly while dirty offline edits become conflict copies.
                         report.deleted_remote += 1;
                     }
                     Ok(code) => {
