@@ -74,6 +74,9 @@ public class SecurityConfig {
     @Value("${vault.security.jwt.allow-insecure-http:false}")
     private boolean jwtAllowInsecureHttp;
 
+    @Value("${vault.security.csp-connect-src:}")
+    private String cspConnectSrc;
+
     @Bean
     public JwksJwtVerifier jwksJwtVerifier() {
         return new JwksJwtVerifier(
@@ -99,7 +102,7 @@ public class SecurityConfig {
     @Bean
     public FilterRegistrationBean<SecurityHeadersFilter> securityHeadersFilter() {
         FilterRegistrationBean<SecurityHeadersFilter> registrationBean = new FilterRegistrationBean<>();
-        registrationBean.setFilter(new SecurityHeadersFilter());
+        registrationBean.setFilter(new SecurityHeadersFilter(cspConnectSrc));
         registrationBean.addUrlPatterns("/*");
         registrationBean.setOrder(Ordered.HIGHEST_PRECEDENCE + 1);
         return registrationBean;

@@ -164,7 +164,7 @@ curl -fsS -H "X-API-Key: ${SMOKE_API_KEY}" "http://localhost:8081/api/v1/objects
 FALLBACK_SHA="$(sha256sum "$TMP_OUT" | awk '{print $1}')"
 [ "$EXPECTED_SHA" = "$FALLBACK_SHA" ] || { echo "Bit-rot fallback served corrupted bytes!"; exit 1; }
 
-echo "[6/6] Deleting object and verifying 404..."
+echo "[6/6] Deleting object, verifying 404, and checking bundled web app at /app..."
 DEL_CODE="$(curl -sS -o /dev/null -w "%{http_code}" -X DELETE \
   "http://localhost:${LEADER_PORT}/api/v1/objects?key=smoke/hello.txt" \
   -H "X-API-Key: ${SMOKE_API_KEY}")"
@@ -174,6 +174,11 @@ GET_AFTER_DEL="$(curl -sS -o /dev/null -w "%{http_code}" \
   -H "X-API-Key: ${SMOKE_API_KEY}" \
   "http://localhost:8081/api/v1/objects?key=smoke/hello.txt")"
 [ "$GET_AFTER_DEL" -eq 404 ] || { echo "Expected 404 after delete, got ${GET_AFTER_DEL}"; exit 1; }
+
+APP_REDIR="$(curl -sS -o /dev/null -w "%{http_code}" "http://localhost:8081/app")"
+[ "$APP_REDIR" -eq 302 ] || { echo "Expected 302 from /app, got ${APP_REDIR}"; exit 1; }
+APP_HTML="$(curl -fsSL "http://localhost:8081/app/index.html")"
+echo "$APP_HTML" | grep -q 'id="root"' || { echo "Bundled web app missing #root in /app/index.html"; exit 1; }
 
 rm -f "$TMP_IN" "$TMP_OUT"
 echo "[SUCCESS] 3-node Compose smoke test passed!"

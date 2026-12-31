@@ -55,6 +55,7 @@ vault:
       clock-skew-seconds: ${VAULT_JWT_CLOCK_SKEW_SECONDS:60}
       cache-ttl-seconds: ${VAULT_JWT_CACHE_TTL_SECONDS:900}
       allow-insecure-http: ${VAULT_JWT_ALLOW_INSECURE_HTTP:false}
+    csp-connect-src: ${VAULT_CSP_CONNECT_SRC:}
     rate-limit-write-per-sec: 100
     rate-limit-read-per-sec: 500
     metadata-hmac:
@@ -113,6 +114,9 @@ server:
   forward-headers-strategy: ${VAULT_FORWARD_HEADERS_STRATEGY:native}
 
 spring:
+  web:
+    resources:
+      static-locations: classpath:/META-INF/resources/,classpath:/resources/,classpath:/static/,classpath:/public/,file:./public/
   servlet:
     multipart:
       max-file-size: 5GB

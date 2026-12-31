@@ -69,6 +69,43 @@ public class PlatformController {
     @Autowired(required = false)
     private AuditEventService auditEventService;
 
+    @Autowired(required = false)
+    private com.vault.node.security.BucketAccessGuard bucketAccessGuard;
+
+    @GetMapping("/buckets")
+    public ResponseEntity<List<Map<String, Object>>> listBuckets(HttpServletRequest request) {
+        boolean unrestricted = bucketAccessGuard == null || bucketAccessGuard.isUnrestricted(request);
+        String ownerId = resolveCallerOwner(request);
+        List<Map<String, Object>> out = platformService.listBucketsForOwner(ownerId, unrestricted).stream()
+                .map(b -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("name", b.getName());
+                    m.put("ownerCredentialId", b.getOwnerCredentialId());
+                    m.put("softDeleteRetentionDays", b.getSoftDeleteRetentionDays());
+                    m.put("createdAt", b.getCreatedAt());
+                    return m;
+                })
+                .toList();
+        return ResponseEntity.ok(out);
+    }
+
+    @PutMapping("/buckets/{bucket}")
+    public ResponseEntity<?> createBucket(@PathVariable String bucket, HttpServletRequest request) {
+        String ownerId = resolveCallerOwner(request);
+        try {
+            var saved = platformService.createOrClaimBucket(bucket, ownerId, isAdmin(request));
+            recordAudit(request, "BUCKET_CREATE", "BUCKET", bucket, "SUCCESS", "owner=" + ownerId);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("name", saved.getName());
+            m.put("ownerCredentialId", saved.getOwnerCredentialId());
+            m.put("softDeleteRetentionDays", saved.getSoftDeleteRetentionDays());
+            m.put("createdAt", saved.getCreatedAt());
+            return ResponseEntity.status(HttpStatus.CREATED).body(m);
+        } catch (RetentionPolicyViolationException e) {
+            return ErrorResponses.entity(request, HttpStatus.FORBIDDEN, "FORBIDDEN", e.getMessage());
+        }
+    }
+
     @GetMapping("/platform/versions")
     public ResponseEntity<?> listVersions(@RequestParam("key") String objectId, HttpServletRequest request) {
         objectIdValidator.validateOrThrow(objectId);
@@ -185,8 +222,15 @@ public class PlatformController {
     @GetMapping("/sync/changes")
     public ResponseEntity<?> getSyncChanges(
             @RequestParam(value = "cursor", defaultValue = "0") long cursor,
-            @RequestParam(value = "limit", defaultValue = "200") int limit) {
-        return ResponseEntity.ok(platformService.getSyncChanges(cursor, limit));
+            @RequestParam(value = "limit", defaultValue = "200") int limit,
+            HttpServletRequest request) {
+        boolean unrestricted = bucketAccessGuard == null || bucketAccessGuard.isUnrestricted(request);
+        java.util.Set<String> allowed = unrestricted
+                ? null
+                : platformService.listBucketsForOwner(resolveCallerOwner(request), false).stream()
+                        .map(com.vault.node.model.S3Bucket::getName)
+                        .collect(java.util.stream.Collectors.toSet());
+        return ResponseEntity.ok(platformService.getSyncChanges(cursor, limit, allowed));
     }
 
     @PostMapping("/admin/tenants")
@@ -268,6 +312,15 @@ public class PlatformController {
         }
         Object actor = req != null ? req.getAttribute(ApiKeyFilter.REQUEST_API_KEY_ID_ATTR) : null;
         auditEventService.record(actor != null ? actor.toString() : null, action, type, resId, outcome, detail);
+    }
+
+    private static String resolveCallerOwner(HttpServletRequest req) {
+        String jwtOwner = com.vault.node.security.BucketAccessGuard.jwtOwner(req);
+        if (jwtOwner != null && !jwtOwner.isBlank()) {
+            return jwtOwner;
+        }
+        Object actor = req != null ? req.getAttribute(ApiKeyFilter.REQUEST_API_KEY_ID_ATTR) : null;
+        return actor != null ? actor.toString() : null;
     }
 
     private static boolean isAdmin(HttpServletRequest req) {

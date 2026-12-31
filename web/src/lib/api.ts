@@ -82,6 +82,13 @@ export interface ClusterStatus {
   quorumSatisfied: boolean;
 }
 
+export interface BucketSummary {
+  name: string;
+  ownerCredentialId?: string | null;
+  softDeleteRetentionDays?: number | null;
+  createdAt?: string | null;
+}
+
 export interface TenantItem {
   id: string;
   slug: string;
@@ -223,6 +230,43 @@ async function requestJson<T>(
 
 export const vaultApi = {
   clusterStatus: (auth: AuthConfig) => requestJson<ClusterStatus>(auth, '/api/v1/cluster/status'),
+
+  listBuckets: (auth: AuthConfig) => requestJson<BucketSummary[]>(auth, '/api/v1/buckets'),
+
+  createBucket: (auth: AuthConfig, name: string) =>
+    requestJson<BucketSummary>(auth, `/api/v1/buckets/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+    }),
+
+  signInWithPassword: async (
+    supabaseUrl: string,
+    anonKey: string,
+    email: string,
+    password: string,
+  ): Promise<{ accessToken: string; email?: string }> => {
+    const base = supabaseUrl.trim().replace(/\/+$/, '');
+    const resp = await fetch(`${base}/auth/v1/token?grant_type=password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: anonKey.trim(),
+      },
+      body: JSON.stringify({ email: email.trim(), password }),
+    });
+    if (!resp.ok) {
+      const errBody = await resp.json().catch(() => ({} as { error_description?: string; msg?: string }));
+      throw new ApiError(
+        resp.status,
+        'AUTH_FAILED',
+        errBody.error_description ?? errBody.msg ?? 'Invalid email or password',
+      );
+    }
+    const data = (await resp.json()) as { access_token?: string; user?: { email?: string } };
+    if (!data.access_token) {
+      throw new ApiError(401, 'AUTH_FAILED', 'Identity provider did not return an access token');
+    }
+    return { accessToken: data.access_token, email: data.user?.email };
+  },
 
   searchObjects: (auth: AuthConfig, q: string, prefix: string, limit = 100) => {
     const params = new URLSearchParams({ q, prefix, limit: String(limit) });
