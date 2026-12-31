@@ -65,6 +65,15 @@ public class MetadataService {
     private WebhookService webhookService;
 
     @Autowired(required = false)
+    private com.vault.node.security.EnvelopeCipher envelopeCipher;
+
+    @Autowired(required = false)
+    private com.vault.node.repository.S3BucketRepository s3BucketRepository;
+
+    @Autowired(required = false)
+    private com.vault.node.repository.TenantRepository tenantRepository;
+
+    @Autowired(required = false)
     private org.springframework.transaction.PlatformTransactionManager transactionManager;
 
     @jakarta.persistence.PersistenceContext
@@ -198,6 +207,7 @@ public class MetadataService {
         if (ownerCredentialId != null && !ownerCredentialId.isBlank()) {
             meta.setOwnerCredentialId(ownerCredentialId);
         }
+        applyTenantAndKmsMetadata(meta, objectId);
         meta.setQuotaReservedBytes(initialReserved);
         meta.setStatus(ObjectStatus.PENDING);
         meta.normalizeCreatedAt();
@@ -514,6 +524,30 @@ public class MetadataService {
             enqueueObjectCommitWebhook(meta, "OBJECT_PUT");
         } else if (targetStatus == ObjectStatus.TOMBSTONED) {
             enqueueObjectCommitWebhook(meta, "OBJECT_DELETE");
+        }
+    }
+
+    private void applyTenantAndKmsMetadata(ObjectMeta meta, String objectId) {
+        UUID tenantId = null;
+        String kmsAlias = null;
+        int slash = objectId == null ? -1 : objectId.indexOf('/');
+        if (slash > 0 && s3BucketRepository != null) {
+            tenantId = s3BucketRepository.findById(objectId.substring(0, slash))
+                    .map(com.vault.node.model.S3Bucket::getTenantId)
+                    .orElse(null);
+            if (tenantId != null && tenantRepository != null) {
+                kmsAlias = tenantRepository.findById(tenantId)
+                        .map(com.vault.node.model.Tenant::getKmsKeyAlias)
+                        .filter(a -> a != null && !a.isBlank())
+                        .map(String::trim)
+                        .orElse(null);
+            }
+        }
+        if (tenantId != null) {
+            meta.setTenantId(tenantId);
+        }
+        if (envelopeCipher != null && envelopeCipher.isEnabled()) {
+            meta.setKmsKeyId(kmsAlias != null ? kmsAlias : envelopeCipher.activeKeyId());
         }
     }
 

@@ -55,6 +55,16 @@ public class EnvelopeCipher {
         return kmsProvider != null && kmsProvider.isEnabled();
     }
 
+    public String activeKeyId() {
+        return kmsProvider != null ? kmsProvider.activeKeyId() : "";
+    }
+
+    public static String readKekId(Path path) throws IOException {
+        try (FileChannel ch = FileChannel.open(path, StandardOpenOption.READ)) {
+            return readAndValidateHeader(ch).kekId();
+        }
+    }
+
     public static boolean isEncryptedFile(Path path) throws IOException {
         if (path == null || !Files.isRegularFile(path) || Files.size(path) < MAGIC.length) {
             return false;
@@ -88,10 +98,28 @@ public class EnvelopeCipher {
             Integer chunkIndex,
             InputStream plaintextStream,
             FileChannel outChannel) throws IOException {
+        return encryptToChannel(objectId, version, chunkIndex, plaintextStream, outChannel, null);
+    }
+
+    /**
+     * Encrypts {@code plaintextStream} directly into {@code outChannel} in 64 KiB AES-256-GCM frames,
+     * optionally using a tenant-specific {@code kekIdOverride} (falling back to {@code activeKeyId()}).
+     *
+     * @return total plaintext byte count written
+     */
+    public long encryptToChannel(
+            String objectId,
+            long version,
+            Integer chunkIndex,
+            InputStream plaintextStream,
+            FileChannel outChannel,
+            String kekIdOverride) throws IOException {
         if (!isEnabled()) {
             throw new IllegalStateException("EnvelopeCipher called while encryption is disabled");
         }
-        String kekId = kmsProvider.activeKeyId();
+        String kekId = (kekIdOverride != null && !kekIdOverride.isBlank())
+                ? kekIdOverride.trim()
+                : kmsProvider.activeKeyId();
         byte[] kekIdBytes = kekId.getBytes(StandardCharsets.UTF_8);
         if (kekIdBytes.length == 0 || kekIdBytes.length > MAX_KEK_ID_LEN) {
             throw new IllegalStateException("Invalid KEK id length: " + kekIdBytes.length);
