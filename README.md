@@ -129,12 +129,13 @@ aws --endpoint-url http://localhost:8081/s3 s3 cp ./README.md s3://quickstart/RE
 ```
 
 ### Option C: Dedicated Host SSD (`docker-compose.single-ssd.yml`) & Client HA mTLS (`docker-compose.ha-mtls.yml`)
-- **Single-Host SSD (e.g., 1.5 TB NVMe/SSD):** Set `VAULT_SSD_DATA_DIR` and `VAULT_ENCRYPTION_MASTER_KEY` in `.env` and run `docker compose -f docker-compose.single-ssd.yml up -d`. All three nodes and PostgreSQL bind-mount directly under `$VAULT_SSD_DATA_DIR` with envelope encryption enabled and ports bound to `127.0.0.1`.
-- **Self-Hosted HA + Internal mTLS:** Run `scripts/gen_internal_mtls_certs.sh <tls-dir>`, set `VAULT_TLS_DIR` + keystore/truststore passwords + `VAULT_ENCRYPTION_MASTER_KEY` in `.env`, and run `docker compose -f docker-compose.ha-mtls.yml up -d` (mounts only each node's `<node>.p12` and `truststore.p12`; offline `ca.p12` is never mounted).
+- **Single-Host SSD (e.g., 1.5 TB NVMe/SSD):** Set `VAULT_SSD_DATA_DIR` and `VAULT_ENCRYPTION_MASTER_KEY` in `.env`, create `secrets/db_password.txt` and `secrets/alertmanager_webhook_url.txt`, and run `docker compose -f docker-compose.single-ssd.yml up -d`. All three nodes and PostgreSQL share **one physical disk** (~0.5 TB usable at N=3; protects against container crashes and bit-rot, **not** SSD failure). Schedule nightly off-disk backups with `scripts/backup_vault.sh` and test restores with `scripts/restore_vault.sh`.
+- **Self-Hosted HA + Internal mTLS:** Run `scripts/gen_internal_mtls_certs.sh <tls-dir>` (generates node PKCS12 keystores plus Prometheus mTLS PEM client cert/key), set `VAULT_TLS_DIR` + keystore/truststore passwords + `VAULT_ENCRYPTION_MASTER_KEY` in `.env`, create `secrets/alertmanager_webhook_url.txt`, and run `docker compose -f docker-compose.ha-mtls.yml up -d`. Prometheus scrapes `:8090` over HTTPS mTLS via `prometheus-mtls.yml` and routes alerts through Alertmanager (`prom/alertmanager:v0.29.0`).
 
-### 5. Unified React Web App (`web/`) & Tauri Desktop Sync (`desktop/`)
-- **Web App (`web/`):** React 18 + Vite 6 + Tailwind v3 workspace with `#/app` (Drive browser, drag-and-drop uploads, escaped search, version history & Trash restore, JSON metadata, WORM retention/legal hold, expiring/password share links, sync delta feed) and `#/admin` (cluster/SSD capacity, tenants, API keys & S3 credentials, soft-delete/lifecycle rules, audit log). Run `cd web && npm install && npm run dev`.
-- **Desktop Offline Sync (`desktop/`):** Tauri v2 shell + standalone Rust `desktop/sync-core` crate (bundled SQLite outbox with exponential backoff, monotonic `/api/v1/sync/changes` cursor, selective folder prefixes, conflict-copy planning, path-traversal guards).
+### 5. Bundled React Web App (`/app`), Customer-Managed Keys & Tauri Desktop Sync (`desktop/`)
+- **Web App (`/app` inside Docker image, source in `web/`):** React 18 + Vite 6 + Tailwind v3 multi-user workspace served from `/app/` (`AuthGate` email/password login for Supabase/OIDC + Operator API Key tab, `sessionStorage` only; bucket-first Drive workspace with uploads, escaped search, versions & Trash restore, WORM/legal hold, expiring/password share links; `#/admin` Ops Console). Set `VAULT_CSP_CONNECT_SRC` to your external auth origin when using browser OIDC/Supabase login.
+- **Tauri v2 Desktop Offline Sync (`desktop/`):** Cross-platform desktop app (`ubuntu-22.04`, `windows-latest`, `macos-latest` builds verified in CI) powered by `desktop/sync-core` (Rust + bundled SQLite outbox + `ureq` HTTP sync worker with `X-Idempotency-Key` retries, `307` leader redirect handling, SHA-256 download verification, selective folder sync, and `.conflict-<seq>.` backup preservation).
+- **KMS / Signed Webhooks:** Set `VAULT_ENCRYPTION_PROVIDER=vault-transit` (+ `VAULT_KMS_*`) to encrypt per-tenant data using `tenants.kms_key_alias` backed by HashiCorp Vault Transit (verified in CI against `hashicorp/vault:1.18`), and configure `/api/v1/admin/webhooks` for transactional, leader-only, HMAC-SHA256 signed event delivery.
 
 ---
 
@@ -198,7 +199,8 @@ curl -H "X-API-Key: $VAULT_API_KEY" "http://localhost:8081/api/v1/objects?key=re
 
 | Tool | Command | Description |
 | :--- | :--- | :--- |
-| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest` and `PostgresSchemaMigrationIntegrationTest` (real Postgres 15 + Flyway `V1..V19`, mandatory in CI via `-Dvault.postgres-it.required=true`). |
+| **Maven Unit & Integration** | `mvn -B test` | Runs unit/MVC/H2 regression suites plus `VaultPostgresIntegrationTest`, `PostgresSchemaMigrationIntegrationTest` (PG15 + Flyway `V1..V20`), and `VaultTransitLiveContainerTest` (real `hashicorp/vault:1.18` Transit KMS in CI). |
+| **Monitoring & Backup Check** | `bash scripts/verify_monitoring_and_backup.sh` | Verifies backup->delete->restore SHA-256 round-trip, Prometheus health metrics on `:8090`, and live Alertmanager `VaultNodeDown` webhook delivery. |
 | **3-Node Compose Smoke** | `bash scripts/smoke_compose.sh` | Boots 3 Vault nodes + PostgreSQL 15 via Docker Compose and verifies PUT, idempotency replay, GET, `/inspect`, container disk bit-rot fallback, and DELETE -> 404. |
 | **Benchmark Suite** | `python scripts/benchmark.py -c 4 -n 100 -s 64` | Measures throughput (ops/sec, MB/s) and latency percentiles (p50, p95, p99). |
 | **Chaos Harness** | `python scripts/chaos_test.py` | Injects 1-bit corruption on disk and asserts transparent read-repair. |
@@ -232,11 +234,12 @@ vault/
 ├── website/                    # Static landing page, docs & Web Management Console assets
 ├── web/                        # React 18 + Vite 6 + Tailwind v3 unified web app (#/app + #/admin)
 ├── desktop/                    # Tauri v2 desktop shell + Rust sync-core (SQLite outbox & conflict copies)
-├── prometheus/alerts.yml       # Prometheus alert rules (node down, elections, HMAC, GC, replication, 5xx)
-├── docker-compose.yml          # 3-node cluster + PostgreSQL 15 + Prometheus + Grafana stack
-├── docker-compose.single-ssd.yml # Single-host dedicated SSD bind-mount profile (encryption enabled)
-├── docker-compose.ha-mtls.yml  # Self-hosted 3-node HA profile (internal mTLS + encryption enabled)
-├── Dockerfile                  # Multi-stage Java 17 image build
+├── prometheus/                 # Alert rules (alerts.yml) & Alertmanager config (alertmanager.yml)
+├── prometheus-mtls.yml         # HTTPS + mTLS scrape config for docker-compose.ha-mtls.yml
+├── docker-compose.yml          # 3-node cluster + PostgreSQL 15 + Prometheus + Alertmanager + Grafana
+├── docker-compose.single-ssd.yml # Single-host SSD bind-mount profile (single-disk durability warning)
+├── docker-compose.ha-mtls.yml  # Self-hosted 3-node HA profile (internal mTLS + mTLS Prometheus + encryption)
+├── Dockerfile                  # Multi-stage build (web-builder + Java 17 image serving /app)
 └── prometheus.yml              # Scrape configuration and rule_files for cluster telemetry
 ```
 
