@@ -42,6 +42,9 @@ public class ApiKey {
     @Column(name = "last_used_at")
     private OffsetDateTime lastUsedAt;
 
+    @Column(name = "tenant_id")
+    private UUID tenantId;
+
     @PrePersist
     protected void onCreate() {
         if (id == null) {

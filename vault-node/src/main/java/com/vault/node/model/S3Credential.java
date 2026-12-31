@@ -41,6 +41,9 @@ public class S3Credential {
     @Column(name = "revoked_at")
     private OffsetDateTime revokedAt;
 
+    @Column(name = "tenant_id")
+    private java.util.UUID tenantId;
+
     @PrePersist
     protected void onCreate() {
         if (createdAt == null) {

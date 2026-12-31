@@ -26,6 +26,12 @@ public class S3Bucket {
     @Column(name = "owner_credential_id", length = 128)
     private String ownerCredentialId;
 
+    @Column(name = "tenant_id")
+    private java.util.UUID tenantId;
+
+    @Column(name = "soft_delete_retention_days")
+    private Integer softDeleteRetentionDays;
+
     @PrePersist
     protected void onCreate() {
         if (createdAt == null) {

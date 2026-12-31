@@ -173,9 +173,21 @@ class PostgresSchemaMigrationIntegrationTest {
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ObjectChunk.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ObjectChunkReplica.class));
                 assertNotNull(emf.getMetamodel().entity(com.vault.node.model.CredentialUsage.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.AuditEvent.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.Tenant.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.ShareLink.class));
+                assertNotNull(emf.getMetamodel().entity(com.vault.node.model.BucketLifecycleRule.class));
             } finally {
                 emf.close();
             }
+            assertEquals("text", columnDataType(ds, "objects", "custom_metadata"));
+            assertEquals("bigint", columnDataType(ds, "objects", "change_seq"));
+            assertEquals("boolean", columnDataType(ds, "objects", "legal_hold"));
+            assertEquals("character varying", columnDataType(ds, "nodes", "pool_name"));
+            assertEquals("integer", columnDataType(ds, "s3_buckets", "soft_delete_retention_days"));
+            assertEquals("uuid", columnDataType(ds, "tenants", "id"));
+            assertEquals("character varying", columnDataType(ds, "share_links", "token_hash"));
+            assertEquals("uuid", columnDataType(ds, "bucket_lifecycle_rules", "id"));
         });
     }
 

@@ -31,6 +31,9 @@ public class ObjectService {
     private final GarbageCollector garbageCollector;
     private final UploadSpooler uploadSpooler;
 
+    @Autowired(required = false)
+    private com.vault.node.repository.S3BucketRepository s3BucketRepository;
+
     public ObjectService(
             MetadataService metadataService,
             ReplicationService replicationService,
@@ -154,6 +157,7 @@ public class ObjectService {
             String checksum = ChecksumUtil.sha256File(tempFile);
             long term = nodeState.getCurrentTerm();
             long fileSize = Files.size(tempFile);
+            assertNotRetentionLocked(objectId);
             uploadSpooler.validateDiskHeadroom(fileSize);
             validateQuotaForKey(objectId, fileSize);
             S3WriteMetadata writeCtx = PENDING_WRITE_META.get();
@@ -217,6 +221,14 @@ public class ObjectService {
         }
     }
     
+    private void assertNotRetentionLocked(String objectId) {
+        com.vault.node.model.ObjectMeta latest = metadataService.findLatestActive(objectId);
+        if (latest != null && latest.isRetentionLocked(java.time.OffsetDateTime.now())) {
+            throw new RetentionPolicyViolationException(
+                    "Object '" + objectId + "' is protected by retention policy or legal hold");
+        }
+    }
+
     public void delete(String objectId) {
         java.util.concurrent.locks.Lock lock = objectLocks.get(objectId);
         lock.lock();
@@ -225,6 +237,10 @@ public class ObjectService {
             if (latest == null) {
                 log.debug("Skipping delete for non-existent or already-tombstoned key {}", objectId);
                 return;
+            }
+            if (latest.isRetentionLocked(java.time.OffsetDateTime.now())) {
+                throw new RetentionPolicyViolationException(
+                        "Object '" + objectId + "' is protected by retention policy or legal hold");
             }
 
             DurabilityTier tier = latest.getDurabilityTier() != null
@@ -260,16 +276,35 @@ public class ObjectService {
                 throw new RuntimeException("Tombstone replication failed for " + objectId, e);
             }
 
-            // 4. Only after tombstone commits: purge prior versions' replicas and disk payloads (best-effort)
-            try {
-                garbageCollector.purgePriorVersions(objectId, version);
-            } catch (Exception e) {
-                log.warn("Best-effort purgePriorVersions failed after tombstone commit for {} v{}: {}",
-                        objectId, version, e.getMessage(), e);
+            // 4. After tombstone commits: keep prior versions when bucket enables soft-delete Trash;
+            // otherwise purge prior versions' replicas and disk payloads immediately (best-effort).
+            if (isSoftDeleteEnabled(objectId)) {
+                log.info("Retaining prior versions of {} for soft-delete Trash recovery", objectId);
+            } else {
+                try {
+                    garbageCollector.purgePriorVersions(objectId, version);
+                } catch (Exception e) {
+                    log.warn("Best-effort purgePriorVersions failed after tombstone commit for {} v{}: {}",
+                            objectId, version, e.getMessage(), e);
+                }
             }
         } finally {
             lock.unlock();
         }
+    }
+
+    private boolean isSoftDeleteEnabled(String objectId) {
+        if (s3BucketRepository == null || objectId == null) {
+            return false;
+        }
+        int slash = objectId.indexOf('/');
+        if (slash <= 0) {
+            return false;
+        }
+        String bucket = objectId.substring(0, slash);
+        return s3BucketRepository.findById(bucket)
+                .map(b -> b.getSoftDeleteRetentionDays() != null && b.getSoftDeleteRetentionDays() > 0)
+                .orElse(false);
     }
 
     /**
@@ -326,6 +361,12 @@ public class ObjectService {
             lock.unlock();
             throw new UploadSpooler.StorageQuotaExceededException(
                     "Per-key storage quota exceeded for '" + objectId + "' (limit=" + maxPerKey + " bytes).");
+        }
+        try {
+            assertNotRetentionLocked(objectId);
+        } catch (RuntimeException ex) {
+            lock.unlock();
+            throw ex;
         }
         UploadSpooler.SpooledChunk currentChunk = firstChunk;
         long totalBytes = firstChunk.sizeBytes();
