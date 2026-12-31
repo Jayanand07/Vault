@@ -40,6 +40,8 @@ public class MetadataIntegrityService {
 
     public static final String HMAC_ALGORITHM = "HmacSHA256";
     public static final String CANONICAL_DOMAIN_TAG = "vault.object-meta.v1";
+    public static final String CANONICAL_DOMAIN_TAG_V2 = "vault.object-meta.v2";
+    public static final String V2_KEY_ID_PREFIX = "v2:";
     public static final int MIN_KEY_BYTES = 32;
     public static final int MIN_DISTINCT_KEY_BYTES = 8;
 
@@ -143,9 +145,14 @@ public class MetadataIntegrityService {
             return;
         }
         ensureInitialized();
+        String taggedKeyId = V2_KEY_ID_PREFIX + activeKeyId;
+        if (taggedKeyId.length() > 64) {
+            throw new IllegalStateException("metadata-hmac key-id exceeds 61 characters required for v2 prefix.");
+        }
         meta.normalizeCreatedAt();
-        byte[] macBytes = computeHmacBytes(meta, activeKeyId, activeKey);
-        meta.setMetadataHmacKeyId(activeKeyId);
+        meta.normalizeRetentionUntil();
+        byte[] macBytes = computeHmacBytes(canonicalPayloadV2(meta, activeKeyId), activeKey);
+        meta.setMetadataHmacKeyId(taggedKeyId);
         meta.setMetadataHmac(toLowerHex(macBytes));
     }
 
@@ -187,7 +194,9 @@ public class MetadataIntegrityService {
         }
 
         String normalizedKeyId = storedKeyId.trim();
-        SecretKeySpec signingKey = verificationKeyring.get(normalizedKeyId);
+        boolean isV2 = normalizedKeyId.startsWith(V2_KEY_ID_PREFIX);
+        String lookupKeyId = isV2 ? normalizedKeyId.substring(V2_KEY_ID_PREFIX.length()) : normalizedKeyId;
+        SecretKeySpec signingKey = verificationKeyring.get(lookupKeyId);
         if (signingKey == null) {
             recordFailure("UNKNOWN_KEY_ID", meta, normalizedKeyId);
             throw new MetadataIntegrityException(
@@ -205,7 +214,8 @@ public class MetadataIntegrityService {
                             + meta.getObjectId() + " v" + meta.getVersion(), e);
         }
 
-        byte[] expectedMacBytes = computeHmacBytes(meta, normalizedKeyId, signingKey);
+        byte[] payload = isV2 ? canonicalPayloadV2(meta, lookupKeyId) : canonicalPayload(meta, lookupKeyId);
+        byte[] expectedMacBytes = computeHmacBytes(payload, signingKey);
         if (!MessageDigest.isEqual(expectedMacBytes, actualMacBytes)) {
             recordFailure("SIGNATURE_MISMATCH", meta, normalizedKeyId);
             throw new MetadataIntegrityException(
@@ -408,11 +418,44 @@ public class MetadataIntegrityService {
         }
     }
 
-    private byte[] computeHmacBytes(ObjectMeta meta, String keyId, SecretKeySpec keySpec) {
+    /**
+     * Produces v2 canonical bytes unconditionally binding V18 security columns
+     * ({@code tenantId}, {@code customMetadata}, {@code retentionUntil}, {@code legalHold})
+     * so database-only attackers cannot clear WORM locks or alter metadata without detection.
+     */
+    byte[] canonicalPayloadV2(ObjectMeta meta, String keyId) {
+        try (ByteArrayOutputStream baos = new ByteArrayOutputStream(320);
+             DataOutputStream dos = new DataOutputStream(baos)) {
+            writeString(dos, CANONICAL_DOMAIN_TAG_V2);
+            writeString(dos, keyId);
+            writeString(dos, meta.getObjectId());
+            writeBoxedLong(dos, meta.getVersion());
+            writeBoxedLong(dos, meta.getSizeBytes());
+            writeString(dos, meta.getChecksumSha256());
+            writeString(dos, meta.getContentType());
+            writeString(dos, meta.getDurabilityTier() != null ? meta.getDurabilityTier().name() : null);
+            writeBoxedLong(dos, meta.getTerm());
+            writeString(dos, meta.getStatus() != null ? meta.getStatus().name() : null);
+            writeTimestamp(dos, meta.getCreatedAt());
+            writeBoxedLong(dos, meta.getChunkSize());
+            writeBoxedInteger(dos, meta.getChunkCount());
+            writeString(dos, meta.getOwnerCredentialId());
+            writeString(dos, meta.getTenantId() != null ? meta.getTenantId().toString() : null);
+            writeString(dos, meta.getCustomMetadata());
+            writeTimestamp(dos, meta.getRetentionUntil());
+            dos.writeByte(Boolean.TRUE.equals(meta.getLegalHold()) ? 1 : 0);
+            dos.flush();
+            return baos.toByteArray();
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to serialize canonical v2 ObjectMeta payload", e);
+        }
+    }
+
+    private byte[] computeHmacBytes(byte[] payload, SecretKeySpec keySpec) {
         try {
             Mac mac = Mac.getInstance(HMAC_ALGORITHM);
             mac.init(keySpec);
-            return mac.doFinal(canonicalPayload(meta, keyId));
+            return mac.doFinal(payload);
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("Failed to compute metadata HMAC-SHA-256", e);
         }

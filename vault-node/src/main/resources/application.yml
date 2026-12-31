@@ -47,6 +47,14 @@ vault:
   security:
     api-keys: ${VAULT_API_KEYS:}                     # comma-separated client API keys (required outside dev profile)
     enforce-bucket-acls: ${VAULT_ENFORCE_BUCKET_ACLS:false} # opt-in multi-tenant mode: restrict S3 buckets to owner credential or admin scope
+    jwt:
+      enabled: ${VAULT_JWT_ENABLED:false}
+      jwks-uri: ${VAULT_JWT_JWKS_URI:}
+      issuer: ${VAULT_JWT_ISSUER:}
+      audience: ${VAULT_JWT_AUDIENCE:}
+      clock-skew-seconds: ${VAULT_JWT_CLOCK_SKEW_SECONDS:60}
+      cache-ttl-seconds: ${VAULT_JWT_CACHE_TTL_SECONDS:900}
+      allow-insecure-http: ${VAULT_JWT_ALLOW_INSECURE_HTTP:false}
     rate-limit-write-per-sec: 100
     rate-limit-read-per-sec: 500
     metadata-hmac:

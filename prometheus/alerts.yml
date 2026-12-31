@@ -1,0 +1,57 @@
+groups:
+  - name: vault-cluster-health
+    interval: 15s
+    rules:
+      - alert: VaultNodeDown
+        expr: up{job="vault-nodes"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Vault node {{ $labels.instance }} is unreachable"
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for more than 1 minute."
+
+      - alert: VaultFrequentElections
+        expr: increase(vault_elections_total[10m]) > 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Frequent leader elections in Vault cluster"
+          description: "More than 3 leader elections occurred in the last 10 minutes on {{ $labels.instance }}."
+
+      - alert: VaultMetadataHmacFailure
+        expr: increase(vault_metadata_hmac_failures_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Metadata HMAC integrity failure detected"
+          description: "Possible PostgreSQL metadata tampering or key mismatch on {{ $labels.instance }}."
+
+      - alert: VaultGcFailureSpike
+        expr: increase(vault_gc_failures_total[15m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Vault garbage collection failures detected"
+          description: "GC encountered errors on {{ $labels.instance }} during the last 15 minutes."
+
+      - alert: VaultReplicationFailureRate
+        expr: rate(vault_replication_failures_total[5m]) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated replication failure rate on {{ $labels.instance }}"
+          description: "Replication failures exceeded 0.1/s over the last 5 minutes."
+
+      - alert: VaultHigh5xxRate
+        expr: (sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m])) / clamp_min(sum(rate(http_server_requests_seconds_count[5m])), 0.001)) > 0.02
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Vault HTTP 5xx error rate exceeds 2%"
+          description: "Cluster-wide 5xx response ratio exceeded 2% for 2 minutes."

@@ -23,17 +23,25 @@ public class ApiKeyFilter extends OncePerRequestFilter {
 
     public static final String REQUEST_API_KEY_ID_ATTR = "vault.auth.apiKeyId";
     public static final String REQUEST_API_KEY_SCOPES_ATTR = "vault.auth.scopes";
+    public static final String REQUEST_JWT_SUBJECT_ATTR = "vault.auth.jwtSubject";
+    public static final String REQUEST_TENANT_ID_ATTR = "vault.auth.tenantId";
 
     private final List<String> bootstrapAdminKeys;
     private final ApiKeyService apiKeyService;
+    private final JwksJwtVerifier jwtVerifier;
 
     public ApiKeyFilter(List<String> bootstrapAdminKeys) {
-        this(bootstrapAdminKeys, null);
+        this(bootstrapAdminKeys, null, null);
     }
 
     public ApiKeyFilter(List<String> bootstrapAdminKeys, ApiKeyService apiKeyService) {
+        this(bootstrapAdminKeys, apiKeyService, null);
+    }
+
+    public ApiKeyFilter(List<String> bootstrapAdminKeys, ApiKeyService apiKeyService, JwksJwtVerifier jwtVerifier) {
         this.bootstrapAdminKeys = bootstrapAdminKeys == null ? List.of() : bootstrapAdminKeys;
         this.apiKeyService = apiKeyService;
+        this.jwtVerifier = jwtVerifier;
     }
 
     @Override
@@ -62,14 +70,52 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             FilterChain filterChain) throws ServletException, IOException {
         String path = request.getRequestURI();
 
-        if (bootstrapAdminKeys.isEmpty() && apiKeyService == null) {
-            log.warn("API Key validation rejected - no API keys configured (fail-closed)");
+        boolean jwtEnabled = jwtVerifier != null && jwtVerifier.isEnabled();
+        if (bootstrapAdminKeys.isEmpty() && apiKeyService == null && !jwtEnabled) {
+            log.warn("API Key validation rejected - no API keys or JWT verifier configured (fail-closed)");
             ErrorResponses.writeFilterError(
                     request,
                     response,
                     HttpStatus.UNAUTHORIZED,
                     "UNAUTHORIZED",
                     "API access disabled: No valid API keys configured");
+            return;
+        }
+
+        String authHeader = request.getHeader("Authorization");
+        String requiredScope = requiredScopeFor(path, request.getMethod());
+        if (jwtEnabled && authHeader != null && authHeader.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            String bearer = authHeader.substring(7).trim();
+            Optional<JwksJwtVerifier.VerifiedJwt> verified = jwtVerifier.verify(bearer);
+            if (verified.isEmpty()) {
+                log.warn("Unauthorized Bearer JWT attempt to {}", path);
+                ErrorResponses.writeFilterError(
+                        request,
+                        response,
+                        HttpStatus.UNAUTHORIZED,
+                        "UNAUTHORIZED",
+                        "Invalid or expired Bearer JWT");
+                return;
+            }
+            JwksJwtVerifier.VerifiedJwt jwt = verified.get();
+            if (!hasScope(jwt.scopes(), requiredScope)) {
+                log.warn("Forbidden JWT access to {} {} for sub={} (missing scope {})",
+                        request.getMethod(), path, jwt.subject(), requiredScope);
+                ErrorResponses.writeFilterError(
+                        request,
+                        response,
+                        HttpStatus.FORBIDDEN,
+                        "FORBIDDEN",
+                        "Forbidden: insufficient scope (" + requiredScope + " required)");
+                return;
+            }
+            request.setAttribute(REQUEST_API_KEY_ID_ATTR, "jwt:" + jwt.subject());
+            request.setAttribute(REQUEST_JWT_SUBJECT_ATTR, jwt.subject());
+            request.setAttribute(REQUEST_API_KEY_SCOPES_ATTR, jwt.scopes());
+            if (jwt.tenantId() != null) {
+                request.setAttribute(REQUEST_TENANT_ID_ATTR, jwt.tenantId());
+            }
+            filterChain.doFilter(request, response);
             return;
         }
 
@@ -88,7 +134,6 @@ public class ApiKeyFilter extends OncePerRequestFilter {
         }
 
         ApiKeyService.AuthenticatedKey auth = authenticated.get();
-        String requiredScope = requiredScopeFor(path, request.getMethod());
         if (!hasScope(auth.scopes(), requiredScope)) {
             log.warn("Forbidden API access to {} {} for apiKeyId={} (missing scope {})",
                     request.getMethod(), path, auth.apiKeyId(), requiredScope);

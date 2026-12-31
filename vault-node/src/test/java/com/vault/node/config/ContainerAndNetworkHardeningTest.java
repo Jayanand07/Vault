@@ -253,6 +253,52 @@ class ContainerAndNetworkHardeningTest {
         assertFalse(consoleHtml.contains("onclick="), "console.html must not use inline onclick= handlers");
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void deploymentProfilesAndPrometheusAlertsAreValidAndHardened() throws Exception {
+        Map<String, Object> promDoc = new Yaml().load(Files.readString(resolveRepoFile("prometheus.yml"), StandardCharsets.UTF_8));
+        List<String> ruleFiles = (List<String>) promDoc.get("rule_files");
+        assertNotNull(ruleFiles);
+        assertTrue(ruleFiles.contains("/etc/prometheus/alerts.yml"));
+
+        Map<String, Object> alertsDoc = new Yaml().load(Files.readString(resolveRepoFile("prometheus/alerts.yml"), StandardCharsets.UTF_8));
+        List<Map<String, Object>> groups = (List<Map<String, Object>>) alertsDoc.get("groups");
+        assertNotNull(groups);
+        assertFalse(groups.isEmpty());
+        List<Map<String, Object>> rules = (List<Map<String, Object>>) groups.get(0).get("rules");
+        assertTrue(rules.size() >= 6, "Expected at least 6 Prometheus alert rules");
+
+        // Validate single-SSD bind-mount profile
+        String ssdText = Files.readString(resolveRepoFile("docker-compose.single-ssd.yml"), StandardCharsets.UTF_8);
+        assertTrue(ssdText.contains("VAULT_SSD_DATA_DIR"));
+        assertTrue(ssdText.contains("/alerts.yml:ro"));
+        Map<String, Object> ssdDoc = new Yaml().load(ssdText);
+        Map<String, Object> ssdServices = (Map<String, Object>) ssdDoc.get("services");
+        for (String nodeName : List.of("vault-node-1", "vault-node-2", "vault-node-3")) {
+            List<String> vols = (List<String>) ((Map<String, Object>) ssdServices.get(nodeName)).get("volumes");
+            assertTrue(vols.stream().anyMatch(v -> v.contains("VAULT_SSD_DATA_DIR")),
+                    nodeName + " in single-ssd compose must bind-mount VAULT_SSD_DATA_DIR");
+            List<String> ports = (List<String>) ((Map<String, Object>) ssdServices.get(nodeName)).get("ports");
+            assertTrue(ports.stream().allMatch(p -> p.startsWith("127.0.0.1:")));
+        }
+
+        // Validate HA mTLS profile
+        String haText = Files.readString(resolveRepoFile("docker-compose.ha-mtls.yml"), StandardCharsets.UTF_8);
+        assertFalse(haText.contains("ca.p12"), "ha-mtls compose must never mount offline ca.p12");
+        Map<String, Object> haDoc = new Yaml().load(haText);
+        Map<String, Object> haServices = (Map<String, Object>) haDoc.get("services");
+        for (String nodeName : List.of("vault-node-1", "vault-node-2", "vault-node-3")) {
+            Map<String, Object> svc = (Map<String, Object>) haServices.get(nodeName);
+            Map<String, Object> env = (Map<String, Object>) svc.get("environment");
+            assertEquals("true", String.valueOf(env.get("VAULT_INTERNAL_MTLS_ENABLED")));
+            assertEquals("true", String.valueOf(env.get("VAULT_INTERNAL_MTLS_REQUIRED")));
+            assertEquals("true", String.valueOf(env.get("VAULT_ENCRYPTION_ENABLED")));
+            List<String> vols = (List<String>) svc.get("volumes");
+            assertTrue(vols.stream().anyMatch(v -> v.contains(nodeName + ".p12:/etc/vault/tls/node.p12:ro")));
+            assertTrue(vols.stream().anyMatch(v -> v.contains("truststore.p12:/etc/vault/tls/truststore.p12:ro")));
+        }
+    }
+
     private static Path resolveRepoFile(String relative) {
         Path p = Path.of(relative);
         if (Files.exists(p)) {
