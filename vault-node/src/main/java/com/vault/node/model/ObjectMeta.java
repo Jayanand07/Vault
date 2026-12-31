@@ -134,4 +134,14 @@ public class ObjectMeta implements Persistable<ObjectMetaId> {
             createdAt = createdAt.withOffsetSameInstant(ZoneOffset.UTC).truncatedTo(ChronoUnit.MICROS);
         }
     }
+
+    /**
+     * Normalizes {@code retentionUntil} to UTC microsecond precision so database round-trips
+     * (PostgreSQL/H2 {@code TIMESTAMPTZ}) cannot round sub-microsecond instants and break v2 HMAC verification.
+     */
+    public void normalizeRetentionUntil() {
+        if (retentionUntil != null) {
+            retentionUntil = retentionUntil.withOffsetSameInstant(ZoneOffset.UTC).truncatedTo(ChronoUnit.MICROS);
+        }
+    }
 }

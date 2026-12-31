@@ -4,6 +4,7 @@ import com.vault.node.metrics.VaultMetrics;
 import com.vault.node.security.ApiKeyFilter;
 import com.vault.node.security.AwsSigV4Verifier;
 import com.vault.node.security.InternalEndpointFilter;
+import com.vault.node.security.JwksJwtVerifier;
 import com.vault.node.security.RateLimitFilter;
 import com.vault.node.security.RequestCorrelationFilter;
 import com.vault.node.security.S3AuthenticationFilter;
@@ -51,6 +52,40 @@ public class SecurityConfig {
 
     @Value("${vault.cors.allowed-origins:}")
     private String corsAllowedOrigins;
+
+    @Value("${vault.security.jwt.enabled:false}")
+    private boolean jwtEnabled;
+
+    @Value("${vault.security.jwt.jwks-uri:}")
+    private String jwtJwksUri;
+
+    @Value("${vault.security.jwt.issuer:}")
+    private String jwtIssuer;
+
+    @Value("${vault.security.jwt.audience:}")
+    private String jwtAudience;
+
+    @Value("${vault.security.jwt.clock-skew-seconds:60}")
+    private long jwtClockSkewSeconds;
+
+    @Value("${vault.security.jwt.cache-ttl-seconds:900}")
+    private long jwtCacheTtlSeconds;
+
+    @Value("${vault.security.jwt.allow-insecure-http:false}")
+    private boolean jwtAllowInsecureHttp;
+
+    @Bean
+    public JwksJwtVerifier jwksJwtVerifier() {
+        return new JwksJwtVerifier(
+                jwtEnabled,
+                jwtJwksUri,
+                jwtIssuer,
+                jwtAudience,
+                Duration.ofSeconds(jwtClockSkewSeconds),
+                Duration.ofSeconds(jwtCacheTtlSeconds),
+                jwtAllowInsecureHttp,
+                Clock.systemUTC());
+    }
 
     @Bean
     public FilterRegistrationBean<RequestCorrelationFilter> requestCorrelationFilter() {
@@ -131,17 +166,21 @@ public class SecurityConfig {
         return registrationBean;
     }
 
-    private ApiKeyFilter createApiKeyFilter(ObjectProvider<ApiKeyService> apiKeyServiceProvider) {
+    private ApiKeyFilter createApiKeyFilter(
+            ObjectProvider<ApiKeyService> apiKeyServiceProvider,
+            JwksJwtVerifier jwksJwtVerifier) {
         List<String> keys = StringUtils.hasText(apiKeysString)
                 ? Arrays.stream(apiKeysString.split(",")).map(String::trim).collect(Collectors.toList())
                 : Collections.emptyList();
-        return new ApiKeyFilter(keys, apiKeyServiceProvider.getIfAvailable());
+        return new ApiKeyFilter(keys, apiKeyServiceProvider.getIfAvailable(), jwksJwtVerifier);
     }
 
     @Bean
-    public FilterRegistrationBean<ApiKeyFilter> apiKeyFilter(ObjectProvider<ApiKeyService> apiKeyServiceProvider) {
+    public FilterRegistrationBean<ApiKeyFilter> apiKeyFilter(
+            ObjectProvider<ApiKeyService> apiKeyServiceProvider,
+            JwksJwtVerifier jwksJwtVerifier) {
         FilterRegistrationBean<ApiKeyFilter> registrationBean = new FilterRegistrationBean<>();
-        registrationBean.setFilter(createApiKeyFilter(apiKeyServiceProvider));
+        registrationBean.setFilter(createApiKeyFilter(apiKeyServiceProvider, jwksJwtVerifier));
         registrationBean.addUrlPatterns("/api/*");
         registrationBean.setOrder(1);
         return registrationBean;
@@ -150,14 +189,15 @@ public class SecurityConfig {
     @Bean
     public FilterRegistrationBean<S3AuthenticationFilter> s3AuthenticationFilter(
             ObjectProvider<S3CredentialService> s3CredentialServiceProvider,
-            ObjectProvider<ApiKeyService> apiKeyServiceProvider) {
+            ObjectProvider<ApiKeyService> apiKeyServiceProvider,
+            JwksJwtVerifier jwksJwtVerifier) {
         S3CredentialService credService = s3CredentialServiceProvider.getIfAvailable();
         AwsSigV4Verifier verifier = credService != null
                 ? new AwsSigV4Verifier(credService::resolveActiveCredential, s3Region, Duration.ofMinutes(15), Clock.systemUTC())
                 : null;
         FilterRegistrationBean<S3AuthenticationFilter> registrationBean = new FilterRegistrationBean<>();
         registrationBean.setFilter(new S3AuthenticationFilter(
-                verifier, createApiKeyFilter(apiKeyServiceProvider), s3LegacyApiKeyAuth));
+                verifier, createApiKeyFilter(apiKeyServiceProvider, jwksJwtVerifier), s3LegacyApiKeyAuth));
         registrationBean.addUrlPatterns("/s3", "/s3/*");
         registrationBean.setOrder(1);
         return registrationBean;

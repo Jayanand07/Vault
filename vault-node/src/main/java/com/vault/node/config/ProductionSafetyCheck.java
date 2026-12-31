@@ -116,6 +116,17 @@ public class ProductionSafetyCheck implements InitializingBean {
                     environment.getProperty("vault.encryption.verification-keys", ""));
         }
 
+        boolean jwtEnabled = environment.getProperty("vault.security.jwt.enabled", Boolean.class, false);
+        if (jwtEnabled) {
+            com.vault.node.security.JwksJwtVerifier.validateJwksUri(
+                    environment.getProperty("vault.security.jwt.jwks-uri", ""),
+                    environment.getProperty("vault.security.jwt.allow-insecure-http", Boolean.class, false));
+            if (!StringUtils.hasText(environment.getProperty("vault.security.jwt.issuer", ""))) {
+                throw new IllegalStateException(
+                        "Refusing to start outside dev profile: vault.security.jwt.issuer is required when JWT auth is enabled.");
+            }
+        }
+
         if (!metadataHmacEnabled) {
             boolean allowDisabled = environment.getProperty(
                     "vault.security.metadata-hmac.allow-disabled-outside-dev", Boolean.class, false);
