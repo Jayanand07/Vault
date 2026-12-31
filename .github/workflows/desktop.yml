@@ -1,0 +1,41 @@
+name: Desktop Sync CI
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/desktop.yml"
+  push:
+    branches: [ "main" ]
+    paths:
+      - "desktop/**"
+      - ".github/workflows/desktop.yml"
+
+jobs:
+  sync-core-and-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test vault-sync-core (SQLite outbox, delta cursor, conflict copies)
+        run: cargo test --manifest-path desktop/sync-core/Cargo.toml
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Typecheck and Build Desktop UI
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build

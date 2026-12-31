@@ -1,0 +1,8 @@
+node_modules/
+dist/
+sync-core/target/
+src-tauri/target/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.tsbuildinfo
