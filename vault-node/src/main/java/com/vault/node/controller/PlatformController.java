@@ -149,8 +149,11 @@ public class PlatformController {
                          tempFile, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
                 in.transferTo(out);
             }
-            var result = objectService.put(
-                    objectId, tempFile, target.getDurabilityTier(), target.getContentType(), target.getEtag());
+            final Path restoreFile = tempFile;
+            var result = com.vault.node.service.MetadataService.withObjectEventType(
+                    "OBJECT_RESTORE",
+                    () -> objectService.put(
+                            objectId, restoreFile, target.getDurabilityTier(), target.getContentType(), target.getEtag()));
             recordAudit(request, "OBJECT_RESTORE", "OBJECT", objectId, "SUCCESS", "restoredFromVersion=" + version);
             return ResponseEntity.status(HttpStatus.CREATED).body(Map.of(
                     "objectId", objectId,

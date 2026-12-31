@@ -34,6 +34,22 @@ public class MetadataService {
     public static final String PENDING_STREAM_CHECKSUM =
             "0000000000000000000000000000000000000000000000000000000000000000";
 
+    private static final ThreadLocal<String> PENDING_OBJECT_EVENT_TYPE = new ThreadLocal<>();
+
+    public static <T> T withObjectEventType(String eventType, ObjectService.WriteCallable<T> action) throws Exception {
+        String prev = PENDING_OBJECT_EVENT_TYPE.get();
+        PENDING_OBJECT_EVENT_TYPE.set(eventType);
+        try {
+            return action.call();
+        } finally {
+            if (prev != null) {
+                PENDING_OBJECT_EVENT_TYPE.set(prev);
+            } else {
+                PENDING_OBJECT_EVENT_TYPE.remove();
+            }
+        }
+    }
+
     private final ObjectMetaRepository objectMetaRepository;
     private final ElectionRepository electionRepository;
     private final NodeRegistryService nodeRegistryService;
@@ -44,6 +60,9 @@ public class MetadataService {
 
     @Autowired(required = false)
     private CredentialQuotaService credentialQuotaService;
+
+    @Autowired(required = false)
+    private WebhookService webhookService;
 
     @Autowired(required = false)
     private org.springframework.transaction.PlatformTransactionManager transactionManager;
@@ -294,6 +313,7 @@ public class MetadataService {
         meta.setStatus(ObjectStatus.ACTIVE);
         metadataIntegrityService.sign(meta);
         objectMetaRepository.saveAndFlush(meta);
+        enqueueObjectCommitWebhook(meta, "OBJECT_PUT");
 
         // Materialize version-level replica health summary for nodes that received all chunks cleanly
         materializeWholeReplicaHealth(objectId, version, wholeChecksumSha256, chunkCount);
@@ -384,6 +404,7 @@ public class MetadataService {
         meta.setStatus(ObjectStatus.ACTIVE);
         metadataIntegrityService.sign(meta);
         objectMetaRepository.saveAndFlush(meta);
+        enqueueObjectCommitWebhook(meta, "OBJECT_PUT");
 
         materializeWholeReplicaHealth(objectId, version, wholeChecksumSha256, orderedChunkIndices.size());
         return unusedChunkIndices;
@@ -489,6 +510,28 @@ public class MetadataService {
         meta.setStatus(targetStatus);
         metadataIntegrityService.sign(meta);
         objectMetaRepository.save(meta);
+        if (targetStatus == ObjectStatus.ACTIVE) {
+            enqueueObjectCommitWebhook(meta, "OBJECT_PUT");
+        } else if (targetStatus == ObjectStatus.TOMBSTONED) {
+            enqueueObjectCommitWebhook(meta, "OBJECT_DELETE");
+        }
+    }
+
+    private void enqueueObjectCommitWebhook(ObjectMeta meta, String defaultEvent) {
+        if (webhookService == null || meta == null) {
+            return;
+        }
+        String override = PENDING_OBJECT_EVENT_TYPE.get();
+        String eventType = (override != null && !override.isBlank()) ? override : defaultEvent;
+        Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("event", eventType);
+        payload.put("objectId", meta.getObjectId());
+        payload.put("version", meta.getVersion());
+        payload.put("status", meta.getStatus().name());
+        payload.put("sizeBytes", meta.getSizeBytes() != null ? meta.getSizeBytes() : 0L);
+        payload.put("checksumSha256", meta.getChecksumSha256());
+        payload.put("timestamp", OffsetDateTime.now().toString());
+        webhookService.enqueueObjectEvent(eventType, meta.getObjectId(), payload);
     }
 
     @Transactional

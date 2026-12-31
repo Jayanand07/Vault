@@ -1,19 +1,26 @@
 package com.vault.node.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.vault.node.election.NodeState;
+import com.vault.node.model.S3Bucket;
 import com.vault.node.model.Tenant;
 import com.vault.node.model.Webhook;
 import com.vault.node.model.WebhookDelivery;
+import com.vault.node.repository.S3BucketRepository;
 import com.vault.node.repository.TenantRepository;
 import com.vault.node.repository.WebhookDeliveryRepository;
 import com.vault.node.repository.WebhookRepository;
 import com.vault.node.security.MetadataIntegrityService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 import javax.crypto.Cipher;
@@ -81,6 +88,17 @@ public class WebhookService {
     private final SecretKey masterKey;
     private final boolean allowPrivateTargets;
     private final HttpClient httpClient;
+
+    @Autowired(required = false)
+    private NodeState nodeState;
+
+    @Autowired(required = false)
+    private S3BucketRepository s3BucketRepository;
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
+    private static final long DISPATCH_LEASE_SECONDS = 60L;
 
     public WebhookService(
             WebhookRepository webhookRepository,
@@ -271,22 +289,134 @@ public class WebhookService {
         return attemptDelivery(hook, delivery);
     }
 
+    /**
+     * Inserts {@code PENDING} outbox delivery rows for every enabled webhook matching {@code eventType}
+     * and {@code tenantId}, participating directly in the caller's database transaction so events never
+     * fire for rolled-back operations and never disappear if the node crashes right after commit.
+     */
+    @Transactional(propagation = Propagation.REQUIRED)
+    public int enqueueEvent(String eventType, UUID tenantId, Map<String, Object> payload) {
+        if (eventType == null || eventType.isBlank()) {
+            return 0;
+        }
+        String normEvent = eventType.trim().toUpperCase(Locale.ROOT);
+        List<Webhook> enabledHooks = webhookRepository.findByEnabledTrue();
+        if (enabledHooks.isEmpty()) {
+            return 0;
+        }
+        String json;
+        try {
+            json = MAPPER.writeValueAsString(payload);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Failed serializing webhook payload", e);
+        }
+        OffsetDateTime now = OffsetDateTime.now();
+        int enqueued = 0;
+        for (Webhook hook : enabledHooks) {
+            if (!matchesTenant(hook, tenantId) || !matchesEvent(hook, normEvent)) {
+                continue;
+            }
+            WebhookDelivery delivery = new WebhookDelivery();
+            delivery.setId(UUID.randomUUID());
+            delivery.setWebhookId(hook.getId());
+            delivery.setEventType(normEvent);
+            delivery.setPayloadJson(json);
+            delivery.setStatus("PENDING");
+            delivery.setAttempts(0);
+            delivery.setCreatedAt(now);
+            delivery.setNextAttemptAt(now);
+            deliveryRepository.save(delivery);
+            enqueued++;
+        }
+        return enqueued;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public int enqueueObjectEvent(String eventType, String objectId, Map<String, Object> payload) {
+        UUID tenantId = resolveTenantIdForObject(objectId);
+        if (tenantId != null && !payload.containsKey("tenantId")) {
+            Map<String, Object> copy = new java.util.LinkedHashMap<>(payload);
+            copy.put("tenantId", tenantId.toString());
+            return enqueueEvent(eventType, tenantId, copy);
+        }
+        return enqueueEvent(eventType, tenantId, payload);
+    }
+
+    public UUID resolveTenantIdForObject(String objectId) {
+        if (s3BucketRepository == null || objectId == null) {
+            return null;
+        }
+        int slash = objectId.indexOf('/');
+        if (slash <= 0) {
+            return null;
+        }
+        String bucketName = objectId.substring(0, slash);
+        return s3BucketRepository.findById(bucketName)
+                .map(S3Bucket::getTenantId)
+                .orElse(null);
+    }
+
+    private static boolean matchesTenant(Webhook hook, UUID eventTenantId) {
+        return hook.getTenantId() == null || hook.getTenantId().equals(eventTenantId);
+    }
+
+    private static boolean matchesEvent(Webhook hook, String eventType) {
+        String[] subscribed = hook.getEvents();
+        if (subscribed == null || subscribed.length == 0) {
+            return false;
+        }
+        for (String s : subscribed) {
+            if (s == null) continue;
+            String norm = s.trim().toUpperCase(Locale.ROOT);
+            if ("*".equals(norm) || norm.equals(eventType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Transactional(readOnly = true)
     public List<WebhookDelivery> listDeliveries(UUID webhookId, int limit) {
         int clamped = Math.max(1, Math.min(limit, 100));
         return deliveryRepository.findByWebhookIdOrderByCreatedAtDesc(webhookId, PageRequest.of(0, clamped));
     }
 
-    @Scheduled(fixedDelayString = "${vault.webhooks.retry-interval-ms:30000}")
+    @Scheduled(fixedDelayString = "${vault.webhooks.retry-interval-ms:5000}")
     public void retryDueDeliveries() {
-        List<WebhookDelivery> due = deliveryRepository
-                .findByStatusAndNextAttemptAtLessThanEqualOrderByNextAttemptAtAsc(
-                        "PENDING", OffsetDateTime.now(), PageRequest.of(0, 25));
-        for (WebhookDelivery delivery : due) {
-            webhookRepository.findById(delivery.getWebhookId())
-                    .filter(h -> Boolean.TRUE.equals(h.getEnabled()))
-                    .ifPresent(h -> attemptDelivery(h, delivery));
+        if (nodeState != null && !nodeState.isLeader()) {
+            return; // Only the elected leader dispatches outbound webhooks to prevent duplicate sends
         }
+        OffsetDateTime now = OffsetDateTime.now();
+        List<WebhookDelivery> due = deliveryRepository.findDueForDispatch(now, PageRequest.of(0, 25));
+        for (WebhookDelivery candidate : due) {
+            if (!claimForDispatch(candidate.getId(), now)) {
+                continue;
+            }
+            WebhookDelivery fresh = deliveryRepository.findById(candidate.getId()).orElse(null);
+            if (fresh == null) {
+                continue;
+            }
+            Webhook hook = webhookRepository.findById(fresh.getWebhookId())
+                    .filter(h -> Boolean.TRUE.equals(h.getEnabled()))
+                    .orElse(null);
+            if (hook == null) {
+                fresh.setStatus("FAILED");
+                fresh.setLastError("Webhook disabled or deleted");
+                deliveryRepository.saveAndFlush(fresh);
+                continue;
+            }
+            attemptDelivery(hook, fresh);
+        }
+    }
+
+    private boolean claimForDispatch(UUID deliveryId, OffsetDateTime now) {
+        OffsetDateTime leaseUntil = now.plusSeconds(DISPATCH_LEASE_SECONDS);
+        if (transactionManager != null) {
+            TransactionTemplate tx = new TransactionTemplate(transactionManager);
+            Integer claimed = tx.execute(status -> deliveryRepository.tryClaimForDispatch(deliveryId, now, leaseUntil));
+            return claimed != null && claimed > 0;
+        }
+        return deliveryRepository.tryClaimForDispatch(deliveryId, now, leaseUntil) > 0;
     }
 
     public static String computeSignatureHeader(String secret, long epochSeconds, String body) {

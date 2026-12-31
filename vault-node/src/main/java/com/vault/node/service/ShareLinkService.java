@@ -63,6 +63,9 @@ public class ShareLinkService {
 
     private final ShareLinkRepository shareLinkRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private WebhookService webhookService;
+
     @Transactional
     public IssuedShareLink createShareLink(
             String objectId,
@@ -98,6 +101,16 @@ public class ShareLinkService {
         }
 
         ShareLink saved = shareLinkRepository.saveAndFlush(entity);
+        if (webhookService != null) {
+            java.util.Map<String, Object> payload = new java.util.LinkedHashMap<>();
+            payload.put("event", "SHARE_LINK_CREATE");
+            payload.put("shareId", saved.getId().toString());
+            payload.put("objectId", saved.getObjectId());
+            payload.put("expiresAt", saved.getExpiresAt().toString());
+            payload.put("createdBy", actorId);
+            payload.put("timestamp", OffsetDateTime.now().toString());
+            webhookService.enqueueObjectEvent("SHARE_LINK_CREATE", saved.getObjectId(), payload);
+        }
         return new IssuedShareLink(
                 saved.getId(),
                 saved.getObjectId(),
@@ -168,6 +181,14 @@ public class ShareLinkService {
         if (link.getRevokedAt() == null) {
             link.setRevokedAt(OffsetDateTime.now());
             shareLinkRepository.saveAndFlush(link);
+            if (webhookService != null) {
+                java.util.Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                payload.put("event", "SHARE_LINK_REVOKE");
+                payload.put("shareId", link.getId().toString());
+                payload.put("objectId", link.getObjectId());
+                payload.put("timestamp", OffsetDateTime.now().toString());
+                webhookService.enqueueObjectEvent("SHARE_LINK_REVOKE", link.getObjectId(), payload);
+            }
         }
         return true;
     }
